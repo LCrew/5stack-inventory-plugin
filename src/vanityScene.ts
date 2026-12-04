@@ -83,6 +83,8 @@ export interface VanityScene {
   sky: ThreeNS.Color;
   /** The map's rain parameters (info_map_parameters), when it has any. */
   rain: { strength: number; coverage: number; drying: number } | null;
+  /** The map's frost, when its entities say anything about it (readFrost). */
+  frost: SceneFrost | null;
   /** Reflections at the marker, prefiltered — for the item's own lighting. */
   env: ThreeNS.Texture;
   /** The GLB's bytes (its textures come on top). */
@@ -356,6 +358,7 @@ async function loadVanity(
           drying: num(rainE, "envwetnessdryingamount", 0),
         }
       : null,
+    frost: readFrost(ents),
     env,
     bytes,
   };
@@ -372,6 +375,48 @@ async function loadVanity(
     holder.value = null;
   };
   return value;
+}
+
+/**
+ * A map's frost, from its entities. scene-lite keeps every key of
+ * info_map_parameters, env_wind and env_volumetric_fog_controller because
+ * whichever of them a winter map sets is not known in advance (the game sets
+ * g_vFrostState from C++). Every key that looks wintry is kept in `keys` for
+ * whoever reads the scene next; a numeric `*frost*` key is taken as the
+ * frost's amount — in 0..1 as a fraction of full coverage (FROST_FULL), above
+ * 1 as frostCur itself — and a `*glaze*` one in 0..1 as the glaze. Both are
+ * inferences from the names, made only when such keys exist.
+ */
+export interface SceneFrost {
+  /** The amount as a fraction of full coverage (0..1), or frostCur (> 1). */
+  amount?: number;
+  glaze?: number;
+  keys: Record<string, unknown>;
+}
+
+const WEATHER_ENTITIES = /^(info_map_parameters|env_wind|env_volumetric_fog_controller)$/;
+
+function readFrost(ents: Entity[]): SceneFrost | null {
+  const keys: Record<string, unknown> = {};
+  for (const e of ents) {
+    if (!WEATHER_ENTITIES.test(e.classname)) continue;
+    for (const [k, v] of Object.entries(e)) {
+      if (/frost|snow|winter|freez|\bice|icy|cold/i.test(k)) keys[`${e.classname}.${k}`] = v;
+    }
+  }
+  const names = Object.keys(keys);
+  if (!names.length) return null;
+  const pick = (re: RegExp) => {
+    const k = names.find((n) => re.test(n.split(".")[1]) && typeof keys[n] === "number" && Number.isFinite(keys[n] as number));
+    return k ? Math.max(0, keys[k] as number) : undefined;
+  };
+  const out: SceneFrost = { keys };
+  const glaze = pick(/glaze/i);
+  const amount = pick(/frost(?!.*(glaze|heat|melt|speed|rate|time))/i);
+  if (amount !== undefined) out.amount = amount;
+  if (glaze !== undefined) out.glaze = Math.min(1, glaze);
+  console.info(`[vanity] winter keys: ${JSON.stringify(keys)}`);
+  return out;
 }
 
 /**
