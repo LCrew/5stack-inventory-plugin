@@ -233,6 +233,22 @@ export const FLAGS: DevFlag[] = [
     remount: true,
     group: "Diagnostics",
   },
+  {
+    name: "fulltex",
+    label: "Full-size textures",
+    hint: "Load every texture as extracted, never its 2048 copy. Reload the page after switching.",
+    dflt: false,
+    remount: true,
+    group: "Diagnostics",
+  },
+  {
+    name: "lodlog",
+    label: "Texture detail log",
+    hint: "Console trace of every swap from a 2048 texture copy to its original, and back. Reload the page after switching.",
+    dflt: false,
+    remount: true,
+    group: "Diagnostics",
+  },
 ];
 
 /**
