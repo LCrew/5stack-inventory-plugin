@@ -310,6 +310,14 @@ const ANCIENT_NIGHT_LIGHT = {
   exposure: 1.2,
   colors: { key: 0xc9d8ff, rim: 0xb8c8ff, spot: 0xdbe4ff },
 };
+/** THE ITALY CAMERA: the game's own, tilted 12° up — off the paving at its
+ *  feet and onto the corner house and the two streets climbing past it. */
+export const ITALY_VIEW: SceneView = { yaw: 0, pitch: -12, dist: 1, lift: 0 };
+const ITALY_LIGHT = {
+  lighting: { env: 2.7, key: 1.0, ambient: 0.34 },
+  exposure: 1.4,
+  colors: { key: 0xffe9d6 },
+};
 const COBBLESTONE_LIGHT = {
   lighting: { env: 2.2, ambient: 0.3 },
   exposure: 1.25,
@@ -343,9 +351,11 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     "cs2-cobblestone",
     "Cobblestone",
     "Cobblestone in winter — snow, grey stone and a frosted weapon.",
-    // No picture of it yet: CS2 has no Cobblestone inspect scene, so its
-    // picture comes from the map's own screenshots (the scenery-shots step).
-    // Until then the winter haze stands in (see cs2Scene).
+    // No picture of it yet. Cobblestone came back to CS2 on 2026-11-17 as a
+    // winter map, after the build the first exports ran on: its picture
+    // comes from its inspect scene (Cobblestone · 3D below) if the current
+    // build has one, else from the map's own screenshots (the scenery-shots
+    // step). Until then the winter haze stands in (see cs2Scene).
     null,
     // Winter daylight: the lamps go cold-white, the fill a little up for the
     // snow's bounce. The weapon wears CS2's frost (src/weaponWeather.ts).
@@ -354,14 +364,16 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   cs2Scene(
     "cs2-italy",
     "Italy",
-    "A sunlit street under a soft pink-grey sky — warm, bright and even.",
+    "A sunlit street corner — warm plaster, cobbles and a pale sky; bright and even.",
     italyStreet,
+    // A PICTURE of CS2's own Italy inspect scene (cs_italy_vanity, the "· 3D"
+    // developer preset below) on ITALY_VIEW; see PLATE_BLUR. The export has
+    // no sky (it renders as flat navy, #162843): that colour alone is keyed
+    // out of the shot and a pale daylight gradient stands in (ffmpeg
+    // colorkey 0x162843:0.015:0.01 over gradients 0x9fbedb → 0xeadfd8).
+    //
     // A bright street: in game even black leather reads warm grey-brown here.
-    {
-      lighting: { env: 2.7, key: 1.0, ambient: 0.34 },
-      exposure: 1.4,
-      colors: { key: 0xffe9d6 },
-    },
+    { ...ITALY_LIGHT, blur: PLATE_BLUR },
   ),
   cs2Scene(
     "cs2-italy-alley",
@@ -416,17 +428,25 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     },
   ),
   cs2Scene(
+    "cs2-cobblestone-3d",
+    "Cobblestone · 3D",
+    "CS2's own Cobblestone inspect scene, in 3D, with frost — the scene the Cobblestone picture is shot from, once the server has exported it.",
+    null,
+    {
+      ...COBBLESTONE_LIGHT,
+      haze: "winter",
+      dev: true,
+      // A pattern: the package's exact name is only known once a build that
+      // has it is exported (src/sceneIndex.ts).
+      vanity: { map: "*cbble*vanity", frost: true, env: 1.3 },
+    },
+  ),
+  cs2Scene(
     "cs2-italy-3d",
     "Italy · 3D",
     "CS2's own Italy inspect scene, in 3D — the scene an Italy picture is shot from.",
     italyStreet,
-    {
-      lighting: { env: 2.7, key: 1.0, ambient: 0.34 },
-      exposure: 1.4,
-      colors: { key: 0xffe9d6 },
-      dev: true,
-      vanity: { map: "cs_italy_vanity", env: 1.6 },
-    },
+    { ...ITALY_LIGHT, dev: true, vanity: { map: "cs_italy_vanity", env: 1.6, view: ITALY_VIEW } },
   ),
   // The CS2 map scenes are PARKED, not removed: the bakes are not yet good
   // enough to stand behind (flat-albedo lighting reads as CS:GO, the lightmap

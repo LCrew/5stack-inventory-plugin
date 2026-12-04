@@ -1845,8 +1845,8 @@ if step_if "scenery-shots"; then
 # THE PICTURE SCENERIES (src/viewerEnvironments.ts) stand a still picture of a
 # map behind the item. Where the map has an inspect scene, the picture is
 # rendered from it (vanity-scenes, then a viewer shot on a developer's
-# machine). Cobblestone has none — it came back to CS2 in November 2026 as a
-# winter map, with no _vanity package — so its picture is the game's own: the
+# machine). A map without one (or a build without it: Cobblestone came back
+# to CS2 on 2026-11-17 as a winter map) has the game's own pictures instead: the
 # play menu's map screenshots, panorama/images/map_icons/screenshots/<res>/
 # <map>*.vtex_c in pak01. This decodes those for the maps asked for (the
 # largest size each has) to models/scenery/shots/, and lists what else the
@@ -1984,6 +1984,8 @@ MAX_MB = int(os.environ.get("VANITY_MAX_MB", "6144"))
 # 160: the weapon cuts are a developer's now (the "· 3D" presets a picture is
 # shot from), not every user's backdrop.
 MAX_CUT_MB = int(os.environ.get("SCENE_MAX_CUT_MB", "160"))
+# Scenes only a CASE is opened in: their case cut only.
+CASE_ONLY = {m.strip() for m in os.environ.get("SCENE_CASE_ONLY", "warehouse_vanity").split(",") if m.strip()}
 SCENES = os.path.join(DEST, "scenes")
 os.makedirs(SCENES, exist_ok=True)
 MAPS_DIR = os.path.join(CS2_DIR, "game", "csgo", "maps")
@@ -2232,7 +2234,11 @@ for name in MAPS:
         shutil.rmtree(lite_dir, ignore_errors=True)
         lite = os.path.join(os.path.dirname(os.environ["GLB_SOURCE_SPACE"]), "scene-lite.mjs")
         lump = "\n".join(str(t) for t in (report.get("entities") or {}).values())
-        cuts = [("view", "", {})]
+        # A case-only scene (warehouse_vanity) gets no weapon cut: no weapon is
+        # shown in it, and its weapon spot's cut sees most of a 140 m hall.
+        cuts = [] if name in CASE_ONLY else [("view", "", {})]
+        if name in CASE_ONLY:
+            print(f"---   {name}: no weapon cut (a case-only scene)")
         if "[PR#]item6" in lump and "cam_case" in lump:
             cuts.append(("caseView", "case.", {"SCENE_CUT_MARKER": "[PR#]item6", "SCENE_CUT_CAMERAS": "cam_case", "SCENE_NEAR_M": "6"}))
         for label, infix, extra in cuts:

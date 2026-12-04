@@ -77,7 +77,7 @@ export const FLAGS: DevFlag[] = [
   {
     name: "scenes3d",
     label: "3D scene presets",
-    hint: "Lists CS2's inspect scenes in 3D in the Scenery picker (Ancient (night) · 3D, Italy · 3D): the scenes the picture presets are shot from. Line one up with Scenery → Adjust camera, then hand the numbers over to re-shoot its picture.",
+    hint: "Lists CS2's inspect scenes in 3D in the Scenery picker (Ancient (night) · 3D, Cobblestone · 3D, Italy · 3D): the scenes the picture presets are shot from. Line one up with Scenery → Adjust camera, then hand the numbers over to re-shoot its picture.",
     dflt: false,
     remount: false,
     group: "3D viewer",
