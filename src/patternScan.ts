@@ -22,6 +22,7 @@
 import { loadPaintDef, loadWeaponInputs, compositePaint, type PaintDef } from "./paintComposite";
 import { compositeGloveModern, loadGloveModernDef } from "./gloveCompositeModern";
 import { compositeGlove, loadGlovePaintDef } from "./gloveComposite";
+import { SCAN_READ_SIZE } from "./paintShared";
 // Through the façade: a pattern scan is a rendering job, so it can afford to
 // wait for the viewer chunk — but App.vue imports SCAN_READ_SIZE from this
 // file, and a static edge here would have dragged viewer3d back into the boot
@@ -34,7 +35,7 @@ import { viewer3d } from "./viewer3dLazy";
 const SCAN_SIZE = 256;
 /** Readback resolution. Smaller again: the metric is a histogram, and a 128²
  *  readback is 64KB against 256KB for no measurable change in the answer. */
-const READ_SIZE = 128;
+const READ_SIZE = SCAN_READ_SIZE;
 /** Patterns per yield. The shared renderer also drives every live viewer, so
  *  the scan hands the main thread back often enough to keep them at frame rate
  *  rather than freezing the page for the whole sweep. */
@@ -216,7 +217,7 @@ export interface ScanRequest {
 }
 
 /** Texel grid the scan reads back at — what `weights` must be sized for. */
-export const SCAN_READ_SIZE = READ_SIZE;
+export { SCAN_READ_SIZE };
 
 /**
  * Scanned at a FIXED wear, not the item's.

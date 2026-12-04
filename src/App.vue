@@ -139,7 +139,6 @@ import TraitBars, { type TraitRow } from "./components/TraitBars.vue";
 import { DEFAULT_PET_CLIP, loadPetClipIndex, petWanderPool } from "./petAnim";
 import ItemBadges from "./components/ItemBadges.vue";
 const PatternScoreRail = defineAsyncComponent(() => import("./components/PatternScoreRail.vue"));
-import { SCAN_READ_SIZE } from "./patternScan";
 import { useRenderWindow, WINDOW_FIRST } from "./composables/useRenderWindow";
 import ViewerControls from "./components/ViewerControls.vue";
 import ItemStage from "./components/ItemStage.vue";
@@ -188,10 +187,14 @@ import { useStickerCraftPlacement, type OutlineSpot } from "./composables/useSti
 import { usePersistedBool, usePersistedEnum, usePersistedNumber } from "./composables/usePersistedRef";
 import { accentSoft, ART_FADE_B, attachmentsOf, canInspect, CARD_ART, CARD_CHROME_PX, glowStyle, hasScratch, hasSeed, hasWear, isCustomizable, isReadOnly, isUnboxed, itemName, RARITY_META, rarityName, rarityRank, selRing, STEAM_BLUE, stripName, weaponName, wearGradient, wearTier, wearPositionInTier } from "./itemVisuals";
 import { stackByDesign, TINT_SUFFIX } from "./decks";
-import { evictPaintTextures, loadPaintDef, seedMovesPattern, type PaintDef } from "./paintComposite";
+// The compositors themselves (paintComposite, gloveComposite: ~50 kB gzip with
+// compositeStore) are reached by `import()` where they are used, below. Only
+// the type and the two small things the craft form needs synchronously are
+// imported here — see paintShared.ts.
+import type { PaintDef } from "./paintComposite";
+import { gloveSeedMoves, SCAN_READ_SIZE, seedMovesPattern } from "./paintShared";
 import { formatGunTrait, gunPlacement, gunPlacementTable, gunPlacementTraits } from "./gunPattern";
-import { gloveSeedMoves, loadGloveModernDef, type GloveModernDef } from "./gloveCompositeModern";
-import { gloveLegacySeedMoves, loadGlovePaintDef } from "./gloveComposite";
+import type { GloveModernDef } from "./gloveCompositeModern";
 import { glovePlacementAt, glovePlacementTable, glovePlacementTraits } from "./glovePattern";
 import { isCompact, isCoarse, reducedMotion } from "./responsive";
 import { slotsText } from "./craftPlanText";
@@ -2572,18 +2575,27 @@ watch(
     if (kind === "glove" || type === "glove") {
       patternMoves.value = false;
       if (!pm) return;
-      const [ldef, gdef] = await Promise.all([
-        loadGlovePaintDef(pm).catch(() => null),
-        loadGloveModernDef(pm).catch(() => null),
+      const [legacyMoves, gdef] = await Promise.all([
+        import("./gloveComposite")
+          .then(async (m) => {
+            const ldef = await m.loadGlovePaintDef(pm);
+            return !!ldef && m.gloveLegacySeedMoves(ldef);
+          })
+          .catch(() => false),
+        import("./gloveCompositeModern").then((m) => m.loadGloveModernDef(pm)).catch(() => null),
       ]);
       // Same subject check as below, for the same out-of-order reason.
       if ((craft.value?.skin.paintMaterial ?? null) !== pm) return;
       craftGloveDef.value = gdef;
-      craftGloveLegacyMoves.value = !!ldef && gloveLegacySeedMoves(ldef);
+      craftGloveLegacyMoves.value = legacyMoves;
       return;
     }
     if (!pm) return;
-    const def = await loadPaintDef(pm);
+    // A chunk that fails to load reads as "not known", like a def that is missing.
+    const def = await import("./paintComposite").then(
+      (m) => m.loadPaintDef(pm),
+      () => null,
+    );
     // Still the same subject? The fetch is cached, but a fast click through two
     // skins can still land these out of order.
     //
@@ -3325,7 +3337,11 @@ const bakeCooldown = () => {
 function trimPaintCache() {
   const s = viewerStats();
   if (s.live || s.building) return;
-  void evictPaintTextures((url) => /paint_wear|gun_grunge/.test(url));
+  // By `import()`: a bake has just run, so the module is already loaded.
+  void import("./paintComposite").then(
+    (m) => m.evictPaintTextures((url) => /paint_wear|gun_grunge/.test(url)),
+    () => {},
+  );
 }
 
 /**

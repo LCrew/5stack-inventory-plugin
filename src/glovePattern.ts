@@ -12,7 +12,8 @@
  * pinstripes, Racer and the quilted pair have none at all: their pattern moves
  * only the fabric underneath.
  */
-import { gloveRolled, type GloveModernDef } from "./gloveCompositeModern";
+import type { GloveModernDef } from "./gloveCompositeModern";
+import { gloveRolled } from "./paintShared";
 import type { GunTrait } from "./gunPattern";
 import { buildTraitTable, type TraitTable } from "./traitSearch";
 
