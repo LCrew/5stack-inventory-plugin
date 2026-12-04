@@ -71,15 +71,18 @@ export interface RawImage {
   data: Uint8Array<ArrayBuffer>;
 }
 
-const CHANNELS: Record<number, number> = { 0: 1, 2: 3, 4: 2, 6: 4 };
-
 /**
  * Decode an 8-bit, non-interlaced grey/grey+alpha/RGB/RGBA PNG. Null for
  * anything else (palette, 16-bit, Adam7) or when DecompressionStream is
  * missing, so the caller can fall back to the browser's decoder; the extractor
  * only writes 8-bit RGBA.
+ *
+ * SELF-CONTAINED ON PURPOSE: it names nothing outside its own body but
+ * platform globals, because decodePngOffThread below runs this function's
+ * source text in a worker.
  */
 export async function decodePng(buf: ArrayBuffer): Promise<RawImage | null> {
+  const CHANNELS: Record<number, number> = { 0: 1, 2: 3, 4: 2, 6: 4 };
   if (typeof DecompressionStream === "undefined") return null;
   const b = new Uint8Array(buf);
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -162,6 +165,92 @@ export async function decodePng(buf: ArrayBuffer): Promise<RawImage | null> {
   return { width, height, data: out };
 }
 
+// ---- The same decode, off the main thread ----------------------------------------
+// A 4096x4096 input is 64MB to inflate and unfilter, and a projected finish
+// reads three or four of them: on the main thread that was most of a second of
+// frozen page per cold composite in WebKit (the browsers this file exists for).
+//
+// The worker is built from decodePng's own source text rather than from a
+// worker module: this plugin is loaded into its host page from another origin,
+// where a worker script URL would be refused, and a blob: worker is not. That
+// is only sound if the text still means the same after the bundler has had it,
+// so the worker has to PROVE it first — it decodes a known two-texel PNG and
+// the answer is compared — and anything short of that (a page whose CSP has no
+// worker-src blob:, a build that lowered the function onto a helper, a browser
+// without DecompressionStream in workers) leaves every decode on the main
+// thread, exactly as before.
+
+/** 1x2 RGBA PNG, base64: (255,128,0,0) over (10,200,100,128). */
+const SELF_TEST_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGP438DAwMB1IqUBABDJAzYvbyl7AAAAAElFTkSuQmCC";
+const SELF_TEST_RGBA = "255,128,0,0,10,200,100,128";
+
+type WorkerDecode = (buf: ArrayBuffer) => Promise<RawImage | null>;
+let pngWorker: Promise<WorkerDecode | null> | null = null;
+
+function startPngWorker(): Promise<WorkerDecode | null> {
+  return (pngWorker ??= (async () => {
+    try {
+      if (typeof Worker === "undefined") return null;
+      const src =
+        `const decodePng = ${decodePng.toString()};\n` +
+        "onmessage = async (e) => {\n" +
+        "  let r = null, failed = false;\n" +
+        "  try { r = await decodePng(e.data.buf); } catch { failed = true; }\n" +
+        "  postMessage({ id: e.data.id, r, failed }, r ? [r.data.buffer] : []);\n" +
+        "};\n";
+      const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      const worker = new Worker(url);
+      const waiting = new Map<number, (v: { r: RawImage | null; failed: boolean }) => void>();
+      let seq = 0;
+      let dead = false;
+      const fail = () => {
+        dead = true;
+        for (const w of waiting.values()) w({ r: null, failed: true });
+        waiting.clear();
+      };
+      worker.onmessage = (e: MessageEvent<{ id: number; r: RawImage | null; failed: boolean }>) => {
+        const w = waiting.get(e.data.id);
+        waiting.delete(e.data.id);
+        w?.(e.data);
+      };
+      worker.onerror = fail;
+      worker.onmessageerror = fail;
+      const ask = (buf: ArrayBuffer) =>
+        new Promise<{ r: RawImage | null; failed: boolean }>((resolve) => {
+          if (dead) return resolve({ r: null, failed: true });
+          const id = ++seq;
+          waiting.set(id, resolve);
+          // Copied, not transferred: these are the compressed bytes (a few MB),
+          // and the caller needs them back if the worker lets it down.
+          worker.postMessage({ id, buf });
+        });
+      const probe = Uint8Array.from(atob(SELF_TEST_PNG), (c) => c.charCodeAt(0)).buffer;
+      const first = await Promise.race([
+        ask(probe),
+        new Promise<{ r: null; failed: true }>((resolve) => setTimeout(() => resolve({ r: null, failed: true }), 3000)),
+      ]);
+      URL.revokeObjectURL(url);
+      if (first.failed || !first.r || first.r.width !== 1 || first.r.height !== 2 || Array.from(first.r.data).join(",") !== SELF_TEST_RGBA) {
+        worker.terminate();
+        return null;
+      }
+      return async (buf) => {
+        const out = await ask(buf);
+        // The worker threw or died: the main thread still has the bytes.
+        return out.failed ? decodePng(buf) : out.r;
+      };
+    } catch {
+      return null;
+    }
+  })());
+}
+
+/** decodePng, in a worker when one can be trusted with it (see above). */
+export async function decodePngOffThread(buf: ArrayBuffer): Promise<RawImage | null> {
+  const viaWorker = await startPngWorker();
+  return viaWorker ? viaWorker(buf) : decodePng(buf);
+}
+
 /**
  * The texture TextureLoader would have produced for a PNG, with every byte as
  * stored -- or null when this browser does not need it (or cannot decode it
@@ -178,7 +267,7 @@ export async function loadRawPngTexture(
   // decode below is what matters, and it is unchanged.
   const res = await prefetchedFetch(url);
   if (!res.ok) throw new Error(`${res.status} ${url}`);
-  const img = await decodePng(await res.arrayBuffer());
+  const img = await decodePngOffThread(await res.arrayBuffer());
   if (!img) return null;
   const t = new THREE.DataTexture(img.data, img.width, img.height, THREE.RGBAFormat, THREE.UnsignedByteType);
   t.magFilter = THREE.LinearFilter;
