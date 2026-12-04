@@ -31,7 +31,10 @@
 // render the same picture — measured, see FULL_AT — and that is where the swap
 // happens: the only thing the original can add there is the first trace of
 // its top mip.
-import { getAssetOrigin } from "./api";
+//
+// No imports, three's included: the asset origin is handed in (setSidecarOrigin,
+// by viewer3d.ts) and three's namespace is passed where it is needed, so
+// tools/texture-lod-check.ts can run this file as it is.
 
 type Texture = import("three").Texture;
 type Source = Texture["source"];
@@ -39,6 +42,13 @@ type Three = typeof import("three");
 type Renderer = import("three").WebGLRenderer;
 
 // ---- Sidecars ---------------------------------------------------------------
+
+/** Where the mount is served from — api.ts's getAssetOrigin, which is only
+ *  known once the catalog has landed, so it is asked for on every use. */
+let getAssetOrigin: () => string = () => "";
+export function setSidecarOrigin(origin: () => string): void {
+  getAssetOrigin = origin;
+}
 
 const LOD_DIR = "lod2k";
 export type SidecarRoot = "models" | "paints";
@@ -165,7 +175,8 @@ interface Lod {
   /** Who wants the original: one token per viewer. */
   wanted: Set<object>;
   loading: Promise<void> | null;
-  failed: boolean;
+  /** When fetching the original last failed, or 0. */
+  failedAt: number;
 }
 const lods = new WeakMap<Texture, Lod>();
 /** For the debug readout only; weak, so it keeps nothing alive. */
@@ -189,13 +200,11 @@ export function registerLod(textures: Texture[], fullUrl: string, loadFull: () =
     loadFull,
     wanted: new Set(),
     loading: null,
-    failed: false,
+    failedAt: 0,
   };
   for (const t of textures) lods.set(t, lod);
   if (typeof WeakRef !== "undefined") live.add(new WeakRef(lod));
 }
-
-export const hasLod = (t: Texture | null | undefined): boolean => !!t && lods.has(t);
 
 /** Point every texture of `lod` at `source`. The GPU copy of what they showed
  *  is freed here (three drops it with the last texture that used it); the next
@@ -220,6 +229,8 @@ function closeSource(source: Source | null) {
   }
 }
 
+const RETRY_AFTER_MS = 60_000;
+
 /** One upload a frame: a 4096² texture with its mips is tens of milliseconds. */
 let uploads: Promise<void> = Promise.resolve();
 const nextFrame = (): Promise<void> =>
@@ -235,7 +246,8 @@ const nextFrame = (): Promise<void> =>
   });
 
 function raise(lod: Lod, renderer: Renderer | null): Promise<void> {
-  if (lod.high || lod.failed) return Promise.resolve();
+  // A failed fetch is left alone for a minute, then a later viewer may try again.
+  if (lod.high || (lod.failedAt && Date.now() - lod.failedAt < RETRY_AFTER_MS)) return Promise.resolve();
   return (lod.loading ??= (async () => {
     const t0 = typeof performance !== "undefined" ? performance.now() : 0;
     try {
@@ -243,7 +255,8 @@ function raise(lod: Lod, renderer: Renderer | null): Promise<void> {
       // Nobody is waiting any more, or the parse was freed meanwhile (its
       // images are closed and unhooked — see gltfCache free()).
       if (!lod.wanted.size || !lod.low.data) return closeSource(source);
-      await (uploads = uploads.then(async () => {
+      // .catch first: one upload that threw must not stop every later one.
+      await (uploads = uploads.catch(() => {}).then(async () => {
         if (!lod.wanted.size || !lod.low.data) return closeSource(source);
         lod.high = source;
         swap(lod, source);
@@ -258,9 +271,8 @@ function raise(lod: Lod, renderer: Renderer | null): Promise<void> {
         await nextFrame();
       }));
     } catch (e) {
-      // The copy stays. Not retried: a missing original would be asked for on
-      // every zoom.
-      lod.failed = true;
+      // The copy stays, which is a complete picture.
+      lod.failedAt = Date.now();
       llog("full failed", lod.fullUrl, e);
     } finally {
       lod.loading = null;
@@ -289,7 +301,7 @@ function lower(lod: Lod) {
  * mip 1 or smaller, which is what the copy is. MEASURED (Chromium on Metal,
  * 1240x796 pane, the same view rendered from the originals and from the copies
  * with the swap off, screenshots compared; rendering twice from the originals
- * differs by 0):
+ * differs on a handful of pixels, mean 0.000):
  *
  *   px per median texel   Galil AR | Control        USP-S | PC-GRN
  *   as opened             0.59  68.4dB  max 5       0.71  66.7dB  max 14
@@ -300,8 +312,11 @@ function lower(lod: Lod) {
  *
  * (PSNR over the whole pane; p99.9 and max in levels of 255.) The picture is
  * the same to within two levels up to 1.0 and comes apart quickly past it, on
- * both, at a pixel ratio of 1.5 and of 2 alike. So the swap is at 1.0: before
- * the copy can show, and where swapping changes nothing anyone can see.
+ * both, at a pixel ratio of 1.5 and of 2 alike, and in WebKit as in Chromium.
+ * So the swap is at 1.0: before the copy can show, and where swapping changes
+ * nothing anyone can see. An UNPAINTED weapon also reads its base colour from
+ * a copy, which is lossy (q95): the default USP-S is 61.1dB as opened and
+ * 57.5dB at 0.96, p99.9 3.
  */
 export const FULL_AT = (() => {
   // `?lodat=<n>` for one page load, to find the number: 99 never swaps.

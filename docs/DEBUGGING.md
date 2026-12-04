@@ -161,6 +161,9 @@ registry is `src/devFlags.ts`.
 | `compositelog` | every composite store lookup: generation, stem, `HIT`/`MISS`, uploads (not in the HUD) |
 | `prefetchlog` | every prefetch warm (`start`, `ready`, `missing`), every file a loader took from it (`HIT`, `loader waits for`), and `window.__prefetch.stats()`; see [§4.16](#416-opening-an-item-in-3d-is-slow) |
 | `noprefetch` | turns prefetching off, for timing a cold open against a warm one |
+| `fulltex` | every texture as extracted, never its 2048 copy; see [§4.18](#418-the-2048-texture-copies-and-when-the-originals-load) |
+| `lodlog` | every swap from a 2048 texture copy to its original and back, logged as `[lod]`, and `window.__lodDebug()` |
+| `lodat` | render pixels per texel of a 2048 copy at which its original is fetched (default 1.0; `99` never). One page load, not stored, not in the HUD |
 | `globalThis.__stDebug = true` (in a rig) | StatTrak placement and readout clearance, logged as `[st]` / `[st-clear]` |
 
 **Live vs card path.** `still: true` (cards, bakes) and the live viewer differ:
@@ -830,6 +833,93 @@ beside an agent's sleeve. The sleeve is weighted almost entirely to
 `arm_lower_*_TWIST1` and the skin across the upper-arm bones, so the two part
 company at a hard bend. Fading the skin to match the sleeve, and cutting it
 beyond the sleeve's end, changed nothing visible.
+
+### 4.18 The 2048 texture copies, and when the originals load
+
+A weapon's own maps and a custom finish's normal map are 4096² lossless WebP,
+12-20MB each, and each is 85MB on the GPU with its mips. The extraction step
+`texture-sidecars` (`scripts/lighten-assets.mjs`) writes a 2048 copy of every
+model texture over 2048px and of every finish's `g_tNormal` to
+`<root>/lod2k/<same path>`, listed in `<root>/lod2k/manifest.json`, under
+`models/` and `paints/`. The viewer (`src/textureLod.ts`) loads the copy and
+fetches the original only when a zoom would show the difference.
+
+**What reads which.** The viewer's GLB textures and a finish's normal map read
+the copies. Everything else reads the originals, on purpose: card bakes
+(`still`), first person, an agent mounted with patches, and every compositor
+input. The composite is stored and shared, and cards are made from it, so its
+sources are not touched.
+
+**A mount without copies** (no manifest: an older mount, or a paints tree an
+extraction rebuilt) behaves as it did before, plus two requests per page for
+the manifests, which 404.
+
+**Seeing it.** `?lodlog=1` (Developer tab: Texture detail log) traces every swap
+and puts `__lodDebug()` on `window`: the registered textures, and per viewer
+`pxPerTexel` (render pixels per median texel of a 2048 copy) — the swap is at
+`FULL_AT`, 1.0. `?fulltex=1` (Full-size textures) never loads a copy;
+`?lodat=<n>` moves the threshold for one page load (`99` never swaps).
+
+**Measuring a change to it.** Render the same view from the originals
+(`?fulltex=1`), from the originals again (the noise floor) and from the copies
+with the swap off (`?lodat=99`), at a series of wheel steps, and compare the
+screenshots per channel. Move the pointer off the pane first: the viewer draws
+its own cursor glyph. Measured 2026-12-04, Chromium on Metal, 1240x796 pane,
+pixel ratio 1.5 (PSNR over the pane; p99.9 in levels of 255):
+
+| px per median texel | Galil AR \| Control | USP-S \| PC-GRN |
+| --- | --- | --- |
+| as opened (0.59 / 0.71) | 68.4dB, max 5 | 66.7dB, max 14 |
+| 0.90 / 0.85 | 64.2dB, p99.9 1 | 64.3dB, p99.9 1 |
+| 1.02 / 1.09 | 61.3dB, p99.9 2 | 60.3dB, p99.9 2 |
+| 1.16 / 1.23 | 55.2dB, p99.9 6 | 55.6dB, p99.9 5 |
+| 1.89 / 1.78 | 41.3dB, p99.9 38 | 48.0dB, p99.9 15 |
+
+Two renders from the originals differ on a handful of pixels (mean 0.000). At
+a pixel ratio of 2 and in WebKit the curve is the same. After the swap the
+frame is the originals' exactly (WebKit: 0 pixels differ). An unpainted weapon
+also reads its base colour from a copy, which is lossy (q95): the default USP-S
+is 61.1dB as opened and 57.5dB at 0.96.
+
+The density is the MEDIAN over the model's surface, not a low percentile: a
+third of the USP-S is unwrapped at two thirds of the density of the rest, and
+by its 20th percentile the copies "showed" at a zoom where the picture was
+still within a level of the originals. By the median the two weapons come
+apart at the same number.
+
+**What it saved.** The same open before and after, through a local proxy that
+serves the mount from disk over one shared 100 Mbit/s link, composite store
+MISS (first open of that wear and pattern) and HIT:
+
+| | before | after |
+| --- | --- | --- |
+| Galil AR \| Control, HIT | 49.5MB, 5.3s (WebKit 5.5s), GPU 279MB | 13.9MB, 1.4s (WebKit 1.5s), GPU 151MB |
+| Galil AR \| Control, MISS | 87.6MB, 8.8s (WebKit 9.4s), GPU 617MB | 52.1MB, 4.6s (WebKit 5.3s), GPU 489MB |
+| USP-S \| PC-GRN, HIT | 32.6MB, 3.6s (WebKit 3.8s), GPU 279MB | 9.8MB, 1.0s (WebKit 1.4s), GPU 151MB |
+| USP-S \| PC-GRN, MISS | 68.2MB, 7.0s (WebKit 7.8s), GPU 702MB | 45.4MB, 4.2s (WebKit 4.9s), GPU 574MB |
+
+Bytes are what the mount sent before the model appeared; seconds are from the
+Edit press to the model; GPU is every live texture allocation, mips included,
+counted by hooking `texStorage2D`. At 30 Mbit/s the Control went from 15.7s to
+4.0s on a hit and from 26.1s to 14.4s on a miss.
+
+On a miss the rest is the compositor's own sources (a finish's 4096 pattern,
+masks, roughness and grunge: 33MB for the Control), which this does not touch.
+Zooming in past the threshold fetches the originals of what is on the weapon
+(32MB for the Control) and takes the GPU back to what it was; closing the
+viewer puts the copies back.
+
+**Cards are unchanged.** Eight items baked with the branch's bundle against a
+mount with copies, and with the previous bundle: the cards are pixel-identical,
+and the bakes fetched no copy.
+
+**The step.** `tools/texture-sidecars-check.mjs` builds a small mount and checks
+the contract (only adds, only under `lod2k/`, originals byte-identical, colour
+under zero alpha kept exactly, incremental); `tools/texture-lod-check.ts` checks
+the client's bookkeeping against fake textures. Near-lossless WebP at 60 is
+within 2 levels per channel and 32% smaller than exact on a normal map; cwebp
+ignores `-near_lossless` under `-exact`, so a texture with texels under alpha
+255 (a custom finish's normal map is alpha 0 throughout) is encoded exact.
 
 ## 5. Gotchas
 

@@ -55,12 +55,15 @@ import {
   loadAllSidecars,
   loadSidecars,
   registerLod,
+  setSidecarOrigin,
   sidecarFailed,
   sidecarsListed,
   sidecarUrl,
   watchLod,
   type LodWatch,
 } from "./textureLod";
+// textureLod.ts imports nothing, so it is told where the mount is served from.
+setSidecarOrigin(getAssetOrigin);
 import { INCOMPLETE } from "./viewerSentinel";
 // The one media query the viewer answers to. Everything else about layout is a
 // component's business, but "should this move on its own" is the renderer's.
@@ -4257,11 +4260,14 @@ async function buildViewer(
   // or by mountViewer's undo when the build dies first. See leaseGltf.
   const gltfHold = parseHold();
   mounted.undo.push(gltfHold.release);
-  // Two kinds of mount read every texture as extracted, never a 2048 copy
+  // Three kinds of mount read every texture as extracted, never a 2048 copy
   // (GltfVariant.full): a `still` one, which is a card bake and must be the
-  // picture it always was, and a first-person one, which holds the weapon and
-  // the gloves a hand's width from the eye, where the copies would show.
-  const fullTextures = !!(opts?.still || opts?.firstPerson);
+  // picture it always was; a first-person one, which holds the weapon and the
+  // gloves a hand's width from the eye, where the copies would show; and an
+  // agent mounted with patches, whose maps are redrawn into a target the size
+  // of the texture they come from (agentPatches.ts) and then replace it — a
+  // target made from a copy would stay 2048 however far the zoom went.
+  const fullTextures = !!(opts?.still || opts?.firstPerson || opts?.patches?.some(Boolean));
   const loadGltf = (m: string, variant: GltfVariant) =>
     leaseGltf(m, fullTextures ? { ...variant, full: true } : variant, gltfHold);
   /** The textures here that came from 2048 copies, watched for the zoom at

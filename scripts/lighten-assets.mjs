@@ -762,8 +762,8 @@ async function cmdTextureSidecars() {
       let st, size;
       try {
         st = fs.statSync(src);
-        // Anything over 2048² is far larger than this; skips the small files unread.
-        if (st.size < 4096) continue;
+        // Every header is read, whatever the file weighs: a flat 4096² map is
+        // a kilobyte on disk and 85MB on the GPU all the same.
         size = webpSize(headOf(src));
       } catch {
         continue;
