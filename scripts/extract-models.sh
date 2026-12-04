@@ -1803,12 +1803,60 @@ echo ""
 echo "--- TRIAL: exporting inspect scenes…"
 CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
   VANITY_MAPS="${VANITY_MAPS:-de_nuke_vanity}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
-import collections, glob, json, os, re, shutil, struct, subprocess, time
+# MEMORY-CAPPED. The first run exported the whole map with its textures in one
+# CLI process and the box ran out of memory (exit 137, 2026-12-04). So: the
+# cheap facts first and the report written after every phase, then the world
+# without materials (shape only), then with them — each under a watchdog that
+# stops the CLI at a third of what the box has free (at most 4 GB) and records
+# how far it got, instead of letting it take the machine down.
+import collections, glob, json, os, re, shutil, struct, subprocess, threading, time
 
 CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SCENE_RAW"))
 MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_nuke_vanity").split(",") if m.strip()]
 SCENES = os.path.join(DEST, "scenes")
 os.makedirs(SCENES, exist_ok=True)
+
+def mem_available_mb():
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 4096
+
+def rss_mb(pid):
+    try:
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 0
+
+def run(args, budget_mb=None, timeout=3600):
+    """The CLI, watched: stopped past budget_mb resident, or past timeout."""
+    t = time.time()
+    p = subprocess.Popen([CLI, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    out = []
+    reader = threading.Thread(target=lambda: out.append(p.stdout.read()), daemon=True)
+    reader.start()
+    peak, stopped = 0, None
+    while p.poll() is None:
+        peak = max(peak, rss_mb(p.pid))
+        if budget_mb and peak > budget_mb:
+            stopped = f"stopped at {peak} MB resident (budget {budget_mb} MB)"
+            p.kill()
+            break
+        if time.time() - t > timeout:
+            stopped = f"stopped after {timeout}s"
+            p.kill()
+            break
+        time.sleep(0.25)
+    p.wait()
+    reader.join(timeout=5)
+    return {"exitCode": p.returncode, "seconds": round(time.time() - t, 1), "peakMB": peak,
+            "stopped": stopped, "cliTail": "".join(out)[-4000:]}
 
 def glb_json(path):
     with open(path, "rb") as fh:
@@ -1818,64 +1866,84 @@ def glb_json(path):
     clen, ctype = struct.unpack_from("<II", data, 12)
     return json.loads(data[20: 20 + clen]) if ctype == 0x4E4F534A else None
 
-def run(*args, timeout=3600):
-    t = time.time()
-    try:
-        r = subprocess.run([CLI, *args], capture_output=True, text=True, errors="replace", timeout=timeout)
-        out = (r.stdout or "") + (r.stderr or "")
-        return r.returncode, out, time.time() - t
-    except subprocess.TimeoutExpired as e:
-        return -1, f"timed out after {timeout}s", time.time() - t
-
 for name in MAPS:
-    report = {"map": name, "trial": True}
+    report = {"map": name, "trial": True, "memAvailableMB": mem_available_mb()}
+    # This box is the PANEL's box (game servers, the live plugin): a third of
+    # what is free, never more than 4 GB.
+    budget = min(4096, report["memAvailableMB"] // 3)
+    report["budgetMB"] = budget
+    out_json = os.path.join(SCENES, name + ".json")
+    save = lambda: json.dump(report, open(out_json, "w"), indent=1)
     vpk = os.path.join(CS2_DIR, "game", "csgo", "maps", name + ".vpk")
     report["vpk"] = vpk
-    out_json = os.path.join(SCENES, name + ".json")
     if not os.path.exists(vpk):
-        present = sorted(os.path.basename(p) for p in glob.glob(os.path.join(CS2_DIR, "game", "csgo", "maps", "*vanity*")))
         report["error"] = "no such map package on this install"
-        report["vanityPackagesHere"] = present
-        json.dump(report, open(out_json, "w"), indent=1)
-        print(f"!! {name}: {vpk} not found; vanity packages here: {present}")
+        report["vanityPackagesHere"] = sorted(os.path.basename(p) for p in glob.glob(os.path.join(CS2_DIR, "game", "csgo", "maps", "*vanity*")))
+        save()
+        print(f"!! {name}: not found; vanity packages here: {report['vanityPackagesHere']}")
         continue
     report["vpkBytes"] = os.path.getsize(vpk)
 
-    # What the package holds.
-    code, listing, _ = run("-i", vpk, "--vpk_dir")
+    # 1. What the package holds (cheap).
+    listing = subprocess.run([CLI, "-i", vpk, "--vpk_dir"], capture_output=True, text=True, errors="replace").stdout
     paths = [l.split()[0] for l in listing.splitlines() if l.split() and "/" in l.split()[0]]
     report["files"] = len(paths)
     report["byExt"] = dict(collections.Counter(os.path.splitext(p)[1] for p in paths).most_common())
     report["notable"] = [p for p in paths if re.search(r"\.(vwrld_c|vwnod_c|vents_c|vmap_c|vpost_c|vrman_c|vdata_c)$", p)][:300]
+    save()
 
     raw = os.path.join(RAW, name)
     shutil.rmtree(raw, ignore_errors=True)
     os.makedirs(raw)
 
-    # The world, as glTF. The CLI finds the game's pak01 through gameinfo.gi
-    # above the package, which is where the props and materials live.
+    # 2. The entity lump as text (cheap): cameras, the item's spot, the lights.
+    ents = [p for p in paths if p.endswith(".vents_c")]
+    if ents:
+        meta = os.path.join(raw, "_ents")
+        report["entitiesRun"] = run(["-i", vpk, "-o", meta, "-d", "-f", ",".join(ents)], budget, 600)
+        texts = {}
+        for f in glob.glob(os.path.join(meta, "**", "*"), recursive=True):
+            if os.path.isfile(f) and os.path.getsize(f) < 4_000_000:
+                texts[os.path.relpath(f, meta)] = open(f, encoding="utf8", errors="replace").read()
+        report["entities"] = texts
+        save()
+
+    # 3. The world: shape only, then with materials, each under the watchdog.
     world = next((p for p in paths if p.endswith("world.vwrld_c")), None)
     report["world"] = world
-    if world:
-        code, out, secs = run("-i", vpk, "-o", raw, "-d", "-f", world,
-                              "--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt")
-        report["export"] = {"exitCode": code, "seconds": round(secs, 1), "cliTail": out[-4000:]}
-        glbs = sorted(glob.glob(os.path.join(raw, "**", "*.glb"), recursive=True), key=os.path.getsize, reverse=True)
-        report["export"]["glbs"] = [[os.path.relpath(g, raw), os.path.getsize(g)] for g in glbs[:20]]
-        if glbs:
-            src = glbs[0]
-            r = subprocess.run(["node", os.environ["GLB_SOURCE_SPACE"], src], capture_output=True, text=True)
-            report["export"]["sourceSpace"] = "ok" if r.returncode == 0 else ((r.stderr or r.stdout).strip().splitlines() or ["failed"])[-1]
-            doc = glb_json(src) or {}
-            out = os.path.join(SCENES, name + ".glb")
-            shutil.copyfile(src, out)
+    if not world:
+        report["export"] = {"error": "no world.vwrld_c in the package"}
+        save()
+        continue
+    passes = [("shape", ["--gltf_export_format", "glb"]),
+              ("textured", ["--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt"])]
+    for label, flags in passes:
+        out_dir = os.path.join(raw, label)
+        os.makedirs(out_dir, exist_ok=True)
+        r = run(["-i", vpk, "-o", out_dir, "-d", "-f", world, *flags], budget, 3600)
+        glbs = sorted(glob.glob(os.path.join(out_dir, "**", "*.glb"), recursive=True), key=os.path.getsize, reverse=True)
+        r["glbs"] = [[os.path.relpath(g, out_dir), os.path.getsize(g)] for g in glbs[:10]]
+        report.setdefault("export", {})[label] = r
+        save()
+        print(f"---   {name} [{label}]: exit {r['exitCode']}, {r['seconds']}s, peak {r['peakMB']} MB"
+              + (f" — {r['stopped']}" if r["stopped"] else "") + (f", GLB {glbs[0] and os.path.getsize(glbs[0]) / 1e6:.1f}MB" if glbs else ", no GLB"))
+        if not glbs or r["stopped"]:
+            break
+        src = glbs[0]
+        doc = glb_json(src) or {}
+        out = os.path.join(SCENES, f"{name}{'' if label == 'textured' else '.' + label}.glb")
+        shutil.copyfile(src, out)
+        info = {"path": "models/scenes/" + os.path.basename(out), "bytes": os.path.getsize(out),
+                "nodes": len(doc.get("nodes", [])), "meshes": len(doc.get("meshes", [])),
+                "materials": len(doc.get("materials", [])), "images": len(doc.get("images", []))}
+        if label == "textured":
             tex_bytes, copied, missing = 0, 0, 0
             for img in doc.get("images", []) or []:
                 uri = img.get("uri") or ""
                 if not uri or uri.startswith("data:"):
                     continue
                 tgt = os.path.join(DEST, os.path.basename(uri))
-                found = next(iter(glob.glob(os.path.join(raw, "**", os.path.basename(uri)), recursive=True)), None)
+                found = next(iter(glob.glob(os.path.join(out_dir, "**", os.path.basename(uri)), recursive=True)), None)
                 if found:
                     tex_bytes += os.path.getsize(found)
                     if not os.path.exists(tgt) and not os.path.exists(tgt[:-4] + ".webp"):
@@ -1883,34 +1951,13 @@ for name in MAPS:
                         copied += 1
                 else:
                     missing += 1
-            report["glb"] = {
-                "path": "models/scenes/" + name + ".glb", "bytes": os.path.getsize(out),
-                "nodes": len(doc.get("nodes", [])), "meshes": len(doc.get("meshes", [])),
-                "materials": len(doc.get("materials", [])), "images": len(doc.get("images", [])),
-                "textureBytes": tex_bytes, "texturesCopied": copied, "texturesMissing": missing,
-                "materialNames": sorted({m.get("name", "") for m in doc.get("materials", [])})[:150],
-            }
-    else:
-        report["export"] = {"error": "no world.vwrld_c in the package"}
-
-    # The entity lump, as text: the cameras (cam_case*, cam_*inspect*), the spot
-    # the item stands on, and the lights the scene is lit by.
-    ents = [p for p in paths if p.endswith(".vents_c")]
-    if ents:
-        meta = os.path.join(raw, "_ents")
-        run("-i", vpk, "-o", meta, "-d", "-f", ",".join(ents))
-        texts = {}
-        for f in glob.glob(os.path.join(meta, "**", "*"), recursive=True):
-            if os.path.isfile(f) and os.path.getsize(f) < 4_000_000:
-                try:
-                    texts[os.path.relpath(f, meta)] = open(f, encoding="utf8", errors="replace").read()
-                except Exception:
-                    pass
-        report["entities"] = texts
-    json.dump(report, open(out_json, "w"), indent=1)
-    g = report.get("glb")
+            info.update(textureBytes=tex_bytes, texturesCopied=copied, texturesMissing=missing,
+                        materialNames=sorted({m.get("name", "") for m in doc.get("materials", [])})[:150])
+        report.setdefault("glb", {})[label] = info
+        save()
+    g = report.get("glb", {})
     print(f"--- {name}: package {report['vpkBytes'] / 1e6:.1f}MB, {report['files']} files; "
-          + (f"world GLB {g['bytes'] / 1e6:.1f}MB + {g['textureBytes'] / 1e6:.1f}MB textures, {g['meshes']} meshes" if g else "NO GLB (see the report)")
+          + ", ".join(f"{k} GLB {v['bytes'] / 1e6:.1f}MB ({v['meshes']} meshes)" for k, v in g.items())
           + f" -> {out_json}")
 shutil.rmtree(RAW, ignore_errors=True)
 PYEOF
