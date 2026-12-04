@@ -14748,6 +14748,29 @@ async function buildViewer(
    *  lined up on this, so the first view is the game's. */
   const vanityOpenDir = camera.position.clone().sub(controls.target);
   /**
+   * THE ROOM HOLDS STILL; THE WEAPON TURNS (user, 2026-12-04). With a scene
+   * up, the orbit no longer walks the eye round a fixed room: the room — the
+   * scene, the lamps, the reflections — rides with the camera (`roomQ`, the
+   * orbit's turn away from the opening view, applied in applyInspect), so on
+   * screen the weapon is what turns, the way CS2's inspect does. The scene is
+   * drawn from the OPENING view, swayed a few degrees toward where the orbit
+   * went (SCENE_SWAY, the `scenesway` knob) so it still has depth; zoom and pan
+   * reach it damped the same way.
+   */
+  const vanityOpenQuatInv = camera.quaternion.clone().invert();
+  const vanityOpenZoom = camera.zoom || 1;
+  const vanityOpenSph = new THREE.Spherical().setFromVector3(vanityOpenDir);
+  const SCENE_SWAY = { yaw: 0.07, pitch: 0.045, zoom: 0.2, pan: 0.12 };
+  let sceneSway = debugNumber("scenesway", 1);
+  let sceneBlur = debugNumber("sceneblur", 1);
+  const roomQ = new THREE.Quaternion();
+  /** The whole rig's turn this frame: the room's, then the inspect clip's. */
+  const rigQ = new THREE.Quaternion();
+  const bgEye = new THREE.Camera();
+  const bgSph = new THREE.Spherical();
+  const bgShift = { x: 0, y: 0 };
+  const roomFollows = () => !!vanityNow && !opts?.noBackdrop && !fpvCamera;
+  /**
    * CS2's RAIN on the weapon (src/weaponWeather.ts), on a preset that rains.
    * Wet twins of the weapon's materials while it is on, the originals back
    * when it is off: every other preset draws exactly the programs it always
@@ -14771,6 +14794,7 @@ async function buildViewer(
       if (disposed || !rainWanted) return;
       weather.uniforms.uRainDrops.value = tex;
       weather.uniforms.uRainWet.value = debugNumber("rainwet", RAIN_DEFAULTS.wet);
+      weather.uniforms.uRainGlint.value = debugNumber("rainglint", RAIN_DEFAULTS.glint);
       weather.setRain(true);
     });
   }
@@ -15254,28 +15278,39 @@ async function buildViewer(
    * and the model spins away.
    */
   function applyInspect() {
-    if (!inspectAction || inspectApplied) return;
+    if (inspectApplied) return;
+    // A 3D scene's room rides the orbit (see vanityOpenQuatInv) — through this
+    // same open/close pair, with or without a clip.
+    const room = roomFollows();
+    if (!inspectAction && !room) return;
     camBasePos.copy(camera.position);
     camBaseQuat.copy(camera.quaternion);
-    // About the orbit pivot, which is the weapon's own centre: a pure rotation
-    // about it cannot carry the model out of the frame however long it runs.
-    camera.position.sub(controls.target).applyQuaternion(inspectEye).add(controls.target);
-    camera.quaternion.premultiply(inspectEye);
-    camera.updateMatrixWorld(true);
+    if (room) roomQ.copy(camera.quaternion).multiply(vanityOpenQuatInv);
+    else roomQ.identity();
+    // The room's turn first, then the clip's, which carries eye and room alike.
+    if (inspectAction) rigQ.copy(inspectEye).multiply(roomQ);
+    else rigQ.copy(roomQ);
+    if (inspectAction) {
+      // About the orbit pivot, which is the weapon's own centre: a pure rotation
+      // about it cannot carry the model out of the frame however long it runs.
+      camera.position.sub(controls.target).applyQuaternion(inspectEye).add(controls.target);
+      camera.quaternion.premultiply(inspectEye);
+      camera.updateMatrixWorld(true);
+    }
     // A directional light's POSITION is only a direction (its target is the
     // origin and never moves), so those rotate about the origin. The spot is a
     // real point in space and rotates about the pivot along with the eye, which
     // keeps its height over the item exactly as calibrated.
-    key.position.copy(keyBase).applyQuaternion(inspectEye);
-    rim.position.copy(rimBase).applyQuaternion(inspectEye);
-    spot.position.copy(spotBase).sub(controls.target).applyQuaternion(inspectEye).add(controls.target);
-    spot.target.position.copy(spotTargetBase).sub(controls.target).applyQuaternion(inspectEye).add(controls.target);
+    key.position.copy(keyBase).applyQuaternion(rigQ);
+    rim.position.copy(rimBase).applyQuaternion(rigQ);
+    spot.position.copy(spotBase).sub(controls.target).applyQuaternion(rigQ).add(controls.target);
+    spot.target.position.copy(spotTargetBase).sub(controls.target).applyQuaternion(rigQ).add(controls.target);
     spot.target.updateMatrixWorld(true);
     // The environment is the fourth light. three's uniform is the INVERSE of
     // this rotation (it maps a world direction into the map), so setting the
     // scene's rotation to Q makes the map's content appear rotated by Q in the
     // world — which is the same Q the three lamps take.
-    scene.environmentRotation.setFromQuaternion(envQuat.copy(inspectEye).multiply(envBase));
+    scene.environmentRotation.setFromQuaternion(envQuat.copy(rigQ).multiply(envBase));
     inspectApplied = true;
   }
 
@@ -15625,13 +15660,31 @@ async function buildViewer(
     if (vanityBg && vanityNow) {
       vanityBg.mesh.visible = !opts?.noBackdrop && !fpvCamera;
       if (vanityBg.mesh.visible) {
+        // The room holds still (see vanityOpenQuatInv): drawn from the opening
+        // view, swayed toward the orbit by a bounded few degrees — sin() of the
+        // turn, so a full turntable revolution rocks it and comes back.
+        const k = sceneSway;
+        bgSph.setFromVector3(bgEye.position.copy(inspectApplied ? camBasePos : camera.position).sub(controls.target));
+        bgSph.theta = vanityOpenSph.theta + SCENE_SWAY.yaw * k * Math.sin(bgSph.theta - vanityOpenSph.theta);
+        bgSph.phi = vanityOpenSph.phi + SCENE_SWAY.pitch * k * Math.sin(bgSph.phi - vanityOpenSph.phi);
+        bgSph.radius = vanityOpenSph.radius;
+        bgEye.position.setFromSpherical(bgSph).add(controls.target);
+        bgEye.lookAt(controls.target);
+        // The framing inset stays whole (it keeps the weapon clear of a side
+        // panel); the user's pan reaches the room damped.
+        const inset = Number.isNaN(insetApplied) ? 0 : insetApplied;
+        bgShift.x = inset / 2 - panPx.x * SCENE_SWAY.pan * k;
+        bgShift.y = -panPx.y * SCENE_SWAY.pan * k;
         vanityBg.update(
           renderer,
           {
-            position: inspectApplied ? camBasePos : camera.position,
-            quaternion: inspectApplied ? camBaseQuat : camera.quaternion,
+            position: bgEye.position,
+            quaternion: bgEye.quaternion,
             target: controls.target,
             ortho: camera,
+            zoom: vanityOpenZoom * Math.pow(Math.max(1e-3, camera.zoom / vanityOpenZoom), SCENE_SWAY.zoom * k),
+            shift: bgShift,
+            blur: sceneBlur,
           },
           cssW,
           cssH,
@@ -15644,7 +15697,7 @@ async function buildViewer(
       // facing the sky while the weapon turns (csgo_weapon gates them on the
       // world normal's up component).
       rainUp.set(0, 1, 0);
-      if (inspectApplied) rainUp.applyQuaternion(inspectEye);
+      if (inspectApplied) rainUp.applyQuaternion(rigQ);
       weather.uniforms.uRainUp.value.copy(rainUp);
     }
     sizeRenderer();
@@ -15729,7 +15782,10 @@ async function buildViewer(
     if (weather) {
       rainRate = debugNumber("rainspeed", 1);
       if (rainWanted) weather.uniforms.uRainWet.value = debugNumber("rainwet", RAIN_DEFAULTS.wet);
+      weather.uniforms.uRainGlint.value = debugNumber("rainglint", RAIN_DEFAULTS.glint);
     }
+    sceneSway = debugNumber("scenesway", 1);
+    sceneBlur = debugNumber("sceneblur", 1);
     setInspectMotion(debugFlag("inspectanim", true));
     setBloom(debugFlag("bloom", true));
     // Numbers joined this gate for the first-person dials. Bloom's three read

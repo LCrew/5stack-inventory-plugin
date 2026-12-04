@@ -74,6 +74,13 @@ export interface RainUniforms {
   /** The scene's up, in viewer world. The inspect turn rotates the ROOM about
    *  the weapon here (see applyInspect), so "up" turns with it. */
   uRainUp: { value: ThreeNS.Vector3 };
+  /** THE GLINT — not the game's: one more lamp, specular only and mostly on
+   *  the droplets, so they read in a dim scene (RAIN_GLINT). Its strength;
+   *  0 turns it off. */
+  uRainGlint: { value: number };
+  /** Toward the glint lamp, in VIEW space: it stands over the viewer's
+   *  shoulder, so the droplets catch it from wherever the weapon is turned. */
+  uRainGlintDir: { value: ThreeNS.Vector3 };
 }
 
 /**
@@ -84,7 +91,7 @@ export interface RainUniforms {
  * is set from C++), 0.19 being de_ancient_night_vanity's, the one rain map so
  * far; a loaded scene supplies its own.
  */
-export const RAIN_DEFAULTS = { wet: 1, scale: 1, speed: 0.19 };
+export const RAIN_DEFAULTS = { wet: 1, scale: 1, speed: 0.19, glint: 1.5 };
 
 export function createRainUniforms(THREE: Three): RainUniforms {
   return {
@@ -95,6 +102,9 @@ export function createRainUniforms(THREE: Three): RainUniforms {
     uRainDrops: { value: null },
     uRainOrigin: { value: new THREE.Vector3() },
     uRainUp: { value: new THREE.Vector3(0, 1, 0) },
+    uRainGlint: { value: RAIN_DEFAULTS.glint },
+    // Up and a little right of the eye, leaning in from behind it.
+    uRainGlintDir: { value: new THREE.Vector3(0.35, 0.65, 0.68).normalize() },
   };
 }
 
@@ -218,6 +228,8 @@ const RAIN_FRAGMENT_PARS = /* glsl */ `
 uniform sampler2D uRainDrops;
 uniform float uRainWet, uRainScale, uRainSpeed, uRainTimer;
 uniform vec3 uRainOrigin, uRainUp;
+uniform float uRainGlint;
+uniform vec3 uRainGlintDir;
 varying vec3 vRainWP;
 varying vec2 vRainUv;
 varying float vRainObjX;
@@ -294,6 +306,23 @@ void RE_Direct_Rain( const in IncidentLight directLight, const in vec3 geometryP
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Rain
+`;
+
+/**
+ * After the lights: THE GLINT. Not in csgo_weapon — an extra lamp so the
+ * droplets read in a moonlit scene (the user asked for one, 2026-12-04).
+ * Specular only, through the same two-normal GGX as the scene's lamps, at full
+ * strength on a droplet and a fifth of it on the wet film between them: the
+ * weapon's own lighting (its diffuse, the paint) is left as it was.
+ */
+const RAIN_GLINT = /* glsl */ `
+if ( uRainWet > 0.0 && uRainGlint > 0.0 ) {
+  vec3 glintL = normalize( uRainGlintDir );
+  float glintNL = saturate( dot( geometryNormal, glintL ) );
+  float glintW = uRainGlint * mix( 0.2, 1.0, rainDropWrap );
+  reflectedLight.directSpecular += vec3( 0.92, 0.96, 1.0 ) * ( glintNL * glintW )
+    * BRDF_GGX_Rain( glintL, geometryViewDir, rainSpecN, glintNL, material ) * material.multiScatteringCompensation;
+}
 `;
 
 /** Before the colour map is read: the droplet sample and the refraction offset
@@ -401,7 +430,8 @@ export function patchRain(THREE: Three, shader: ThreeNS.WebGLProgramParametersWi
     .replace("#include <map_fragment>", `${RAIN_BEGIN}\n#include <map_fragment>`)
     // After the normal map AND anything a patch added behind it (paint SFX's
     // flakes), before clearcoat and the albedo effects that follow.
-    .replace("#include <clearcoat_normal_fragment_begin>", `${RAIN_MATERIAL}\n#include <clearcoat_normal_fragment_begin>`);
+    .replace("#include <clearcoat_normal_fragment_begin>", `${RAIN_MATERIAL}\n#include <clearcoat_normal_fragment_begin>`)
+    .replace("#include <lights_fragment_end>", `#include <lights_fragment_end>\n${RAIN_GLINT}`);
   for (const c of TEXTURE_CHUNKS) fs = expand(THREE, fs, c);
   // The environment's BRDF and reflection take the specular normal; its
   // irradiance keeps the diffuse one (the game's ambient uses N).

@@ -47,8 +47,12 @@ const CSS = `
 .cs2-cur[data-on="1"] { opacity:1; }
 .cs2-cur svg { display:block; overflow:visible; }
 
-/* Shared stroke language: hairlines, square caps — instrument, not illustration. */
-.cs2-cur [stroke] { fill:none; stroke-linecap:square; stroke-linejoin:miter; vector-effect:non-scaling-stroke; }
+/* Shared stroke language: hairlines, square caps — instrument, not illustration.
+   Every shape here is stroked by its CLASS, never a stroke attribute, so the
+   rule must name the shapes: a [stroke] selector matched nothing and left them
+   at SVG's default black fill — the ring went solid black mid-drag (its
+   opacity rises while orbiting). The dot's own fill outranks this. */
+.cs2-cur circle, .cs2-cur path { fill:none; stroke-linecap:square; stroke-linejoin:miter; vector-effect:non-scaling-stroke; }
 
 .cs2-cur .g { opacity:0; transition:opacity 140ms ease, transform 180ms cubic-bezier(0.22,1,0.36,1); transform-origin:24px 24px; }
 .cs2-cur .dot { fill:#fff; opacity:0.9; }

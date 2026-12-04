@@ -406,6 +406,27 @@ export const NUMBERS: DevNumber[] = [
     dflt: 1, min: 0, max: 20, step: 0.5,
     group: "3D viewer", audience: "developer",
   },
+  {
+    name: "rainglint",
+    label: "Rain glint",
+    hint: "An extra lamp over your shoulder that only the raindrops (and faintly the wet film) catch, so they read in a dim scene. Not in the game. 0 turns it off.",
+    dflt: 1.5, min: 0, max: 6, step: 0.1,
+    group: "3D viewer", audience: "developer",
+  },
+  {
+    name: "scenesway",
+    label: "Scene sway",
+    hint: "How much a 3D scene behind the item moves as you turn it. The room holds still and the item turns; this lets it drift a few degrees with you for depth. 0 holds it dead still.",
+    dflt: 1, min: 0, max: 3, step: 0.1,
+    group: "3D viewer", audience: "developer",
+  },
+  {
+    name: "sceneblur",
+    label: "Scene blur",
+    hint: "Depth of field on a 3D scene behind the item, against the default. 0 is pin sharp.",
+    dflt: 1, min: 0, max: 3, step: 0.1,
+    group: "3D viewer", audience: "developer",
+  },
 ];
 
 const key = (name: string) => `viewer3d.${name}`;

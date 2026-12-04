@@ -395,8 +395,10 @@ export const SCENE_TUNE = {
   /** The scene's own reflections of its probe. */
   envSelf: 0.5,
   maxLamps: 10,
-  /** Depth of field at its widest, as a fraction of the pane's height. */
-  blur: 0.02,
+  /** Depth of field at its widest, as a fraction of the pane's height. Half
+   *  the first cut's 0.02, which melted the ruins into a wash (user, 2026-12-04);
+   *  the `sceneblur` knob scales it. */
+  blur: 0.01,
 };
 
 // ---- Per viewer: the perspective pass and the screen quad --------------------------
@@ -410,10 +412,24 @@ export interface VanityBackdrop {
   /** The yaw that maps the scene onto the viewer's world — the reflections
    *  must turn by it too (scene.environmentRotation). */
   readonly yaw: number;
-  /** Render the scene for this frame's camera, if anything changed. */
+  /**
+   * Render the scene for this frame's camera, if anything changed. `ortho` is
+   * the item's camera; the rest override what is read off it — the viewer
+   * holds the room still, so it passes the OPENING view (plus a little sway)
+   * rather than the orbit's: `zoom` stands in for `ortho.zoom`, `shift` (CSS
+   * px, setViewOffset's sense) for its view offset, `blur` scales SCENE_TUNE.blur.
+   */
   update(
     renderer: ThreeNS.WebGLRenderer,
-    cam: { position: ThreeNS.Vector3; quaternion: ThreeNS.Quaternion; target: ThreeNS.Vector3; ortho: ThreeNS.OrthographicCamera },
+    cam: {
+      position: ThreeNS.Vector3;
+      quaternion: ThreeNS.Quaternion;
+      target: ThreeNS.Vector3;
+      ortho: ThreeNS.OrthographicCamera;
+      zoom?: number;
+      shift?: { x: number; y: number };
+      blur?: number;
+    },
     cssW: number,
     cssH: number,
     itemRadius: number,
@@ -436,6 +452,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   // this changes.
   const lastWorld = new Float64Array(16);
   const lastProj = new Float64Array(16);
+  let lastBlur = NaN;
   let dirty = true;
   const clear = new THREE.Color();
 
@@ -561,20 +578,24 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       // The perspective camera that frames, at the item, what the
       // orthographic one frames.
       const o = cam.ortho;
-      const halfH = (o.top - o.bottom) / (2 * o.zoom);
+      const halfH = (o.top - o.bottom) / (2 * (cam.zoom ?? o.zoom));
       const d = halfH / Math.tan(((v.fov * Math.PI) / 180) / 2);
       persp.quaternion.copy(cam.quaternion);
       persp.position.copy(cam.position).sub(cam.target).normalize().multiplyScalar(d).add(cam.target);
       persp.aspect = (o.right - o.left) / (o.top - o.bottom);
       persp.near = Math.max(0.03, d - itemRadius * 0.6);
       persp.far = 400;
-      if (o.view?.enabled) persp.setViewOffset(o.view.fullWidth, o.view.fullHeight, o.view.offsetX, o.view.offsetY, o.view.width, o.view.height);
+      if (cam.shift) {
+        if (cam.shift.x || cam.shift.y) persp.setViewOffset(cssW, cssH, cam.shift.x, cam.shift.y, cssW, cssH);
+        else persp.clearViewOffset();
+      } else if (o.view?.enabled) persp.setViewOffset(o.view.fullWidth, o.view.fullHeight, o.view.offsetX, o.view.offsetY, o.view.width, o.view.height);
       else persp.clearViewOffset();
+      const blur = SCENE_TUNE.blur * (cam.blur ?? 1);
       persp.updateProjectionMatrix();
       frame.updateMatrixWorld(true);
       const wm = persp.matrixWorld.elements;
       const pm = persp.projectionMatrix.elements;
-      let same = !dirty;
+      let same = !dirty && blur === lastBlur;
       for (let i = 0; i < 16 && same; i++) same = wm[i] === lastWorld[i] && pm[i] === lastProj[i];
       if (same) return;
       for (let i = 0; i < 16; i++) {
@@ -582,6 +603,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         lastProj[i] = pm[i];
       }
       dirty = false;
+      lastBlur = blur;
       renders++;
       const prevTarget = renderer.getRenderTarget();
       renderer.getClearColor(clear);
@@ -602,7 +624,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       u.uBlurry.value = d + Math.max(1, v.dof.farBlurry - v.camDistance);
       u.uAspect.value = w / h;
       u.uTexelY.value = 1 / h;
-      u.uMaxR.value = SCENE_TUNE.blur;
+      u.uMaxR.value = blur;
       renderer.setRenderTarget(rtBlur);
       renderer.render(dofScene, dofCam);
       renderer.setRenderTarget(prevTarget);
