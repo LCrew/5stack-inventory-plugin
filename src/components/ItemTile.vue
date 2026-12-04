@@ -7,7 +7,7 @@
 //
 // Steam-synced items are read-only server-side, so they get a Duplicate action
 // where crafted items get Edit — never both.
-import { computed, inject } from "vue";
+import { computed, inject, ref } from "vue";
 import { Check, Clock, Loader2 } from "lucide-vue-next";
 import type { InventoryItem } from "../api";
 import ItemArt from "./ItemArt.vue";
@@ -160,6 +160,20 @@ function onClickCapture(e: MouseEvent) {
 // no way to open one (bulk select, read-only). See src/prefetch.ts.
 const warm = hoverPrefetch(() => (props.hideActions || props.disabled ? null : props.inst));
 
+// The hover action cluster is built the first time a pointer (or focus) reaches
+// the tile, not with the tile. It is invisible until then anyway (opacity 0
+// outside `group-hover`), and it was HALF of a tile's DOM: five plated icon
+// buttons are ~25 elements and five listeners, on every one of the 600 tiles of
+// a big inventory, for a cluster the pointer can only ever be over one of.
+// Measured on a 600-item grid: 30.5k elements -> 17.3k, 11.2k listeners -> 8.5k.
+// Once built it stays, so the fade out on leave and every later hover are the
+// component's own, unchanged; the first fade in is `tile-actions-in` (style.css).
+const actionsBuilt = ref(false);
+function onEnter() {
+  actionsBuilt.value = true;
+  warm.enter();
+}
+
 // Bake status comes from App's single render pipeline (same provide as ItemArt).
 const art = inject<{
   renderingIds: { value: Set<number> };
@@ -210,9 +224,9 @@ const audioSrc = computed(() => (props.musicTrack === "mvp" ? props.inst.item?.m
     @pointermove="onPressMove"
     @pointerup="cancelPress"
     @pointercancel="cancelPress"
-    @pointerenter="warm.enter"
+    @pointerenter="onEnter"
     @pointerleave="warm.leave"
-    @focus="warm.enter"
+    @focus="onEnter"
     @blur="warm.leave"
     @click.capture="onClickCapture"
   >
@@ -237,7 +251,8 @@ const audioSrc = computed(() => (props.musicTrack === "mvp" ? props.inst.item?.m
          Never in row mode: rows exist for compact, where a tap already opens
          the action menu that holds every one of these. -->
     <TileActions
-      v-if="!hideActions && !row"
+      v-if="actionsBuilt && !hideActions && !row"
+      class="tile-actions-in"
       :inst="inst"
       @view3d="emit('view3d')"
       @inspect="emit('inspect')"

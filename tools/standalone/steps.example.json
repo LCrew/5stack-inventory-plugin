@@ -7,7 +7,7 @@
   },
   {
     "name": "edit the first item (3D editor)",
-    "js": "new Promise(r=>{const t=setInterval(()=>{const e=document.querySelector('[title=\"Edit item\"]'); if(e){clearInterval(t); e.click(); r('ok')}},300)})",
+    "js": "new Promise(r=>{const t=setInterval(()=>{document.querySelector('[data-role=\"item-tile\"]')?.dispatchEvent(new PointerEvent('pointerenter')); const e=document.querySelector('[title=\"Edit item\"]'); if(e){clearInterval(t); e.click(); r('ok')}},300)})",
     "wait": 35000,
     "shot": "editor"
   }

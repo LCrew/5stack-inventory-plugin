@@ -160,11 +160,28 @@
     content-visibility: auto;
     contain-intrinsic-size: auto var(--cis, 120px);
   }
+  /* An inventory tile builds its hover actions on the first hover (ItemTile's
+     `actionsBuilt`), and a transition does not run on an element's first style:
+     without this the cluster would pop in that one time instead of fading like
+     every time after. `@starting-style` gives the new element a "before" to
+     transition from. Where it is not understood the first hover is instant. */
+  @starting-style {
+    [data-cs2-inventory] .tile-actions-in {
+      /* !important: the starting style is a cascade of its own, and there the
+         tile's `group-hover:opacity-100` (already matching) outranks this. */
+      opacity: 0 !important;
+    }
+  }
   /* Loadout cell art: replays when the occupant changes (team switch, weapon
      replace) — a wave across the grid instead of 15 images teleporting. */
   [data-cs2-inventory] .animate-cell-in {
     animation: cs2CellIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
     animation-delay: min(calc(var(--i, 0) * 26ms), 420ms);
+  }
+  /* A card the inventory grid mounted below the fold: no entrance to play
+     (see settleArrivals in InventoryScreen.vue). */
+  [data-cs2-inventory] .animate-cell-in[data-cell-in="off"] {
+    animation: none;
   }
   /* One accent ring ripples out of a slot the moment something lands in it.
      The 1px inner ring is the selection ring — kept in the keyframes because
