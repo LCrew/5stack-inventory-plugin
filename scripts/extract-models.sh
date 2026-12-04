@@ -1885,10 +1885,11 @@ def rss_mb(pid):
         pass
     return 0
 
-def run(args, budget_mb=None, timeout=3600):
-    """The CLI, watched: stopped past budget_mb resident, or past timeout."""
+def run(args, budget_mb=None, timeout=3600, cmd=None):
+    """The CLI (or `cmd`, a whole argv), watched: stopped past budget_mb
+    resident, or past timeout."""
     t = time.time()
-    p = subprocess.Popen([CLI, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    p = subprocess.Popen(cmd or [CLI, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     out = []
     reader = threading.Thread(target=lambda: out.append(p.stdout.read()), daemon=True)
     reader.start()
@@ -2088,13 +2089,17 @@ for name in MAPS:
         lite_glb = os.path.join(SCENES, name + ".view.glb")
         shutil.rmtree(lite_dir, ignore_errors=True)
         lite = os.path.join(os.path.dirname(os.environ["GLB_SOURCE_SPACE"]), "scene-lite.mjs")
+        # Under the same memory watchdog as the CLI: this runs on the panel's
+        # VM, which an unwatched export has run out of memory before. Node's
+        # heap is capped below the budget so it fails on its own first.
         try:
-            r = subprocess.run(["node", lite, os.path.join(SCENES, name + ".glb"), out_json, DEST, lite_glb, lite_dir, f"scenes/{name}/"],
-                               capture_output=True, text=True, errors="replace", timeout=1800)
-            if r.returncode == 0:
-                report["view"] = json.loads(r.stdout.strip().splitlines()[-1])
+            r = run(None, budget, 1800, cmd=["node", f"--max-old-space-size={max(512, budget - 256)}", lite,
+                                            os.path.join(SCENES, name + ".glb"), out_json, DEST, lite_glb, lite_dir, f"scenes/{name}/"])
+            last = (r["cliTail"].strip().splitlines() or [""])[-1]
+            if r["exitCode"] == 0 and not r["stopped"] and last.startswith("{"):
+                report["view"] = {**json.loads(last), "peakMB": r["peakMB"], "seconds": r["seconds"]}
             else:
-                report["view"] = {"error": (r.stderr or r.stdout)[-4000:]}
+                report["view"] = {"error": r["stopped"] or r["cliTail"][-4000:] or f"exit {r['exitCode']}", "peakMB": r["peakMB"]}
         except Exception as e:
             report["view"] = {"error": str(e)}
         if "error" in report["view"]:
