@@ -253,7 +253,7 @@ folders the running backend was installed with. The ids are the script's
 `STEPS` list: `decompile-models rename-models pet-models model-textures
 composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks
 stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art
-music-audio viewmodel-anims precompress stamp`. A scoped run stamps nothing,
+music-audio viewmodel-anims texture-sidecars precompress stamp`. A scoped run stamps nothing,
 so it never makes either backend think the mount changed version.
 `precompress` runs every time, because each run starts by deleting every
 `.gz` copy. Before starting, `step` checks the shared `extract.lock`:

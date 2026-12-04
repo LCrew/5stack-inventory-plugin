@@ -530,6 +530,7 @@ const STEP_LABELS: Record<string, string> = {
   "model-textures": "Compressing model textures",
   "composite-inputs": "Extracting composite inputs",
   "inputs-2048": "Making 2048 composite inputs",
+  "texture-sidecars": "Making 2048 texture copies",
   "charm-anchors": "Reading charm anchors",
   "sticker-markup": "Reading sticker slots",
   "sticker-masks": "Extracting sticker masks",

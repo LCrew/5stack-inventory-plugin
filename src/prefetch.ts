@@ -245,7 +245,7 @@ async function warmModel(model: string, variant: GltfVariant, lane: Lane, intent
   // Only now: the viewer chunk loads in parallel with the GLB rather than
   // in front of it on a first open.
   const v = await viewer3d();
-  const textures = v.gltfTextureUrls(await glb.arrayBuffer(), variant);
+  const textures = await v.gltfTextureUrls(await glb.arrayBuffer(), variant);
   // Checked again, synchronously with the warms below: if loadGltf has taken
   // the GLB meanwhile it is already fetching these itself.
   if (!peekBlob(url)) return;
@@ -274,6 +274,23 @@ async function warmPaint(
   await warmCall(`paint:${material}`, lane, intent, () => v.loadPaintDef(material));
   const def = await v.loadPaintDef(material);
   if (!def || intent.cancelled) return;
+  // The finish's own normal map: drawn straight on the weapon, so the mount
+  // wants it whether the composite is stored or not, and nothing warmed it —
+  // it used to be the last download of an open, asked for after the composite.
+  // On a press always. On a hover only where the mount has its 2048 copy
+  // (~3-5MB); an original is up to 20MB, which is the size a hover never spends.
+  if (def.normal && def.useNormalMap && reason !== "idle") {
+    const press = reason === "open" || reason === "edit";
+    void v
+      .paintNormalUrl(def.normal)
+      .then((u) => {
+        if (intent.cancelled || !(press || u !== v.paintTextureUrl(def.normal!))) return;
+        // Infinity, as for the paint's other textures: once a loader has
+        // taken it, the browser's cache has it.
+        return warmFresh(u, lane, intent, mark, Infinity);
+      })
+      .catch(() => {});
+  }
   // The identity the mount files the composite under — the craft modal's wear
   // and pattern defaults, see craftVisualOpts and compositePaint's `persist`.
   const stem = v.compositeKey({

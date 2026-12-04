@@ -458,7 +458,7 @@ export PROGRESS_FILE
 # previous step, which reads as a hang. (model-textures was added in v9 and did
 # exactly that for one run: several minutes of texture compression with the UI
 # still showing "Mapping models to catalog keys" as the last thing that moved.)
-STEPS=(decompile-models rename-models pet-models case-assets weather-assets scenery-shots vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
+STEPS=(decompile-models rename-models pet-models case-assets weather-assets scenery-shots vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims texture-sidecars precompress stamp)
 
 # Read-modify-write via python: the file is shared with the embedded python
 # steps, and hand-rolling JSON in shell got the quoting wrong the first time.
@@ -555,6 +555,10 @@ cs2_changed() {
 #                                          GLBs' PNGs into webp; it touches no
 #                                          GLB that already references webp)
 #   ONLY_STEPS=inputs-2048    ~0s once made   the 2048 composite-input copies
+#   ONLY_STEPS=texture-sidecars  ~0s once made, 15-40 min the first time (niced,
+#                                three textures at a time)   the viewer's 2048
+#                                copies of the 4096 model textures and paint
+#                                normal maps (<root>/lod2k/)
 #
 # `precompress` runs on every run, scoped or not (add it to SKIP_STEPS to stop
 # it): each run starts by deleting every .gz, so it is what puts them back.
@@ -6582,6 +6586,42 @@ else
   echo "!! Viewmodel extraction failed — first person will have no animations on this instance."
 fi
 
+fi
+
+# ---- 5c2. LCrew fork: 2048 copies of the big textures, for the viewer ----------
+# A weapon's own maps and a custom finish's normal map are 4096² lossless WebP,
+# 12-20MB each, and the 3D view waited for all of them: the Galil AR | Control
+# downloaded 60.6MB before it appeared, 45MB of it three such files, each 85MB
+# on the GPU with its mips. At the size a weapon opens at, the GPU samples them
+# at their 2048 mip or smaller, so this writes that mip as a file —
+# <root>/lod2k/<same path>, listed in <root>/lod2k/manifest.json, under both
+# models/ and paints/ — and the viewer loads it, fetching the original only when
+# a zoom would show the difference (src/textureLod.ts). 45MB becomes ~10MB.
+#
+# ADDITIVE, AND NO VERSION BUMP. Nothing existing is renamed, rewritten or
+# re-encoded; the copies are in directories of their own that no other reader
+# looks in. The installed plugin shares this mount and keeps loading exactly
+# what it loads today, and so does a client of this fork with no manifest to
+# read. Card bakes read the originals too (GltfVariant.full).
+#
+# AFTER the paint chain, deliberately: that step replaces the whole paints tree
+# (and rebuilds it from scratch on a CS2 build change), so copies made before it
+# would be gone, or made from textures it was about to replace. Before
+# precompress, which gzips the models manifest.
+#
+# Cheap enough to sit in every run: a copy is rebuilt only when its source
+# changed, so after the first time it stats the files and exits. The first time
+# is a few seconds a texture, niced, three at a time (SIDECAR_JOBS), holding
+# back while the machine is short of memory. See scripts/lighten-assets.mjs.
+if step_if "texture-sidecars"; then
+  echo ""
+  echo "--- Making 2048 copies of the larger model textures and paint normal maps…"
+  # Not fatal: without the copies every client loads the full-size textures,
+  # which is what they did before this step existed.
+  if ! node "$(dirname "$0")/lighten-assets.mjs" texture-sidecars \
+      --models "$DEST" --paints "${OUT_DIR:-$WORK}/paints" --step texture-sidecars; then
+    echo "!! Texture copies failed — clients load the full-size textures."
+  fi
 fi
 
 # ---- 5d. Precompressed siblings ----------------------------------------------

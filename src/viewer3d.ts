@@ -46,10 +46,24 @@ import { compositeGlove, gloveLegacySeedMoves, loadGlovePaintDef } from "./glove
 import { compositeGloveModern, gloveSeedMoves, loadGloveModernDef } from "./gloveCompositeModern";
 import { isQuadModel } from "./viewerModel";
 import { hasModel, modelUrlFor } from "./modelAvailability";
-import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
+import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrl, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
 import { releaseInputTextures, trimInputTextures } from "./textureBudget";
 import { loadTextureOffThread } from "./bitmapTexture";
+import {
+  gltfFullLoader,
+  loadAllSidecars,
+  loadSidecars,
+  registerLod,
+  setSidecarOrigin,
+  sidecarFailed,
+  sidecarsListed,
+  sidecarUrl,
+  watchLod,
+  type LodWatch,
+} from "./textureLod";
+// textureLod.ts imports nothing, so it is told where the mount is served from.
+setSidecarOrigin(getAssetOrigin);
 import { INCOMPLETE } from "./viewerSentinel";
 // The one media query the viewer answers to. Everything else about layout is a
 // component's business, but "should this move on its own" is the renderer's.
@@ -709,6 +723,9 @@ export interface GltfVariant {
   /** Shape only — every image skipped. For a mount that is measured, never
    *  looked at (weaponOutline). */
   bare?: boolean;
+  /** The textures as extracted, never their 2048 copies (src/textureLod.ts).
+   *  Every `still` mount: a card bake must be the picture it always was. */
+  full?: boolean;
 }
 
 /** 1x1 transparent PNG. Stands in for an image we have decided not to fetch. */
@@ -819,28 +836,33 @@ function discardableImages(json: Record<string, unknown>, variant: GltfVariant):
   return drop;
 }
 
+/** The file a GLB texture URL names, as the GLB's JSON spells it. */
+const gltfTextureFile = (url: string) => decodeURIComponent(url.split("/").pop()?.split("?")[0] ?? "");
+
 /** What loadGltf's URL modifier turns a GLB texture URL into: BLANK_PNG for an
- *  image `drop` skips, otherwise the version-stamped URL that is fetched. */
-function gltfTextureUrl(url: string, drop: Set<string>): string {
+ *  image `drop` skips, otherwise the version-stamped URL that is fetched —
+ *  the texture's 2048 copy where the mount has one, unless `full`. Needs the
+ *  models manifest read first (loadSidecars), or it names the original. */
+function gltfTextureUrl(url: string, drop: Set<string>, full: boolean): string {
   if (/^(data|blob):/.test(url)) return url;
-  const file = decodeURIComponent(url.split("/").pop()?.split("?")[0] ?? "");
-  if (drop.has(file)) return BLANK_PNG;
+  if (drop.has(gltfTextureFile(url))) return BLANK_PNG;
   // The GLB's sibling textures are referenced by bare filename, and this is
   // the only place their URLs exist — so the extraction stamp has to be
   // applied here or the biggest files on the mount stay uncacheable.
-  return /[?&]v=/.test(url) ? url : withAssetVersion(url);
+  const stamped = /[?&]v=/.test(url) ? url : withAssetVersion(url);
+  return (full ? null : sidecarUrl(stamped)) ?? stamped;
 }
 
 /** The texture URLs a parse of this GLB will request, spelled exactly as the
  *  URL modifier spells them. Only the relative URIs the extraction writes;
  *  anything else is left to the loader. */
-function keptTextureUrls(json: Record<string, unknown>, drop: Set<string>): string[] {
+function keptTextureUrls(json: Record<string, unknown>, drop: Set<string>, full: boolean): string[] {
   const base = `${getAssetOrigin()}/models/`;
   const out: string[] = [];
   for (const img of (json as { images?: { uri?: string }[] }).images ?? []) {
     const uri = img.uri;
     if (!uri || /^([a-z][a-z0-9+.-]*:|\/)/i.test(uri)) continue;
-    const url = gltfTextureUrl(base + uri, drop);
+    const url = gltfTextureUrl(base + uri, drop, full);
     if (url !== BLANK_PNG) out.push(url);
   }
   return out;
@@ -853,9 +875,63 @@ function keptTextureUrls(json: Record<string, unknown>, drop: Set<string>): stri
  * wasted or an un-warmed download, never a wrong texture, but it would cost it
  * on every hover.
  */
-export function gltfTextureUrls(buf: ArrayBuffer, variant: GltfVariant): string[] {
+export async function gltfTextureUrls(buf: ArrayBuffer, variant: GltfVariant): Promise<string[]> {
   const json = glbJson(buf);
-  return json ? keptTextureUrls(json, discardableImages(json, variant)) : [];
+  if (!json) return [];
+  // The 2048 copies are what a mount fetches: know which exist before naming them.
+  if (!variant.full) await loadSidecars("models");
+  return keptTextureUrls(json, discardableImages(json, variant), !!variant.full);
+}
+
+/**
+ * Tell src/textureLod.ts which of a parse's textures came from 2048 copies, and
+ * where their originals are. `copies` is filename -> original URL, as the URL
+ * modifier recorded it.
+ *
+ * Read off the loader's own record of which texture came from which image
+ * (parser.associations), then widened to every texture sharing that image:
+ * GLTFLoader clones a texture per sampler and per UV set, and a clone is not
+ * always in that record.
+ */
+function registerGltfLods(
+  THREE: typeof import("three"),
+  gltf: Gltf,
+  json: Record<string, unknown>,
+  copies: Map<string, string>,
+) {
+  if (!copies.size) return;
+  const j = json as { images?: { uri?: string }[]; textures?: { source?: number }[] };
+  const associations = gltf.parser.associations as unknown as Map<unknown, { textures?: number } | undefined>;
+  const originalOf = new Map<import("three").Texture["source"], string>();
+  for (const [obj, ref] of associations) {
+    const tex = obj as import("three").Texture;
+    if (!tex?.isTexture || ref?.textures == null) continue;
+    const src = j.textures?.[ref.textures]?.source;
+    const uri = src == null ? null : j.images?.[src]?.uri;
+    const original = uri ? copies.get(gltfTextureFile(uri)) : undefined;
+    if (original) originalOf.set(tex.source, original);
+  }
+  if (!originalOf.size) return;
+  const groups = new Map<import("three").Texture["source"], Set<import("three").Texture>>();
+  const take = (v: unknown) => {
+    const tex = v as import("three").Texture | null;
+    if (!tex?.isTexture || !originalOf.has(tex.source)) return;
+    (groups.get(tex.source) ?? groups.set(tex.source, new Set()).get(tex.source)!).add(tex);
+  };
+  for (const obj of associations.keys()) take(obj);
+  for (const scene of gltf.scenes?.length ? gltf.scenes : [gltf.scene]) {
+    scene?.traverse((o) => {
+      const mats = (o as import("three").Mesh).material;
+      for (const m of Array.isArray(mats) ? mats : mats ? [mats] : []) {
+        const rec = m as unknown as Record<string, unknown>;
+        for (const k of Object.keys(rec)) take(rec[k]);
+      }
+    });
+  }
+  for (const [source, textures] of groups) {
+    const original = originalOf.get(source)!;
+    registerLod([...textures], original, gltfFullLoader(THREE, source, original));
+  }
 }
 
 const COARSE_POINTER = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
@@ -885,9 +961,17 @@ const GLTF_CACHE_BYTES =
   1024 *
   1024;
 const gltfCache = new ParseCache<Gltf>(GLTF_CACHE_MAX, GLTF_CACHE_BYTES);
+/** Model -> whether any of its GLB's textures has a 2048 copy. Learned by its
+ *  first parse; see the cache key in leaseGltf. */
+const modelHasCopies = new Map<string, boolean>();
 /** The parse for `model`, leased to `hold` — release that when done with it. */
 function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promise<Gltf> {
-  const key = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.bare ? "|bare" : ""}`;
+  // `full` is a parse of its own only where it can differ: for a model none of
+  // whose textures has a 2048 copy — every model, on a mount without them — a
+  // card bake and a viewer share one parse, as they always did. (Until a
+  // model's first parse has said which it is, a bake is kept apart.)
+  const apart = !!variant.full && !variant.bare && sidecarsListed("models") !== false && modelHasCopies.get(model) !== false;
+  const key = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.bare ? "|bare" : ""}${apart ? "|full" : ""}`;
   // Hit or miss, this parse is in use — src/prefetch.ts won't warm it again,
   // until the cache frees it (the last argument below).
   const useKey = gltfUseKey(modelUrlFor(model), variant);
@@ -899,11 +983,22 @@ function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promis
     // possible while there is still something to skip.
     // prefetchedFetch: from src/prefetch.ts's store when a hover or a press
     // already fetched it, otherwise this exact fetch.
+    // Alongside it, which textures have 2048 copies — both manifests, so the
+    // paint's own normal map does not wait for the other one later.
+    const sidecars = loadAllSidecars();
     const buf = await prefetchedFetch(modelUrlFor(model)).then((r) => {
       if (!r.ok) throw new Error(`model ${model}: HTTP ${r.status}`);
       return r.arrayBuffer();
     });
+    await sidecars;
     const json = glbJson(buf);
+    if (json) {
+      const base = `${getAssetOrigin()}/models/`;
+      modelHasCopies.set(
+        model,
+        ((json as { images?: { uri?: string }[] }).images ?? []).some((i) => !!i.uri && !!sidecarUrl(withAssetVersion(base + i.uri))),
+      );
+    }
     const drop = !json
       ? new Set<string>()
       : variant.bare
@@ -912,25 +1007,50 @@ function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promis
     // Textures a warm is still downloading are waited for rather than asked
     // for a second time — the modifier below can only hand over what is
     // already held. Free when nothing was warmed.
-    if (json) await settlePrefetched(keptTextureUrls(json, drop));
-
-    // A loader-local manager, NOT three's default one: a URL modifier on the
-    // default manager would rewrite every texture every other loader in the app
-    // ever fetches.
-    const manager = new THREE.LoadingManager();
-    manager.setURLModifier((url) => {
-      const out = gltfTextureUrl(url, drop);
-      if (out === BLANK_PNG || /^(data|blob):/.test(out)) return out;
-      // A warmed texture loads from its held bytes, through the same loader.
-      return prefetchedUrlSync(out) ?? out;
-    });
-    const loader = new GLTFLoader(manager);
-    // Textures are flat-copied to the models ROOT, but a .glb in a subdirectory
-    // (extra/, knives/) references them by RELATIVE uri — which would resolve to
-    // its own folder and 404, rendering the model untextured white. Parse
-    // against the root so those resolve. Harmless for top-level models, whose
-    // folder already IS the root.
-    return loader.parseAsync(buf, `${getAssetOrigin()}/models/`);
+    const parse = async (): Promise<Gltf> => {
+      if (json) await settlePrefetched(keptTextureUrls(json, drop, !!variant.full));
+      /** Filename -> original URL, for every texture loaded from its 2048 copy. */
+      const copies = new Map<string, string>();
+      /** What the loader was handed for a copy -> that filename. */
+      const copyRequests = new Map<string, string>();
+      const failed: string[] = [];
+      // A loader-local manager, NOT three's default one: a URL modifier on the
+      // default manager would rewrite every texture every other loader in the app
+      // ever fetches.
+      const manager = new THREE.LoadingManager();
+      manager.onError = (url) => failed.push(url);
+      manager.setURLModifier((url) => {
+        const original = gltfTextureUrl(url, drop, true);
+        if (original === BLANK_PNG || /^(data|blob):/.test(original)) return original;
+        const out = variant.full ? original : gltfTextureUrl(url, drop, false);
+        // A warmed texture loads from its held bytes, through the same loader.
+        const src = prefetchedUrlSync(out) ?? out;
+        if (out !== original) {
+          copies.set(gltfTextureFile(url), original);
+          copyRequests.set(src, gltfTextureFile(url));
+        }
+        return src;
+      });
+      const loader = new GLTFLoader(manager);
+      // Textures are flat-copied to the models ROOT, but a .glb in a subdirectory
+      // (extra/, knives/) references them by RELATIVE uri — which would resolve to
+      // its own folder and 404, rendering the model untextured white. Parse
+      // against the root so those resolve. Harmless for top-level models, whose
+      // folder already IS the root.
+      const gltf = await loader.parseAsync(buf, `${getAssetOrigin()}/models/`);
+      // A copy the manifest lists but the server did not have (a pod whose
+      // mount is a run behind): GLTFLoader leaves that slot empty, which is a
+      // model with no normal map. Parse again, those textures from their
+      // originals — sidecarFailed makes that the answer for the session.
+      const lost = failed.flatMap((u) => (copyRequests.has(u) ? [copies.get(copyRequests.get(u)!)!] : []));
+      if (lost.length) {
+        for (const original of lost) sidecarFailed(original);
+        return parse();
+      }
+      if (json) registerGltfLods(THREE, gltf, json, copies);
+      return gltf;
+    };
+    return parse();
   }, hold, () => forgetPrefetchUse(useKey));
 }
 
@@ -2527,22 +2647,59 @@ export const viewersIdle = () =>
  */
 const PAINT_NORMAL_MAX = COARSE_POINTER ? 2 : 4;
 const paintNormals = new Map<string, Promise<import("three").Texture | null>>();
+/**
+ * The URL a viewer loads a paint's normal map from: its 2048 copy where the
+ * mount has one (src/textureLod.ts), unless `full`. For src/prefetch.ts, which
+ * must warm the file the mount will ask for.
+ */
+export async function paintNormalUrl(path: string, full = false): Promise<string> {
+  const url = paintTextureUrl(path);
+  if (full) return url;
+  await loadSidecars("paints");
+  return sidecarUrl(url) ?? url;
+}
 function paintNormalTexture(
   THREE: typeof import("three"),
   renderer: import("three").WebGLRenderer,
   url: string,
+  /** The original, never its 2048 copy: a card bake. */
+  full: boolean,
 ): Promise<import("three").Texture | null> {
-  const hit = paintNormals.get(url);
+  // Which file it is depends on the paints manifest. Read once per page, and
+  // already under way since the GLB was asked for.
+  if (!full && sidecarsListed("paints") === undefined) {
+    return loadSidecars("paints").then(() => paintNormalTexture(THREE, renderer, url, full));
+  }
+  const copy = full ? null : sidecarUrl(url);
+  // The copy is a different texture from the original; a paint with no copy has
+  // one entry, shared by viewers and bakes as it always was.
+  const key = copy ? `${url}|2048` : url;
+  const hit = paintNormals.get(key);
   if (hit) {
     // Refresh LRU order.
-    paintNormals.delete(url);
-    paintNormals.set(url, hit);
+    paintNormals.delete(key);
+    paintNormals.set(key, hit);
     return hit;
   }
   // Decoded off the main thread where that gives the same pixels
   // (bitmapTexture.ts) — through TextureLoader the 4096 upload below was the
   // browser decoding the file a second time, ~200ms inside texSubImage2D.
-  const p = loadTextureOffThread(THREE, url, { flipY: false })
+  // prefetchedUrl: held bytes when src/prefetch.ts warmed this file.
+  const load = (u: string) => prefetchedUrl(u).then((src) => loadTextureOffThread(THREE, src, { flipY: false }));
+  const p = (copy
+    ? load(copy).then(
+        (t) => {
+          registerLod([t], url, () => loadTextureOffThread(THREE, url, { flipY: false }).then((hi) => hi.source));
+          return t;
+        },
+        // Listed, but not there (a pod whose mount is a run behind).
+        () => {
+          sidecarFailed(url);
+          return load(url);
+        },
+      )
+    : load(url)
+  )
     .then((t) => {
       t.flipY = false;
       t.channel = 0; // paint UV = the weapon material's own uv set
@@ -2551,7 +2708,7 @@ function paintNormalTexture(
       return t;
     })
     .catch(() => null);
-  paintNormals.set(url, p);
+  paintNormals.set(key, p);
   while (paintNormals.size > PAINT_NORMAL_MAX) {
     const oldest = paintNormals.keys().next().value as string;
     const victim = paintNormals.get(oldest)!;
@@ -4103,7 +4260,20 @@ async function buildViewer(
   // or by mountViewer's undo when the build dies first. See leaseGltf.
   const gltfHold = parseHold();
   mounted.undo.push(gltfHold.release);
-  const loadGltf = (m: string, variant: GltfVariant) => leaseGltf(m, variant, gltfHold);
+  // Three kinds of mount read every texture as extracted, never a 2048 copy
+  // (GltfVariant.full): a `still` one, which is a card bake and must be the
+  // picture it always was; a first-person one, which holds the weapon and the
+  // gloves a hand's width from the eye, where the copies would show; and an
+  // agent mounted with patches, whose maps are redrawn into a target the size
+  // of the texture they come from (agentPatches.ts) and then replace it — a
+  // target made from a copy would stay 2048 however far the zoom went.
+  const fullTextures = !!(opts?.still || opts?.firstPerson || opts?.patches?.some(Boolean));
+  const loadGltf = (m: string, variant: GltfVariant) =>
+    leaseGltf(m, fullTextures ? { ...variant, full: true } : variant, gltfHold);
+  /** The textures here that came from 2048 copies, watched for the zoom at
+   *  which their originals would show — see src/textureLod.ts. */
+  let lodWatch: LodWatch | null = null;
+  mounted.undo.push(() => lodWatch?.dispose());
   // A studio rig (every card bake among them) starts its HDRI download now, so
   // it arrives alongside three and the GLB instead of after them.
   if (rigUsesStudioEnv(mountRig(opts))) void loadStudioHdr();
@@ -5305,6 +5475,19 @@ async function buildViewer(
       // already allocated by this point.
       throwIfAborted(signal);
       if (paint) {
+        // Custom paint jobs ship their own normal map (paint-UV space).
+        // Gated on paint.useNormalMap, NOT on the texture existing: these
+        // materials ship a real g_tNormal even with the switch off, so keying
+        // off presence bump-maps surfaces CS2 shades flat. See PaintDef.
+        //
+        // STARTED HERE, awaited after the composite: it used to be asked for
+        // only once the composite was done, one more download (20MB for the
+        // Galil AR | Control's) queued behind everything else. It never rejects
+        // (a miss is null), so nothing is left unhandled if the composite throws.
+        const normalLoad =
+          paint.normal && paint.useNormalMap
+            ? paintNormalTexture(THREE, renderer, paintTextureUrl(paint.normal), fullTextures)
+            : null;
         const comp = await compositePaint(THREE, renderer, paint, {
           wear: opts?.wear ?? 0,
           seed: opts?.seed ?? 0,
@@ -5333,13 +5516,7 @@ async function buildViewer(
         // build any missing texture means what's on screen isn't the real skin.
         paintWasIncomplete = !!comp?.incomplete;
         if (!comp) paintFailed = true;
-        // Custom paint jobs ship their own normal map (paint-UV space).
-        // Gated on paint.useNormalMap, NOT on the texture existing: these
-        // materials ship a real g_tNormal even with the switch off, so keying
-        // off presence bump-maps surfaces CS2 shades flat. See PaintDef.
-        const normalTex = paint.normal && paint.useNormalMap
-          ? await paintNormalTexture(THREE, renderer, await paintTextureUrl(paint.normal))
-          : null;
+        const normalTex = normalLoad ? await normalLoad : null;
         if (comp) {
           releaseComposite = comp.release;
           // Glitter and pearlescence are view-dependent, so CS2 shades them in
@@ -16073,7 +16250,16 @@ async function buildViewer(
     if (!firstFrameDone) {
       firstFrameDone = true;
       mt.mark("first");
+      // After the first frame, so the model is on screen before anything here
+      // can ask for more. Null on every mount whose textures are the originals.
+      if (!fullTextures) {
+        object.updateWorldMatrix(true, true);
+        lodWatch = watchLod(renderer, weaponMeshes);
+      }
     }
+    // Zoomed in far enough that a texel of a 2048 copy is about a pixel: fetch
+    // the originals and swap them in (once; they go back when this viewer does).
+    if (lodWatch) lodWatch.check(renderer.getPixelRatio() / worldPerPx());
     if (perfHud) perfSample(t0, tCtrl, tCharm, performance.now());
     raf = requestAnimationFrame(renderLoop);
   };
@@ -16924,6 +17110,11 @@ async function buildViewer(
       disposed = true;
       release();
       cancelAnimationFrame(raf);
+      // Before the parses are given back (gltfHold, below): the originals this
+      // viewer zoomed in for are closed and the 2048 copies put back, so the
+      // parse cache holds what it measured.
+      lodWatch?.dispose();
+      lodWatch = null;
       dropSharedCanvas();
       // The 3D scene is shared: this viewer's reference goes, and the scene
       // with it if no other viewer holds one. The wet twins are this viewer's.
