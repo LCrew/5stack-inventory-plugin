@@ -2,8 +2,11 @@
 // SCENERY: where the item is shown — the viewer's backdrop and lighting, as a
 // deck of picture cards rather than a line in the settings panel.
 //
-// The same choice as the settings panel's "Lighting" (the `env` dev choice):
-// picking here writes it, so the two never disagree. Each card is a screenshot
+// The same choice as the settings panel's "Scenery" (the `env` dev choice):
+// picking here writes it, so the two never disagree. Two decks: PICTURES
+// (CS2's own map screenshots, still behind the item — instant) and 3D SCENES
+// (CS2's inspect scenes, live — listed only once this mount has exported
+// them). The studio rigs are not offered (ViewerEnvironment.scenery). Each card is a screenshot
 // of the same AK-47 under that scenery (src/assets/scenery/<key>.webp, taken
 // from the live viewer), with what the scenery does to an item marked in its
 // corner — 3D for CS2's own inspect scene, a droplet for rain, a snowflake for
@@ -16,8 +19,9 @@
 // stage): turn, tilt and move the scene's camera, then read off the numbers.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Box, ChevronDown, Droplets, Image as ImageIcon, Move3d, Snowflake } from "lucide-vue-next";
-import { choiceValue, choicesVersion, flagValue, flagsVersion, setChoice } from "../devFlags";
-import { VIEWER_ENVIRONMENTS, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
+import { choiceValue, choicesVersion, setChoice } from "../devFlags";
+import { SCENERIES, VIEWER_ENVIRONMENTS, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
+import { isScenePattern, resolveSceneMap, sceneIndex } from "../sceneIndex";
 import { sceneCamAdjusting } from "../sceneCam";
 import { isCompact } from "../responsive";
 import { Z } from "../zLayers";
@@ -50,14 +54,32 @@ const current = computed(() => {
   void choicesVersion.value;
   return choiceValue("env");
 });
-const currentEnv = computed(() => VIEWER_ENVIRONMENTS.find((e) => e.key === current.value) ?? VIEWER_ENVIRONMENTS[0]);
+const currentEnv = computed(() => VIEWER_ENVIRONMENTS.find((e) => e.key === current.value) ?? SCENERIES[0]);
 const currentWeather = computed(() => presetWeather(currentEnv.value));
-/** The cards: a developer's 3D presets only with "3D scene presets" on (or
- *  while one of them is the pick, so it never vanishes from under you). */
-const cards = computed(() => {
-  void flagsVersion.value;
-  const dev = flagValue("scenes3d");
-  return VIEWER_ENVIRONMENTS.filter((e) => !e.dev || dev || e.key === current.value);
+/**
+ * The 3D scenes this mount has exported (models/scenes/index.json): a card for
+ * a scene the server does not have would open onto nothing. Asked when the
+ * panel first opens; until the answer, only the current pick shows.
+ */
+const onMount = ref<Set<string> | null>(null);
+async function checkScenes() {
+  const index = await sceneIndex();
+  const have = new Set<string>();
+  for (const e of SCENERIES) {
+    const m = e.vanity?.map;
+    if (!m) continue;
+    const found = isScenePattern(m) ? await resolveSceneMap(m) : index.some((s) => s.map === m && s.view) ? m : null;
+    if (found) have.add(e.key);
+  }
+  onMount.value = have;
+}
+/** Two decks: CS2's pictures, then its 3D scenes. */
+const groups = computed(() => {
+  const shown = SCENERIES.filter((e) => e.scenery !== "3d" || e.key === current.value || onMount.value?.has(e.key));
+  return [
+    { key: "picture", title: "Pictures", note: "CS2's own screenshots · instant", cards: shown.filter((e) => e.scenery !== "3d") },
+    { key: "3d", title: "3D scenes", note: "CS2's inspect scenes, live · heavier", cards: shown.filter((e) => e.scenery === "3d") },
+  ].filter((g) => g.cards.length);
 });
 
 const open = ref(false);
@@ -97,6 +119,7 @@ function onKey(e: KeyboardEvent) {
 
 watch(open, async (o) => {
   if (o) {
+    if (!onMount.value) void checkScenes();
     acc.value = getComputedStyle(root.value!).getPropertyValue("--acc").trim();
     place();
     await nextTick();
@@ -168,9 +191,14 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
             <span class="truncate text-f11 text-muted-foreground">Where the item is shown</span>
           </div>
           <div class="overflow-y-auto p-3">
+            <template v-for="(g, gi) in groups" :key="g.key">
+            <div class="flex items-baseline justify-between gap-3 px-0.5 pb-1.5" :class="gi ? 'pt-3' : ''">
+              <span class="text-f11 font-semibold uppercase tracking-cs2 text-muted-foreground">{{ g.title }}</span>
+              <span class="truncate text-f11 text-muted-foreground">{{ g.note }}</span>
+            </div>
             <div class="grid gap-2.5" :style="{ gridTemplateColumns: `repeat(${box.width < 420 ? 2 : 3}, minmax(0, 1fr))` }">
               <button
-                v-for="e in cards"
+                v-for="e in g.cards"
                 :key="e.key"
                 class="group relative overflow-hidden rounded-lg text-left transition-transform active:scale-95"
                 :style="{
@@ -208,6 +236,7 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
                 </span>
               </button>
             </div>
+            </template>
           </div>
           <!-- A 3D scene's camera: line it up, then hand over the numbers. -->
           <div v-if="currentEnv.vanity" class="flex items-center justify-between gap-3 border-t border-border px-4 py-2.5">

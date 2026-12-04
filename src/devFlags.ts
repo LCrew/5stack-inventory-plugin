@@ -17,7 +17,7 @@
  * sets it. A shared debug URL from before this file keeps working.
  */
 import { ref } from "vue";
-import { DEFAULT_ENVIRONMENT, VIEWER_ENVIRONMENTS } from "./viewerEnvironments";
+import { DEFAULT_ENVIRONMENT, SCENERIES } from "./viewerEnvironments";
 
 export interface DevFlag {
   /** The `?name=1` param and the localStorage suffix. */
@@ -71,15 +71,6 @@ export const FLAGS: DevFlag[] = [
     label: "Log the price path",
     hint: "Prints one console line per step of the price pipeline — what was armed, what request went out, what came back and whether it was kept. The figure and its readings arrive from three different calls, and when one of them goes missing this says which.",
     dflt: false,
-    group: "3D viewer",
-    audience: "developer",
-  },
-  {
-    name: "scenes3d",
-    label: "3D scene presets",
-    hint: "Lists CS2's inspect scenes in 3D in the Scenery picker (Ancient (night) · 3D, Cobblestone · 3D, Italy · 3D): the scenes the picture presets are shot from. Line one up with Scenery → Adjust camera, then hand the numbers over to re-shoot its picture.",
-    dflt: false,
-    remount: false,
     group: "3D viewer",
     audience: "developer",
   },
@@ -538,10 +529,12 @@ export interface DevChoice {
 export const CHOICES: DevChoice[] = [
   {
     name: "env",
-    label: "Lighting",
+    label: "Scenery",
     hint: "Which rig the viewer lights an item under. Item CARDS are baked under the server's rig (Studio unless it names another), whatever this says — a card is cached against its render key, so a preset baked into one could never be told apart from a bug.",
     dflt: DEFAULT_ENVIRONMENT,
-    options: VIEWER_ENVIRONMENTS.map((e) => ({ value: e.key, label: e.label, hint: e.hint })),
+    // Sceneries only: a stored studio rig from an older build falls back to
+    // the default (choiceValue validates against these).
+    options: SCENERIES.map((e) => ({ value: e.key, label: e.label, hint: e.hint })),
     // Live: a preset is five intensities and an env rotation, and the viewer
     // re-assigns them on the lights it already has. It was remount-gated only
     // because the rig was read once at mount, which made picking a preset update

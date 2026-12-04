@@ -137,12 +137,13 @@ export interface ViewerEnvironment {
    */
   weather?: { rain?: boolean; frost?: boolean };
   /**
-   * A DEVELOPER's preset: the picker lists it only with "3D scene presets" on
-   * (devFlags `scenes3d`). The 3D scenes behind the picture presets live here —
-   * to line a scene's camera up again (SceneCamPad) and re-shoot its picture
-   * (see PLATE_BLUR for how a picture is shot).
+   * A SCENERY: listed in the Scenery picker (and the settings panel's
+   * Lighting) — "picture", CS2's own screenshot of a map standing still behind
+   * the item, or "3d", CS2's own inspect scene in 3D. Presets without it are
+   * kept for card bakes (BAKE_ENVIRONMENT) and the test tools, not offered
+   * (the user's call, 2026-12-04: only the pictures and the 3D scenes).
    */
-  dev?: boolean;
+  scenery?: "picture" | "3d";
 }
 
 /** The weather a preset puts on the item (ViewerEnvironment.weather / vanity). */
@@ -226,12 +227,13 @@ const mapEnvironment = ({ map, label, hint }: (typeof MAP_SCENES)[number]): View
 export const BAKE_ENVIRONMENT = "studio";
 
 /**
- * What a LIVE viewer opens under when the user has not picked. The LCrew fork
- * opens on CS2's neutral daylight, because most people open the 3D view to see
- * a skin the way the game lights it. Judging a finish under a studio rig is one
- * click away in Lighting. (Upstream opens on Showcase.)
+ * What a LIVE viewer opens under when the user has not picked: Italy, CS2's
+ * own sunlit street — bright, even daylight to see a skin by. The LCrew fork
+ * offers only sceneries (ViewerEnvironment.scenery), so the default is one.
+ * (Upstream opens on Showcase; this fork opened on the CS2 haze until the
+ * studio rigs left the list, 2026-12-04.)
  */
-export const DEFAULT_ENVIRONMENT = "cs2";
+export const DEFAULT_ENVIRONMENT = "cs2-italy";
 
 /** The CS2 rig's lamps, exposure and colours — shared by its scene variants. */
 const CS2_LIGHT = {
@@ -258,7 +260,7 @@ const CS2_LIGHT = {
  * and stands behind it until the scene is up, and is what the pane shows
  * before the canvas paints.
  */
-type SceneTuneOpts = Partial<Pick<ViewerEnvironment, "exposure" | "colors" | "weather" | "dev">> & {
+type SceneTuneOpts = Partial<Pick<ViewerEnvironment, "exposure" | "colors" | "weather">> & {
   lighting?: Partial<ViewerEnvironment["lighting"]>;
   /** The photograph's mip blur (ViewerEnvironment.backdrop.blur); 0.8 when unset. */
   blur?: number;
@@ -281,7 +283,7 @@ function cs2Scene(
     ...(image ? { backdrop: { image: bundled(image), blur: tune.blur ?? 0.8 } } : { daylight: tune.haze ?? true }),
     ...(tune.vanity ? { vanity: tune.vanity } : {}),
     ...(tune.weather ? { weather: tune.weather } : {}),
-    ...(tune.dev ? { dev: true } : {}),
+    scenery: tune.vanity ? "3d" : "picture",
   };
 }
 
@@ -293,15 +295,22 @@ function cs2Scene(
 export const ANCIENT_NIGHT_VIEW: SceneView = { yaw: 84.5, pitch: -5.7, dist: 1, lift: 0 };
 
 /**
- * A PICTURE SHOT FROM A 3D SCENE, and how. The live viewer on the "· 3D"
- * preset with `?sceneitem=0&sceneblur=0` (the scene alone, pin sharp), the
- * pane stretched over a 1920×1044 window (the editor pane's 1.84 aspect, so
- * the framing is the one the camera was lined up in) at DPR 1.25, the canvas
- * alone in the screenshot; then scaled to 1600 wide with a Gaussian blur of
- * sigma 3 (ffmpeg gblur) — smoother than the live depth of field's taps, and
- * everything in the shot is behind the focus anyway. So the picture carries
- * its blur already: the viewer adds only a touch on top (a photograph's 0.8
- * would double it).
+ * A PICTURE: CS2's OWN SCREENSHOT of the map — the play menu's
+ * panorama/images/map_icons/screenshots/1080p/<map>*.png, decoded by the
+ * scenery-shots extraction step (models/scenery/shots/) — with a light
+ * Gaussian blur baked in (ffmpeg gblur sigma 2.2 at 1920×1080). The game
+ * rendered it, so it has everything a render of our 3D export lacks: CS2's
+ * baked lighting, its sky, its glass, full-resolution textures. Instant, and
+ * nothing to load but one ~150 kB JPEG.
+ *
+ * Shot from a 3D scene instead (as Ancient (night) and Italy were at first,
+ * 2026-12-04): the user found those flat and low-poly next to the game. The
+ * recipe stays for a scene with no screenshot: the "· 3D" preset with
+ * `?sceneitem=0&sceneblur=0`, the pane stretched over a 1920×1044 window, the
+ * canvas alone in the shot, then the same blur.
+ *
+ * The picture carries its blur: the viewer adds only a touch on top (a
+ * photograph's 0.8 would double it).
  */
 const PLATE_BLUR = 0.35;
 
@@ -337,11 +346,11 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     "Ancient (night)",
     "Ancient after dark, in the rain — moonlit ruins and a wet weapon.",
     ancientNight,
-    // A PICTURE of CS2's own Ancient (night) inspect scene (de_ancient_night_
-    // vanity, rendered from the 3D scene — the "· 3D" developer preset below —
-    // on the camera ANCIENT_NIGHT_VIEW lines up; see PLATE_BLUR). Still, as
-    // the user asked: the weapon turns, the scene does not. The weapon wears
-    // CS2's rain.
+    // CS2's own screenshot de_ancient_night_3 (see PLATE_BLUR): ruins, palms
+    // and a warm-lit doorway at night — the mood of the inspect scene's own
+    // view (Ancient (night) · 3D, on ANCIENT_NIGHT_VIEW). Still, as the user
+    // asked: the weapon turns, the scene does not. The weapon wears CS2's
+    // rain.
     //
     // Moonlight: the lamps go cool and the darks lift a little — in game the
     // white print reads blue-grey here and black leather as slate, not black.
@@ -352,10 +361,9 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     "Cobblestone",
     "Cobblestone in winter — snow, grey stone and a frosted weapon.",
     // No picture of it yet. Cobblestone came back to CS2 on 2026-11-17 as a
-    // winter map, after the build the first exports ran on: its picture
-    // comes from its inspect scene (Cobblestone · 3D below) if the current
-    // build has one, else from the map's own screenshots (the scenery-shots
-    // step). Until then the winter haze stands in (see cs2Scene).
+    // winter map, after the build the first exports ran on; its picture is
+    // its own screenshot (see PLATE_BLUR) once the server has the current
+    // build. Until then the winter haze stands in (see cs2Scene).
     null,
     // Winter daylight: the lamps go cold-white, the fill a little up for the
     // snow's bounce. The weapon wears CS2's frost (src/weaponWeather.ts).
@@ -364,13 +372,10 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   cs2Scene(
     "cs2-italy",
     "Italy",
-    "A sunlit street corner — warm plaster, cobbles and a pale sky; bright and even.",
+    "A sunlit street corner under a soft pink sky — warm plaster and cobbles; bright and even.",
     italyStreet,
-    // A PICTURE of CS2's own Italy inspect scene (cs_italy_vanity, the "· 3D"
-    // developer preset below) on ITALY_VIEW; see PLATE_BLUR. The export has
-    // no sky (it renders as flat navy, #162843): that colour alone is keyed
-    // out of the shot and a pale daylight gradient stands in (ffmpeg
-    // colorkey 0x162843:0.015:0.01 over gradients 0x9fbedb → 0xeadfd8).
+    // CS2's own screenshot cs_italy (see PLATE_BLUR): the same street corner
+    // the inspect scene's camera sees (Italy · 3D), lit by the game.
     //
     // A bright street: in game even black leather reads warm grey-brown here.
     { ...ITALY_LIGHT, blur: PLATE_BLUR },
@@ -413,29 +418,28 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     lighting: { env: 0.32, key: 0.55, rim: 0.28, ambient: 0.04, spot: 0.9 },
     envRotation: 3.8,
   },
-  // CS2's inspect scenes in 3D, for developers ("3D scene presets"): where the
-  // pictures above come from. Line a camera up here (Scenery → Adjust camera)
-  // and re-shoot the picture from it.
+  // CS2's inspect scenes in 3D (src/vanityScene.ts): the game's own scene
+  // behind the item, live. Heavier than a picture (a scene download, a second
+  // render pass), and listed only once this mount has exported the scene.
+  // Scenery → Adjust camera lines one up.
   cs2Scene(
     "cs2-ancient-night-3d",
     "Ancient (night) · 3D",
-    "CS2's own Ancient (night) inspect scene, in 3D, in the rain — the scene the Ancient (night) picture is shot from.",
+    "CS2's own Ancient (night) inspect scene, live in 3D, in the rain.",
     ancientNight,
     {
       ...ANCIENT_NIGHT_LIGHT,
-      dev: true,
       vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6, view: ANCIENT_NIGHT_VIEW },
     },
   ),
   cs2Scene(
     "cs2-cobblestone-3d",
     "Cobblestone · 3D",
-    "CS2's own Cobblestone inspect scene, in 3D, with frost — the scene the Cobblestone picture is shot from, once the server has exported it.",
+    "CS2's own Cobblestone inspect scene, live in 3D, with frost.",
     null,
     {
       ...COBBLESTONE_LIGHT,
       haze: "winter",
-      dev: true,
       // A pattern: the package's exact name is only known once a build that
       // has it is exported (src/sceneIndex.ts).
       vanity: { map: "*cbble*vanity", frost: true, env: 1.3 },
@@ -444,9 +448,9 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   cs2Scene(
     "cs2-italy-3d",
     "Italy · 3D",
-    "CS2's own Italy inspect scene, in 3D — the scene an Italy picture is shot from.",
+    "CS2's own Italy inspect scene, live in 3D.",
     italyStreet,
-    { ...ITALY_LIGHT, dev: true, vanity: { map: "cs_italy_vanity", env: 1.6, view: ITALY_VIEW } },
+    { ...ITALY_LIGHT, vanity: { map: "cs_italy_vanity", env: 1.6, view: ITALY_VIEW } },
   ),
   // The CS2 map scenes are PARKED, not removed: the bakes are not yet good
   // enough to stand behind (flat-albedo lighting reads as CS:GO, the lightmap
@@ -455,6 +459,9 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   // ...MAP_SCENES.map(mapEnvironment),
 ];
 void mapEnvironment;
+
+/** What the Scenery picker and the Lighting setting offer. */
+export const SCENERIES: ViewerEnvironment[] = VIEWER_ENVIRONMENTS.filter((e) => e.scenery);
 
 /**
  * Resolve a stored key, falling back to the canonical rig.
