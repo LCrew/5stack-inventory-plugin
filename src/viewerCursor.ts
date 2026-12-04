@@ -75,7 +75,12 @@ const CSS = `
 
 /* ---- states ---- */
 .cs2-cur[data-mode="idle"] .orbit { opacity:0.4; }
-.cs2-cur[data-mode="idle"] .head { animation:cs2CurDrift 9s linear infinite; }
+/* Only while the reticle is showing. An animation on a transparent element
+   still runs: this one restyled and laid out the SVG on every frame for as long
+   as a viewer was mounted, pointer over it or not. Paused, not removed, so the
+   drift picks up where it stopped. */
+.cs2-cur[data-mode="idle"] .head { animation:cs2CurDrift 9s linear infinite paused; }
+.cs2-cur[data-on="1"][data-mode="idle"] .head { animation-play-state:running; }
 
 .cs2-cur[data-mode="orbit"] .orbit { opacity:1; }
 .cs2-cur[data-mode="orbit"] .sweep { opacity:0.9; }
@@ -251,7 +256,15 @@ export function createViewerCursor(container: HTMLElement, surface: HTMLElement)
   window.addEventListener("scroll", remeasure, { passive: true, capture: true });
   window.addEventListener("resize", remeasure);
 
+  // The loop only runs while the reticle shows: hidden, there is nothing for it
+  // to move. `wake` restarts it (move and show do), and the velocity it would
+  // have eased to nothing by then starts from nothing.
   function tick() {
+    if (!visible) {
+      raf = 0;
+      vx = vy = lastX = lastY = 0;
+      return;
+    }
     raf = requestAnimationFrame(tick);
     vx += (lastX - vx) * 0.2;
     vy += (lastY - vy) * 0.2;
@@ -274,7 +287,9 @@ export function createViewerCursor(container: HTMLElement, surface: HTMLElement)
     if (mode === "orbit") sweep.style.setProperty("--sweep", "0");
     node.style.transform = `translate3d(${x.toFixed(1)}px,${y.toFixed(1)}px,0)`;
   }
-  raf = requestAnimationFrame(tick);
+  const wake = () => {
+    if (!raf) raf = requestAnimationFrame(tick);
+  };
 
   function apply(next: CursorMode) {
     if (mode === next) return;
@@ -315,6 +330,7 @@ export function createViewerCursor(container: HTMLElement, surface: HTMLElement)
         node.style.transform = `translate3d(${x}px,${y}px,0)`;
         visible = true;
         node.dataset.on = "1";
+        wake();
       }
     },
     show(on) {
@@ -322,6 +338,7 @@ export function createViewerCursor(container: HTMLElement, surface: HTMLElement)
       visible = on;
       node.dataset.on = on ? "1" : "0";
       if (!on) havePos = false;
+      else wake();
     },
     destroy() {
       cancelAnimationFrame(raf);
