@@ -758,6 +758,13 @@
 :is([data-dock] [data-role="picker-sheet"], [data-inv-art]) .min-h-\[40px\]:has(> img:not([data-art-in]))::before {
   animation: dockArtWait 1.6s ease-in-out 150ms infinite;
 }
+/* Not while the docked picker is closed. It is parked off screen then (inert,
+   see sheetStyle), its lazy pictures never load there, and so their glows
+   breathed for nobody: a style pass on every frame for as long as the loadout
+   sat idle. */
+[data-dock] [data-role="picker-sheet"][inert] .min-h-\[40px\]:has(> img:not([data-art-in]))::before {
+  animation: none;
+}
 :is([data-dock] [data-role="picker-sheet"], [data-inv-art]) img[data-art-in="fast"] {
   animation: dockArtIn 200ms ease-out backwards;
 }
