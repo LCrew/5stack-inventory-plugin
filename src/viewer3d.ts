@@ -76,6 +76,7 @@ import {
   type StatTrakAnchor,
 } from "./stattrakModule";
 import { createViewerCursor, type CursorMode } from "./viewerCursor";
+import { panAfterZoom, pointerMidpoint, type Vec2 } from "./viewerZoom";
 // Bundled, not fetched from anyone's CDN: CC0 from Poly Haven, see
 // src/assets/README.md. `?url` so Vite emits it as an asset and hands back a
 // base-correct URL instead of trying to parse Radiance HDR as a module.
@@ -5781,11 +5782,6 @@ async function buildViewer(
     if (dx === 0 && panPx.y === 0) camera.clearViewOffset();
     else camera.setViewOffset(cssW, cssH, dx, -panPx.y, cssW, cssH);
   };
-  // Zooming OUT shrinks the leash — a pan made at full zoom is a long way in
-  // world units — so re-clamp as the distance changes rather than only while
-  // dragging. Without this, zooming out after a deep pan leaves the weapon
-  // stranded off-frame.
-  controls.addEventListener("change", applyPan);
   // TOUCHING THE MODEL STOPS IT DEAD; LETTING GO STARTS THE WAIT.
   //
   // Two events, not one, and the split is the whole point. `start` (pointer
@@ -5807,71 +5803,72 @@ async function buildViewer(
     panPx.y += dy;
     applyPan();
   };
-  /**
-   * LCrew fork: ZOOM TOWARD THE POINTER.
-   *
-   * OrbitControls zooms this orthographic camera about the projection's centre,
-   * which is the weapon's (the pivot never moves — see "PAN MOVES THE PICTURE").
-   * With a pan applied that pulled every wheel step back toward the middle of
-   * the gun instead of into the part you were looking at. So when a wheel or a
-   * pinch changes the zoom, the pan is rescaled around the pointer (a pinch:
-   * the fingers' midpoint) so the point under it stays put. Rotation still
-   * pivots on the weapon. Programmatic zooms (reset, the framing flights) are
-   * left alone: only a zoom within 250ms of a wheel event, or during a
-   * two-pointer gesture, is anchored.
-   *
-   * The algebra: a point at screen offset `a` from the pane's centre sits at
-   * `a - pan + inset/2` in the unshifted image (see applyPan's setViewOffset),
-   * and that scales by the zoom ratio; solving for the pan that brings it
-   * back under `a` gives the two lines below.
-   */
-  const zoomPointers = new Map<number, { x: number; y: number }>();
-  let zoomHover: { x: number; y: number } | null = null;
+  // Wheel and pinch zoom about the pointer (OrbitControls zooms about the
+  // weapon, so after a pan each step pulled the view back to the middle).
+  // On the container, so capture runs before OrbitControls' canvas listeners
+  // and bubble after them: the zoom is read before it changes (flights move it
+  // without a "change"), and the wheel's synchronous "change" lands in between.
+  // Registered ahead of the leash re-clamp below, so it anchors the pan the
+  // user actually had.
+  const zoomPointers = new Map<number, Vec2>();
   let zoomFrom = camera.zoom;
-  let zoomWheelAt = -Infinity;
-  const zoomLocal = (e: { clientX: number; clientY: number }) => {
+  let zoomWheel: Vec2 | null = null;
+  const zoomLocal = (e: { clientX: number; clientY: number }): Vec2 => {
     const r = view.getBoundingClientRect();
     return { x: e.clientX - (r.left + r.width / 2), y: e.clientY - (r.top + r.height / 2) };
   };
-  view.addEventListener("pointermove", (e) => {
-    const p = zoomLocal(e);
-    zoomHover = p;
-    if (zoomPointers.has(e.pointerId)) zoomPointers.set(e.pointerId, p);
-  });
-  view.addEventListener("pointerdown", (e) => zoomPointers.set(e.pointerId, zoomLocal(e)));
-  const zoomPointerUp = (e: PointerEvent) => zoomPointers.delete(e.pointerId);
-  view.addEventListener("pointerup", zoomPointerUp);
-  view.addEventListener("pointercancel", zoomPointerUp);
-  view.addEventListener(
+  container.addEventListener(
     "wheel",
     (e) => {
-      zoomHover = zoomLocal(e);
-      zoomWheelAt = performance.now();
+      zoomWheel = zoomLocal(e);
+      zoomFrom = camera.zoom;
     },
-    { passive: true },
+    { capture: true, passive: true, signal: hostListeners.signal },
   );
+  container.addEventListener("wheel", () => (zoomWheel = null), { passive: true, signal: hostListeners.signal });
+  container.addEventListener(
+    "pointerdown",
+    (e) => {
+      zoomPointers.set(e.pointerId, zoomLocal(e));
+      if (zoomPointers.size >= 2) {
+        zoomFrom = camera.zoom;
+      }
+    },
+    { capture: true, signal: hostListeners.signal },
+  );
+  container.addEventListener(
+    "pointermove",
+    (e) => {
+      if (zoomPointers.has(e.pointerId)) {
+        zoomPointers.set(e.pointerId, zoomLocal(e));
+      }
+    },
+    { capture: true, signal: hostListeners.signal },
+  );
+  const zoomPointerUp = (e: PointerEvent) => zoomPointers.delete(e.pointerId);
+  container.addEventListener("pointerup", zoomPointerUp, { capture: true, signal: hostListeners.signal });
+  container.addEventListener("pointercancel", zoomPointerUp, { capture: true, signal: hostListeners.signal });
   controls.addEventListener("change", () => {
     const z = camera.zoom;
-    if (z === zoomFrom) return;
+    if (z === zoomFrom) {
+      return;
+    }
     const ratio = z / zoomFrom;
     zoomFrom = z;
-    const pinch = zoomPointers.size >= 2;
-    if (!pinch && performance.now() - zoomWheelAt > 250) return;
-    const a = { x: 0, y: 0 };
-    if (pinch) {
-      for (const p of zoomPointers.values()) {
-        a.x += p.x / zoomPointers.size;
-        a.y += p.y / zoomPointers.size;
-      }
-    } else if (zoomHover) {
-      a.x = zoomHover.x;
-      a.y = zoomHover.y;
+    const anchor = zoomPointers.size >= 2 ? pointerMidpoint(zoomPointers.values()) : zoomWheel;
+    if (!anchor) {
+      return;
     }
-    const inset = Number.isFinite(insetApplied) ? insetApplied : 0;
-    panPx.x = a.x + inset / 2 - ratio * (a.x - panPx.x + inset / 2);
-    panPx.y = a.y - ratio * (a.y - panPx.y);
+    const next = panAfterZoom(anchor, panPx, Number.isFinite(insetApplied) ? insetApplied : 0, ratio);
+    panPx.x = next.x;
+    panPx.y = next.y;
     applyPan();
   });
+  // Zooming OUT shrinks the leash — a pan made at full zoom is a long way in
+  // world units — so re-clamp as the distance changes rather than only while
+  // dragging. Without this, zooming out after a deep pan leaves the weapon
+  // stranded off-frame.
+  controls.addEventListener("change", applyPan);
 
   // ---- Placement space ---------------------------------------------------------
   // Weapons lie along their longest axis; height is Y unless Y IS the length.
