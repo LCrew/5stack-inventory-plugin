@@ -38,18 +38,20 @@ const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 
 const clamp01 = (t: number) => Math.min(1, Math.max(0, t));
 
 /**
- * Which way the case faces. The crates are built along Source X (their width)
- * with the key and lock at -Y, the front; glb-source-space's root node maps
- * Source Y to three's X, so the front looks down -X and a quarter turn brings
- * it round to the camera on +Z. `cs2inv.caseYaw` (degrees) overrides it.
+ * Which way the case faces. Measured, not assumed: with the crates' own rig in
+ * the scene (old csgo_drop_crate and new cs2_drop_crate alike), a quarter turn
+ * one way put the latches, padlock and key at -Z — away from the camera — and
+ * the lid's hinge toward it, so the case showed its back. A quarter turn the
+ * other way (-90°) brings the front round to the camera on +Z.
+ * `cs2inv.caseYaw` (degrees) overrides it.
  */
 function yawDegrees(): number {
   try {
     const raw = localStorage.getItem("cs2inv.caseYaw");
     const v = raw == null ? NaN : Number(raw);
-    return Number.isFinite(v) ? v : 90;
+    return Number.isFinite(v) ? v : -90;
   } catch {
-    return 90;
+    return -90;
   }
 }
 
@@ -346,6 +348,12 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
         far: camera.far,
         box: [now.min.toArray().map((v) => +v.toFixed(3)), now.max.toArray().map((v) => +v.toFixed(3))],
         mats,
+        bones: Object.fromEntries(
+          ["case", "lid", "latches", "lock", "key", "crate_root", "crate_lid", "crate_latch_a", "crate_padlock", "crate_key", "crate_handle"].flatMap((n) => {
+            const b = root.getObjectByName(n);
+            return b ? [[n, b.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(3))]] : [];
+          }),
+        ),
       }));
     }, 2000);
   }
