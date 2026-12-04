@@ -1940,6 +1940,13 @@ if stale:
             old = {}
         listed = set(old.get("copiedTextures") or [])
         when = os.path.getmtime(f)
+        # The viewer's cut (scene-lite.mjs) has its own folder of textures,
+        # which nothing else names: it goes whole, with the .gz siblings
+        # precompress wrote.
+        for extra in (stem + ".view.glb", stem + ".view.glb.gz", stem + ".glb.gz", stem + ".json.gz"):
+            if os.path.exists(extra):
+                os.remove(extra)
+        shutil.rmtree(stem, ignore_errors=True)
         for glb in (stem + ".glb", stem + ".shape.glb"):
             if os.path.exists(glb):
                 if not listed:
@@ -2070,9 +2077,35 @@ for name in MAPS:
                         materialNames=sorted({m.get("name", "") for m in doc.get("materials", [])})[:150])
         report.setdefault("glb", {})[label] = info
         save()
+    # 4. THE VIEWER'S CUT. The export is a source, not something to send a
+    # browser (Ancient (Night): a 102 MB GLB and 566 MB of textures).
+    # scripts/scene-lite.mjs keeps the scenery's geometry with the streams the
+    # viewer draws, colour/normal maps re-encoded small under scenes/<map>/,
+    # and the entity lump parsed into the GLB: models/scenes/<map>.view.glb,
+    # which is what the 3D viewer loads (src/vanityScene.ts).
+    if "textured" in report.get("glb", {}):
+        lite_dir = os.path.join(SCENES, name)
+        lite_glb = os.path.join(SCENES, name + ".view.glb")
+        shutil.rmtree(lite_dir, ignore_errors=True)
+        lite = os.path.join(os.path.dirname(os.environ["GLB_SOURCE_SPACE"]), "scene-lite.mjs")
+        try:
+            r = subprocess.run(["node", lite, os.path.join(SCENES, name + ".glb"), out_json, DEST, lite_glb, lite_dir, f"scenes/{name}/"],
+                               capture_output=True, text=True, errors="replace", timeout=1800)
+            if r.returncode == 0:
+                report["view"] = json.loads(r.stdout.strip().splitlines()[-1])
+            else:
+                report["view"] = {"error": (r.stderr or r.stdout)[-4000:]}
+        except Exception as e:
+            report["view"] = {"error": str(e)}
+        if "error" in report["view"]:
+            if os.path.exists(lite_glb):
+                os.remove(lite_glb)
+            print(f"!! {name}: the viewer's cut failed: {report['view']['error'][-300:]}")
+        save()
     g = report.get("glb", {})
     print(f"--- {name}: package {report['vpkBytes'] / 1e6:.1f}MB, {report['files']} files; "
           + ", ".join(f"{k} GLB {v['bytes'] / 1e6:.1f}MB ({v['meshes']} meshes)" for k, v in g.items())
+          + (f", viewer cut {report['view']['bytes'] / 1e6:.1f}MB + {report['view']['textureBytes'] / 1e6:.1f}MB textures" if "bytes" in report.get("view", {}) else "")
           + f" -> {out_json}")
 shutil.rmtree(RAW, ignore_errors=True)
 PYEOF
