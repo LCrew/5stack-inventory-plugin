@@ -204,6 +204,62 @@ watch(invDesign, async (now, was) => {
 function leaveNow(_el: Element, done: () => void) {
   queueMicrotask(done);
 }
+// The same for ARRIVING cards. Left to itself Vue finds out when an entrance is
+// over by reading the card's computed animation and transition (duration, delay,
+// property), one card at a time, between the class writes of the card before
+// it; each read is a forced style pass. Taking `done` makes Vue skip the reads:
+// the entrance is always cs2CellIn (animate-cell-in), so its own `animationend`
+// says when the class can come off. The timer is for a card whose animation
+// never runs or never reports: 320ms of fade plus the 420ms the cascade can
+// delay it, and slack.
+//
+// And a card that arrives BELOW THE FOLD does not play the entrance at all.
+// That is nearly every card the window adds while you scroll (the sentinel
+// fires 500px ahead), and nobody can see a fade down there — but a dozen
+// animating cards are a dozen compositing layers made and torn down, which in
+// WebKit cost more than mounting the cards did (+33 ms on the frame, measured
+// by appending 12 tiles off screen with and without the class). Cards that
+// arrive in view — the first window's cascade, a top-up, a scroll that outran
+// the window — still fade exactly as before.
+let arriving: { el: Element; done: () => void }[] = [];
+function enterNow(el: Element, done: () => void) {
+  // One pass per batch, in a microtask: every position is read before anything
+  // is written, so the batch costs one layout rather than one per card.
+  if (!arriving.length) queueMicrotask(settleArrivals);
+  arriving.push({ el, done });
+}
+function settleArrivals() {
+  const batch = arriving;
+  arriving = [];
+  // Vue swaps its own enter classes two frames from now (its nextFrame), and an
+  // entrance must not be declared over before that or the swap lands on a card
+  // Vue already tidied and leaves `v-enter-to` on it for good. Our frames were
+  // asked for after Vue's, so they run after Vue's.
+  const swapped = new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+  const fold = gridEl()?.getBoundingClientRect().bottom ?? Infinity;
+  const unseen = batch.filter(({ el }) => el.getBoundingClientRect().top >= fold);
+  for (const a of batch) if (!unseen.includes(a)) whenCellIn(a.el, () => void swapped.then(a.done));
+  if (!unseen.length) return;
+  for (const { el } of unseen) el.setAttribute("data-cell-in", "off");
+  void swapped.then(() => {
+    for (const { el, done } of unseen) {
+      done();
+      el.removeAttribute("data-cell-in");
+    }
+  });
+}
+function whenCellIn(el: Element, done: () => void) {
+  let over = false;
+  const end = (e?: Event) => {
+    if (over || (e && e.target !== el)) return;
+    over = true;
+    clearTimeout(timer);
+    el.removeEventListener("animationend", end);
+    done();
+  };
+  const timer = setTimeout(end, 1000);
+  el.addEventListener("animationend", end);
+}
 let gridAt = 0;
 watch(invFilterSig, () => (gridAt = performance.now()));
 onMounted(() => (gridAt = performance.now()));
@@ -761,6 +817,7 @@ const INV_CHIP_OFF = "border-border/60 text-muted-foreground";
           @scroll.passive="invFade.onScroll"
           @load.capture="artLanded"
           @error.capture="artLanded"
+          @enter="enterNow"
           @leave="leaveNow"
         >
           <div v-if="!inventory.length" key="empty" class="col-span-full grid place-items-center gap-2 py-20 text-center text-muted-foreground">
@@ -798,7 +855,32 @@ const INV_CHIP_OFF = "border-border/60 text-muted-foreground";
                The entrance is TransitionGroup's (`appear` + enter classes above);
                each card only contributes its place in the cascade via `--i`. See
                invCellDelay for why the class is not applied per item. -->
-          <template v-for="(st, i) in inventoryWindow.items.value" :key="st.key + '|' + invFilterSig">
+          <!-- v-memo: growing the window re-renders this list, and without it
+               every card already on screen was patched again each time — the
+               handlers below are new closures per render, so Vue cannot tell
+               the card is unchanged, re-renders the tile and rewrites its
+               inline style (`--i`, `--cis`, the rarity edge; Vue sets every
+               key again whether or not it changed). The list is EVERYTHING
+               the two cards below read from this scope; a card whose own item
+               changes still updates itself (it reads `inst` reactively). -->
+          <template
+            v-for="(st, i) in inventoryWindow.items.value"
+            :key="st.key + '|' + invFilterSig"
+            v-memo="[
+              st.face,
+              st.variants,
+              st.behind,
+              invCellDelay(i),
+              cardSize,
+              pricesOn,
+              pricesPending,
+              priceSourceLabel,
+              selectMode,
+              selectMode && selectedIds.has(st.face.id),
+              attachedName(st.face),
+              itemName(st.face.item),
+            ]"
+          >
             <!-- A deck is not an item: no single instance to open, select or
                  act on, so its only verb is "open me". Selecting is done inside
                  it, where the instances are. -->
@@ -844,6 +926,7 @@ const INV_CHIP_OFF = "border-border/60 text-muted-foreground";
             key="more"
             :count="inventoryWindow.items.value.length"
             :done="inventoryWindow.done.value"
+            idle-margin="2400px"
             @hit="inventoryWindow.grow"
           />
         </TransitionGroup>

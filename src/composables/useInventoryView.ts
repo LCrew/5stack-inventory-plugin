@@ -30,7 +30,7 @@ import { DEFAULT_SORT, SORT_DIR_HINT, SORT_DIR_KIND, SORT_NATURAL, type SortMode
 import type { SortDir } from "../sortIcons";
 import { useDebouncedSearch } from "./useDebouncedSearch";
 import { usePersistedNumber } from "./usePersistedRef";
-import { useRenderWindow, WINDOW_FIRST } from "./useRenderWindow";
+import { useRenderWindow, WINDOW_FIRST, WINDOW_STEP_SMOOTH } from "./useRenderWindow";
 import { useSortControl } from "./useSortControl";
 
 export interface InventoryViewOptions {
@@ -260,7 +260,9 @@ export function useInventoryView(opts: InventoryViewOptions) {
   const invFilterSig = computed(() =>
     [invSearchApplied.value, invOrigin.value, invRarity.value, invSort.value, invDir.value, invTypes.value.join("."), invModels.value.join("."), invDesign.value].join("|"),
   );
-  const inventoryWindow = useRenderWindow(inventoryStacks, () => invFilterSig.value);
+  // The small step: this grid is the one people scroll end to end. See
+  // WINDOW_STEP_SMOOTH for the frame times that chose it.
+  const inventoryWindow = useRenderWindow(inventoryStacks, () => invFilterSig.value, WINDOW_STEP_SMOOTH);
   // Down HERE, not up beside invFade where it reads more naturally, because `watch`
   // runs its source getters once at creation to seed the old value — it does that
   // with or without `immediate`. Sitting above these two consts, both getters threw
