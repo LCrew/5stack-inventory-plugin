@@ -52,6 +52,7 @@ import {
   type CompositeIdentity,
 } from "./compositeStore";
 import { inputBudget, textureBytes, TextureLru } from "./textureBudget";
+import { loadTextureOffThread, uniformTextures, uploadAcrossFrames } from "./bitmapTexture";
 
 type THREE = typeof import("three");
 
@@ -1923,7 +1924,9 @@ function loadTex(
     cached = loadRawPngTexture(THREE, url)
       // prefetchedUrl: held bytes when src/prefetch.ts warmed this file. The
       // cache key above stays the real URL either way.
-      .then((raw) => raw ?? prefetchedUrl(url).then((src) => new THREE.TextureLoader().loadAsync(src)))
+      // ...and decoded off the main thread where that gives the same pixels
+      // (bitmapTexture.ts); TextureLoader where it does not.
+      .then((raw) => raw ?? prefetchedUrl(url).then((src) => loadTextureOffThread(THREE, src, { flipY: false })))
       .then((t) => {
         t.colorSpace = opts.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         if (opts.addr) {
@@ -2317,6 +2320,15 @@ async function compositePaintNow(
   // one has nothing to composite.
   if (!pattern && !overlayTex && def.style !== 0 && !def.colors.length) return null;
 
+  // On the GPU before the passes below, a frame's worth at a time, rather than
+  // all inside the first pass's draw. HERE and not next to the render: the port
+  // pass draws with a module-wide material, and nothing may await between
+  // setting its uniforms and drawing with them.
+  await uploadAcrossFrames(renderer, [
+    magTex, posTex, surfTex, pattern, wearT, grunge, masks, ao, baseColor, baseRM, roughTex, metalTex,
+    overlayTex, overlayMaskTex, caseRampTex, paintNormalTex, pearlMaskTex,
+  ]);
+
   const sv = seededVisuals(def, seed);
   // Overlay placement is authored — unless the vcompmat rolls it from the seed,
   // which a few (AK-47 | Aphrodite) do. See PaintDef.extraRolls.
@@ -2622,6 +2634,8 @@ async function compositePaintNow(
     const combo = await loadValveCombo(valveComboId(def, opts.weapon)).catch(() => null);
     const mats = combo ? await buildValveMaterials(valveInputs, combo, "runtime").catch(() => null) : null;
     if (mats) {
+      // Whatever this combo reads beyond the inputs uploaded above.
+      await uploadAcrossFrames(renderer, [...uniformTextures(mats.albedo), ...uniformTextures(mats.rm)]);
       const vscene = new THREE.Scene();
       const mesh = new THREE.Mesh(quadGeom, mats.albedo);
       vscene.add(mesh);

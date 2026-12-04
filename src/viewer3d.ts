@@ -49,6 +49,7 @@ import { hasModel, modelUrlFor } from "./modelAvailability";
 import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
 import { releaseInputTextures, trimInputTextures } from "./textureBudget";
+import { loadTextureOffThread } from "./bitmapTexture";
 import { INCOMPLETE } from "./viewerSentinel";
 // The one media query the viewer answers to. Everything else about layout is a
 // component's business, but "should this move on its own" is the renderer's.
@@ -2501,8 +2502,10 @@ function paintNormalTexture(
     paintNormals.set(url, hit);
     return hit;
   }
-  const p = new THREE.TextureLoader()
-    .loadAsync(url)
+  // Decoded off the main thread where that gives the same pixels
+  // (bitmapTexture.ts) — through TextureLoader the 4096 upload below was the
+  // browser decoding the file a second time, ~200ms inside texSubImage2D.
+  const p = loadTextureOffThread(THREE, url, { flipY: false })
     .then((t) => {
       t.flipY = false;
       t.channel = 0; // paint UV = the weapon material's own uv set

@@ -75,6 +75,7 @@
 import type * as ThreeNS from "three";
 import { paintFetch, paintTextureUrl, texXform } from "./paintComposite";
 import { inputBudget, TextureLru } from "./textureBudget";
+import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
 import { gloveRolled, gloveRolls, passMaterial, type GloveRoll } from "./gloveCompositeModern";
 
 type Three = typeof ThreeNS;
@@ -717,8 +718,9 @@ function loadTex(THREE: Three, path: string, srgb = false): Promise<ThreeNS.Text
   const key = `${path}|${srgb ? "s" : "l"}`;
   let hit = texCache.get(key);
   if (!hit) {
-    hit = new THREE.TextureLoader()
-      .loadAsync(paintTextureUrl(path))
+    // Decoded off the main thread where that gives the same pixels
+    // (bitmapTexture.ts); TextureLoader where it does not.
+    hit = loadTextureOffThread(THREE, paintTextureUrl(path), { flipY: false })
       .then((t) => {
         t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         t.wrapS = t.wrapT = THREE.RepeatWrapping;
@@ -767,6 +769,9 @@ async function compositeGloveNow(
       if (def.tex[n]) loaded.set(n, await loadTex(THREE, def.tex[n], SRGB_READ.has(n)));
     }),
   );
+  // On the GPU before the passes, a frame's worth at a time, rather than all
+  // inside the first pass's draw.
+  await uploadAcrossFrames(renderer, loaded.values());
   const mask = loaded.get("g_tLayerMask");
   const surface = loaded.get("g_tSurface");
   if (!mask || !surface) return null;

@@ -1,0 +1,276 @@
+// Image file -> three Texture, decoded OFF the main thread.
+//
+// three's TextureLoader hands WebGL an <img>. The browser has not decoded it
+// for WebGL's purposes at that point: three uploads with premultiplication and
+// colour conversion off, and for that both Chromium and WebKit decode the file
+// again, synchronously, inside texSubImage2D. For the textures this app loads
+// that way that is the freeze when a model opens — measured in headless Chrome
+// on an M3 Pro, one 4096² file is 170-460ms inside that one call (a stored
+// composite pair, a paint's normal map, a glove's masks), a 2048² one 40-90ms.
+//
+// createImageBitmap decodes on a worker thread and the upload of the result is
+// a copy: the same 4096² texture is ~20-50ms. GLTFLoader has always loaded the
+// models' own textures this way; this does the same for the rest.
+//
+// ONLY WHERE IT IS THE SAME PIXELS. A bitmap ignores the two pixel-store flags
+// three sets (UNPACK_FLIP_Y, UNPACK_PREMULTIPLY_ALPHA) — orientation and alpha
+// handling are fixed when the bitmap is created — and engines differ in what
+// they then do: WebKit keeps a bitmap premultiplied whatever is asked, which
+// destroys the RGB of any texture whose alpha is data (rawPng.ts measured it:
+// an ao.png read back 7,8,0,8 for 129,191,0,8). So this asks the browser, once,
+// with a two-pixel image, and uses the bitmap path only for what came back
+// exact:
+//   - `opaque`: orientation and an opaque texel survive. Enough for a file
+//     with no alpha channel, which is read off its header before decoding.
+//   - `alpha`: a half-transparent and a fully transparent texel survive too.
+//     Needed for everything else.
+// Anything the probe does not vouch for goes through TextureLoader, as it
+// always did. Checked beyond the probe on the 61 files four items load (stored
+// composites, model textures, weapon and glove inputs), every byte of the
+// uploaded texture compared between the two paths: in Chromium all 61 equal;
+// in WebKit the 39 with no texel under alpha 255 equal and the other 22 not —
+// which is the split the probe reports, and the header check errs inside it.
+
+/** 1x2 RGB PNG (no alpha channel), base64. Top texel (255,128,0), bottom (10,200,100). */
+const OPAQUE_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAAEElEQVR4nGP438DAwHUiBQAMEwK2vlGbdAAAAABJRU5ErkJggg==";
+/** 1x2 RGBA PNG, base64. Top texel (255,128,0,0), bottom texel (10,200,100,128). */
+const ALPHA_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGP438DAwMB1IqUBABDJAzYvbyl7AAAAAElFTkSuQmCC";
+
+/** What three's loaders ask createImageBitmap for, plus the flip an <img>
+ *  upload gets from UNPACK_FLIP_Y. */
+const bitmapOptions = (flipY: boolean): ImageBitmapOptions => ({
+  imageOrientation: flipY ? "flipY" : "none",
+  premultiplyAlpha: "none",
+  colorSpaceConversion: "none",
+});
+
+interface Exactness {
+  opaque: boolean;
+  alpha: boolean;
+}
+let probe: Promise<Exactness> | null = null;
+
+/**
+ * Whether a bitmap made with `bitmapOptions` uploads the bytes an <img> would.
+ * Asked once per page, on a throwaway context: binding anything on three's own
+ * context would desync its state cache.
+ */
+export function bitmapExactness(): Promise<Exactness> {
+  return (probe ??= (async () => {
+    const no = { opaque: false, alpha: false };
+    let gl: WebGL2RenderingContext | null = null;
+    try {
+      if (typeof createImageBitmap === "undefined") return no;
+      gl = document.createElement("canvas").getContext("webgl2");
+      if (!gl) return no;
+      const g = gl;
+      g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+      g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      g.pixelStorei(g.UNPACK_COLORSPACE_CONVERSION_WEBGL, g.NONE);
+      // What three sets for a bitmap texture made here (flipY false). The flip
+      // is in the bitmap; a browser that also honoured the flag would fail.
+      g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+      /** The two texels as uploaded, GL row 0 (the first row sent) first. */
+      const read = async (png: string, flipY: boolean) => {
+        // A Blob built here rather than fetch()ed from a data: URL, which a
+        // host page's connect-src may not allow.
+        const blob = new Blob([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], { type: "image/png" });
+        const bmp = await createImageBitmap(blob, bitmapOptions(flipY));
+        try {
+          const tex = g.createTexture();
+          g.bindTexture(g.TEXTURE_2D, tex);
+          g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, bmp);
+          g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, tex, 0);
+          const px = new Uint8Array(8);
+          g.readPixels(0, 0, 1, 2, g.RGBA, g.UNSIGNED_BYTE, px);
+          return px.join(",");
+        } finally {
+          bmp.close?.();
+        }
+      };
+      // Unflipped, the file's top row is sent first; flipped, its bottom row.
+      const opaque =
+        (await read(OPAQUE_PNG, false)) === "255,128,0,255,10,200,100,255" &&
+        (await read(OPAQUE_PNG, true)) === "10,200,100,255,255,128,0,255";
+      const alpha =
+        opaque &&
+        (await read(ALPHA_PNG, false)) === "255,128,0,0,10,200,100,128" &&
+        (await read(ALPHA_PNG, true)) === "10,200,100,128,255,128,0,0";
+      return { opaque, alpha };
+    } catch {
+      return no;
+    } finally {
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+  })());
+}
+
+/**
+ * True when the file's own header says it has no alpha channel: a PNG of
+ * colour type grey or RGB with no tRNS chunk, a lossy WebP, a lossless or
+ * extended WebP whose alpha flag is clear, a JPEG. False when it has one or
+ * when the format is not recognised.
+ */
+export function headerSaysOpaque(b: Uint8Array): boolean {
+  if (b.length < 32) return false;
+  // PNG
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+    const type = b[25];
+    if (type !== 0 && type !== 2) return false;
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    // tRNS, if present, sits before the first IDAT.
+    for (let p = 8; p + 12 <= b.length; ) {
+      const len = dv.getUint32(p);
+      const name = String.fromCharCode(b[p + 4], b[p + 5], b[p + 6], b[p + 7]);
+      if (name === "tRNS") return false;
+      if (name === "IDAT" || name === "IEND") return true;
+      p += 12 + len;
+    }
+    return false; // header only partly read: do not guess
+  }
+  // JPEG
+  if (b[0] === 0xff && b[1] === 0xd8) return true;
+  // WebP: RIFF....WEBP then the first chunk.
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+    const chunk = String.fromCharCode(b[12], b[13], b[14], b[15]);
+    if (chunk === "VP8 ") return true;
+    // VP8L: signature byte, 14 bits width, 14 bits height, then alpha_is_used.
+    if (chunk === "VP8L") return b[20] === 0x2f && (b[24] & 0x10) === 0;
+    // VP8X: flags byte, alpha is 0x10.
+    if (chunk === "VP8X") return (b[20] & 0x10) === 0;
+  }
+  return false;
+}
+
+/**
+ * The texture `new TextureLoader().loadAsync(src)` resolves to — same pixels,
+ * same orientation, same default filtering — decoded off the main thread where
+ * this browser gives the same pixels that way for this file (see the header),
+ * and by TextureLoader itself where it does not.
+ *
+ * `flipY` is what the caller leaves or sets on a TextureLoader texture (three's
+ * default is true). A bitmap texture comes back with flipY false and the flip
+ * already in its pixels; an <img> texture comes back as TextureLoader made it,
+ * for the caller to set as it always did.
+ *
+ * Rejects as TextureLoader does: on a response that is not ok, or a file no
+ * decoder takes.
+ */
+export async function loadTextureOffThread(
+  THREE: typeof import("three"),
+  src: string,
+  opts: { flipY: boolean },
+): Promise<import("three").Texture> {
+  const exact = await bitmapExactness();
+  if (!exact.opaque) return new THREE.TextureLoader().loadAsync(src);
+  let blob: Blob;
+  try {
+    const res = await fetch(src);
+    if (!res.ok) throw new Error(`${res.status} ${src}`);
+    blob = await res.blob();
+  } catch (e) {
+    // An answer from the server is the answer. A request that died on the way
+    // is not: let the <img> ask again, as it would have asked first.
+    if (e instanceof Error && /^\d{3} /.test(e.message)) throw e;
+    return new THREE.TextureLoader().loadAsync(src);
+  }
+  const usable = exact.alpha || headerSaysOpaque(new Uint8Array(await blob.slice(0, 4096).arrayBuffer()));
+  if (usable) {
+    try {
+      const t = new THREE.Texture(await createImageBitmap(blob, bitmapOptions(opts.flipY)));
+      // Ignored for a bitmap by a conforming browser; false so that one which
+      // does honour it cannot flip a second time.
+      t.flipY = false;
+      t.needsUpdate = true;
+      return t;
+    } catch {
+      /* a format this decoder refuses: the <img> below may still take it */
+    }
+  }
+  // The <img> path, from the bytes already here: asking for `src` again would
+  // download it a second time wherever fetch() and <img> do not share a cache
+  // entry (Safari — see prefetchStore.ts).
+  const url = URL.createObjectURL(blob);
+  try {
+    return await new THREE.TextureLoader().loadAsync(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/**
+ * Dispose a texture that will never be drawn again, and its decoded pixels
+ * with it. three keeps a texture's image so it can upload again after a
+ * dispose; a bitmap kept for that is 64MB at 4096² and the collector is in no
+ * hurry. ONLY for a texture whose users are counted and gone: the image is
+ * unhooked first, so a stray draw would skip the upload with a warning rather
+ * than throw on a closed bitmap, but it would draw black.
+ */
+export function disposeForGood(t: import("three").Texture | null | undefined): void {
+  if (!t) return;
+  t.dispose();
+  const source = t.source as { data: unknown } | undefined;
+  const img = source?.data as { close?: () => void } | null | undefined;
+  if (!source || !img || typeof img.close !== "function") return;
+  source.data = null;
+  try {
+    img.close();
+  } catch {
+    /* already closed */
+  }
+}
+
+/** The next frame, or 32ms in a tab that is not being painted. */
+const nextFrame = (): Promise<void> =>
+  new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+      resolve();
+    };
+    const raf = requestAnimationFrame(finish);
+    const timer = setTimeout(finish, 32);
+  });
+
+/**
+ * Upload textures now, a frame's worth at a time, instead of all at once
+ * inside the first draw that samples them.
+ *
+ * A composite samples a dozen inputs, and three uploads a texture the first
+ * time a draw binds it: the first pass of a cold composite was therefore every
+ * upload back to back in one task (600ms for a projected finish, measured).
+ * Each upload is still synchronous; this puts a frame between them once a
+ * slice has run 8ms, so the page keeps painting. Textures already resident
+ * cost a bind and no frame — a wear drag recomposites without waiting at all.
+ */
+export async function uploadAcrossFrames(
+  renderer: import("three").WebGLRenderer,
+  textures: Iterable<import("three").Texture | null | undefined>,
+): Promise<void> {
+  let slice = performance.now();
+  for (const t of new Set(textures)) {
+    if (!t || !t.isTexture || !t.image || (t as { isRenderTargetTexture?: boolean }).isRenderTargetTexture) continue;
+    try {
+      renderer.initTexture(t);
+    } catch {
+      /* the draw will upload it, or report it, as it always did */
+    }
+    if (performance.now() - slice > 8) {
+      await nextFrame();
+      slice = performance.now();
+    }
+  }
+}
+
+/** Every texture a shader material's uniforms hold. */
+export function uniformTextures(mat: import("three").Material | null | undefined): import("three").Texture[] {
+  const u = (mat as import("three").ShaderMaterial | null | undefined)?.uniforms;
+  const out: import("three").Texture[] = [];
+  if (u) for (const k of Object.keys(u)) if ((u[k]?.value as import("three").Texture | null)?.isTexture) out.push(u[k].value);
+  return out;
+}
