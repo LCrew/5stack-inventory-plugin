@@ -44,7 +44,7 @@
 import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { getAssetOrigin, withAssetVersion } from "./api";
-import { applySceneLighting, type SceneLight } from "./vanityLight";
+import { applySceneLighting, type ComputedLook, type SceneLight } from "./vanityLight";
 
 type Three = typeof ThreeNS;
 
@@ -368,7 +368,8 @@ async function loadVanity(
     manager,
     marker,
     anisotropy,
-    tune: { baked: tune.baked, sun: tune.bakedSun, lamp: tune.bakedLamp, sky: tune.bakedSky, wet: tune.wet },
+    tune: { baked: tune.baked, sun: tune.bakedSun, lamp: tune.bakedLamp, sky: tune.bakedSky, wet: tune.wet, look: tune.look },
+    renderer,
     // The other preview slots' item lights are not this spot's.
     keepLamp: (name) => !/light_item/.test(name) || name === ownLight,
     // CS2's fog: a falloff exponent and a ceiling (fogmaxopacity) on three's
@@ -561,6 +562,18 @@ export const SCENE_TUNE = {
   bakedSky: 1,
   /** x roughness on the surfaces a rainy map wets (F_WETNESS). */
   wet: 1,
+  /** The sky and the colours of the computed light (ComputedLook) — an
+   *  overcast grey unless a map says otherwise (MAP_TUNES). */
+  look: {
+    skyHigh: [0.5, 0.56, 0.66],
+    skyLow: [0.75, 0.76, 0.78],
+    ambient: 1,
+    bounce: [0.3, 0.28, 0.25],
+    shade: [0.05, 0.055, 0.065],
+    cloud: [0.9, 0.9, 0.92],
+    cloudCover: 0.55,
+    cloudScale: 1.2,
+  } as ComputedLook,
   /** Depth of field at its widest, as a fraction of the pane's height. Half
    *  the first cut's 0.02, which melted the ruins into a wash (user, 2026-12-04);
    *  the `sceneblur` knob scales it. */
@@ -584,12 +597,86 @@ const MAP_TUNES: { match: RegExp; tune: Partial<Omit<SceneTune, "blur">> }[] = [
     match: /cbble|cobble/i,
     tune: { fog: 0.9, sky: 1, hemi: 2.5, ground: [0.45, 0.48, 0.52] },
   },
+  {
+    // ITALY: late sun under a pink haze. Dialled against the game's own
+    // picture of this corner (CS2's map screenshot): its plaster in the sun
+    // reads (0.62, 0.48, 0.37) linear, the same wall in shade 0.4 of that, the
+    // sky (0.55, 0.40, 0.40) and the paving in shade a cool (0.12, 0.10, 0.13)
+    // — a sky bright enough, and walls close enough, that the shade is mostly
+    // bounce (hence `ambient`), and bluer overhead than the clouds are.
+    match: /italy/i,
+    tune: {
+      baked: 0.62,
+      look: {
+        skyHigh: [0.5, 0.52, 0.74],
+        skyLow: [0.9, 0.7, 0.68],
+        ambient: 2.4,
+        bounce: [0.95, 0.8, 0.72],
+        shade: [0.26, 0.22, 0.26],
+        cloud: [1.0, 0.74, 0.7],
+        cloudCover: 0.6,
+        cloudScale: 1.1,
+      },
+    },
+  },
+  {
+    // ANCIENT (NIGHT): moonlight through rain cloud, and the warm lamps the
+    // map stands in its ruins. Against the game's picture: the sky reads
+    // (0.05, 0.08, 0.17) linear, moonlit stone (0.02, 0.03, 0.04), the lamp-lit
+    // temple (0.11, 0.09, 0.08). Wet stone: a sheen.
+    match: /ancient_night/i,
+    tune: {
+      baked: 0.42,
+      wet: 0.55,
+      look: {
+        skyHigh: [0.06, 0.09, 0.16],
+        skyLow: [0.1, 0.14, 0.22],
+        ambient: 1.8,
+        bounce: [0.5, 0.5, 0.5],
+        shade: [0.02, 0.028, 0.045],
+        cloud: [0.12, 0.16, 0.24],
+        cloudCover: 0.7,
+        cloudScale: 1.2,
+      },
+    },
+  },
+  {
+    // THE WAREHOUSE (where a case is opened): indoors, no sun and no sky —
+    // its own lamps, and a dim grey fill for what they do not reach.
+    match: /warehouse/i,
+    tune: {
+      baked: 1,
+      bakedLamp: 1.6,
+      look: {
+        skyHigh: [0.1, 0.1, 0.11],
+        skyLow: [0.1, 0.1, 0.11],
+        ambient: 1,
+        bounce: [0.4, 0.4, 0.4],
+        shade: [0.1, 0.1, 0.11],
+        cloud: [0.1, 0.1, 0.11],
+        cloudCover: 0,
+        cloudScale: 1,
+      },
+    },
+  },
 ];
 
-/** The tuning a map's scene is built with. */
+/** The tuning a map's scene is built with. `?scenetune={"baked":0.5}` lays a
+ *  developer's numbers over it (deep for `look`), for dialling a scene in
+ *  against the game's picture without a rebuild. */
 export function sceneTune(map: string): SceneTune {
   const extra = MAP_TUNES.find((t) => t.match.test(map))?.tune;
-  return extra ? { ...SCENE_TUNE, ...extra } : SCENE_TUNE;
+  let tune: SceneTune = extra ? { ...SCENE_TUNE, ...extra } : SCENE_TUNE;
+  try {
+    const q = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("scenetune");
+    if (q) {
+      const over = JSON.parse(q) as Partial<SceneTune>;
+      tune = { ...tune, ...over, look: { ...tune.look, ...(over.look ?? {}) } };
+    }
+  } catch {
+    /* not JSON: the map's own */
+  }
+  return tune;
 }
 
 // ---- Per viewer: the perspective pass and the screen quad --------------------------

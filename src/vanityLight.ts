@@ -24,16 +24,22 @@
  *
  * WHAT THE VIEWER GETS (scripts/scene-light.mjs): the constant band and one
  * luminance-weighted direction as two 8-bit textures, the shadow channels as a
- * third, the lightmap UV as the geometry's second UV set; for everything else
- * the probe lighting evaluated per vertex (`_LIGHT`: rgb the light, a the
- * sun's shadow). The real-time lights come as numbers (`light.sun`,
- * `light.lamps`).
+ * third, the lightmap UV as the geometry's second UV set. The real-time lights
+ * come as numbers (`light.sun`, `light.lamps`).
+ *
+ * WHERE THERE IS NO LIGHTMAP — a prop the map lights from its probe volumes,
+ * or a whole scene whose lightmaps the extraction could not decode — the
+ * lighting is COMPUTED by the extraction from the scene's own geometry, per
+ * vertex (`_LIGHT`): how much high sky, low sky and sunlit surface a vertex
+ * sees, and how open it is. Those are fractions; the colours they multiply
+ * (ComputedLook) are this file's, per map, dialled against the game's own
+ * pictures. The sun is then real time under a shadow map drawn once here.
  *
  * WHAT THIS DOES WITH IT: patches each of the scene's MeshStandardMaterials so
- * three's own shading runs on CS2's light — the baked irradiance goes in where
- * three would put its ambient and image-based diffuse, the sun and the lamps
- * are shaded by three's BRDF (RE_Direct) under their baked shadow. No three
- * light touches the scene.
+ * three's own shading runs on that light — it goes in where three would put
+ * its ambient and image-based diffuse, the sun and the lamps are shaded by
+ * three's BRDF (RE_Direct) under their shadow. No three light touches the
+ * scene.
  *
  * Also here, because they are the same patch: the second layer of a blend
  * material (csgo_environment_blend: moss over stone, by vertex paint), the
@@ -58,14 +64,38 @@ export interface SceneLight {
   irradiance?: LightTexture;
   direction?: LightTexture;
   shadows?: LightTexture;
-  /** `_LIGHT`'s range (same encoding as the lightmap's). */
-  vertexRange?: number;
+  /** `_LIGHT` is there: the extraction computed a light per vertex for
+   *  whatever has no lightmap. */
+  computed?: { rays: number; reachMetres: number };
   /** The real-time sun: direction TO it, colour × brightness (linear), and
    *  the shadow channel that is its own. */
   sun?: { dir: number[]; color: number[]; mask: number[] };
   /** Real-time lamps (see LAMP_STRIDE). */
   lamps?: SceneLamp[];
   sky?: LightTexture & { yaw?: number; tint?: number[] };
+}
+
+/**
+ * The colours the computed light's fractions multiply, and the sky drawn when
+ * the cut has none of its own. Linear, in the units the sun's colour is in
+ * (light_environment's colour × brightness).
+ */
+export interface ComputedLook {
+  /** The sky overhead and near the horizon, as radiance. */
+  skyHigh: [number, number, number];
+  skyLow: [number, number, number];
+  /** x the sky's share of the light. Above 1 it stands in for the bounces
+   *  after the first, which a bright street has plenty of. */
+  ambient: number;
+  /** What sunlit ground and walls throw back (an average albedo). */
+  bounce: [number, number, number];
+  /** The light left where neither sky nor sun reaches. */
+  shade: [number, number, number];
+  /** Clouds over the sky: their colour, how much of it they cover (0..1) and
+   *  how large they are. */
+  cloud: [number, number, number];
+  cloudCover: number;
+  cloudScale: number;
 }
 
 export interface SceneLamp {
@@ -84,7 +114,7 @@ export interface SceneLamp {
 }
 
 /** The most lamps a scene's shader loops over, nearest the item first. */
-const MAX_LAMPS = 12;
+const MAX_LAMPS = 16;
 
 export interface SceneLighting {
   /** Uniforms shared by every patched material. */
@@ -93,6 +123,8 @@ export interface SceneLighting {
   readonly sky: ThreeNS.Mesh | null;
   /** How many of the scene's meshes read the lightmap / a baked vertex light. */
   readonly counts: { lightmapped: number; vertexLit: number; unlit: number };
+  /** The sun's shadow map, when the scene has a real-time sun. */
+  readonly shadowMap: ThreeNS.WebGLRenderTarget | null;
   dispose(): void;
 }
 
@@ -117,7 +149,9 @@ export async function applySceneLighting(
     marker: ThreeNS.Vector3;
     anisotropy: number;
     /** × the baked light, the sun and the lamps (the scene's exposure). */
-    tune: { baked: number; sun: number; lamp: number; sky: number; wet: number };
+    tune: { baked: number; sun: number; lamp: number; sky: number; wet: number; look: ComputedLook };
+    /** Draws the sun's shadow map (once). */
+    renderer: ThreeNS.WebGLRenderer;
     /** Lamps left out by name (other preview slots' item lights). */
     keepLamp?: (name: string) => boolean;
     /** Fog, patched into the same program. */
@@ -160,7 +194,14 @@ export async function applySceneLighting(
     uLmDir: { value: dir },
     uLmShadow: { value: shadows },
     uLmRange: { value: (light?.irradiance?.range ?? 1) * tune.baked },
-    uVlRange: { value: (light?.vertexRange ?? 1) * tune.baked },
+    // The computed light's colours (three's irradiance: radiance × π).
+    uSkyHigh: { value: new THREE.Vector3(...tune.look.skyHigh).multiplyScalar(PI * tune.sky * tune.baked * tune.look.ambient) },
+    uSkyLow: { value: new THREE.Vector3(...tune.look.skyLow).multiplyScalar(PI * tune.sky * tune.baked * tune.look.ambient) },
+    uShade: { value: new THREE.Vector3(...tune.look.shade).multiplyScalar(PI * tune.baked) },
+    uBounce: { value: new THREE.Vector3(...three(light?.sun?.color, [0, 0, 0])).multiply(new THREE.Vector3(...tune.look.bounce)).multiplyScalar(PI * tune.sun * tune.baked) },
+    uSunDepth: { value: null },
+    uSunMatrix: { value: new THREE.Matrix4() },
+    uSunTexel: { value: new THREE.Vector3(1 / 2048, 0.02, 0) },
     uSunDir: { value: new THREE.Vector3(...three(light?.sun?.dir, [0, 1, 0])).normalize() },
     uSunColor: { value: new THREE.Vector3(...three(light?.sun?.color, [0, 0, 0])).multiplyScalar(PI * tune.sun * tune.baked) },
     uSunMask: { value: new THREE.Vector4(...(light?.sun?.mask ?? [0, 0, 0, 0])) },
@@ -179,7 +220,9 @@ export async function applySceneLighting(
     uWet: { value: tune.wet },
   };
   const hasSun = !!light?.sun && uniforms.uSunColor.value.lengthSq() > 0;
-  const baked = !!light && (!!irr || light.vertexRange !== undefined);
+  const baked = !!light && (!!irr || !!light.computed);
+  // Without CS2's shadow channels the sun's shadows are drawn here.
+  const sunShadowMap = baked && hasSun && !shadows;
 
   // ---- The materials -------------------------------------------------------------------
   // One material may be worn by a lightmapped wall, a vertex-lit trim and a
@@ -217,7 +260,7 @@ export async function applySceneLighting(
       }
     }
     const lm = baked && !!irr && !!g.getAttribute("aLm");
-    const vl = baked && !lm && !!g.getAttribute("aLight");
+    const vl = baked && !lm && !!light?.computed && !!g.getAttribute("aLight");
     if (lm) counts.lightmapped++;
     else if (vl) counts.vertexLit++;
     else counts.unlit++;
@@ -239,6 +282,7 @@ export async function applySceneLighting(
       if (lm && shadows) defines.push("VN_LMSHADOW");
       if (vl) defines.push("VN_VL");
       if (baked && hasSun) defines.push("VN_SUN");
+      if (sunShadowMap) defines.push("VN_SUNMAP");
       if (baked && lamps.length) defines.push(`VN_LAMPS ${lamps.length}`);
       if (blend) {
         defines.push("VN_BLEND");
@@ -249,7 +293,7 @@ export async function applySceneLighting(
       }
       if (ex.flags?.F_WETNESS) defines.push("VN_WET");
       const win = ex.window;
-      if (win?.mask && mat.normalMap) {
+      if (win && mat.normalMap) {
         defines.push("VN_WINDOW");
         own.uWinMask = { value: null };
         own.uWinLayer1 = { value: null };
@@ -257,10 +301,20 @@ export async function applySceneLighting(
         own.uWinOffset = { value: new THREE.Vector2(win.offset1 / 1024, win.offset2 / 1024) };
         own.uWinEmissive1 = { value: new THREE.Vector3(...three(win.emissive1, [0, 0, 0])) };
         own.uWinEmissive2 = { value: new THREE.Vector3(...three(win.emissive2, [0, 0, 0])) };
-        layerTexture(win.mask, own.uWinMask, false);
+        if (win.mask) {
+          defines.push("VN_WINDOW_MASK");
+          layerTexture(win.mask, own.uWinMask, false);
+        }
         layerTexture(win.layer1, own.uWinLayer1, true);
         layerTexture(win.layer2, own.uWinLayer2, true);
         if (win.layer2) defines.push("VN_WINDOW_ROOM");
+      }
+      if (ex.overlay) {
+        // A sheet lying on a wall: in front of it, and never hiding it.
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = -2;
+        mat.polygonOffsetUnits = -4;
+        if (mat.transparent) mat.depthWrite = false;
       }
       const glass = /^csgo_glass/.test(ex.shader ?? "");
       if (glass) {
@@ -311,20 +365,117 @@ export async function applySceneLighting(
   });
   await Promise.all(pending);
 
+  // ---- The sun's shadow map ------------------------------------------------------------
+  // Drawn once: the scene does not move. An orthographic view down the sun's
+  // direction over everything the scene holds; leaves cut out by their alpha.
+  let shadowMap: ThreeNS.WebGLRenderTarget | null = null;
+  if (sunShadowMap) {
+    const size = Math.min(4096, opts.renderer.capabilities.maxTextureSize);
+    shadowMap = new THREE.WebGLRenderTarget(size, size, { depthTexture: new THREE.DepthTexture(size, size, THREE.UnsignedIntType), depthBuffer: true });
+    shadowMap.texture.minFilter = shadowMap.texture.magFilter = THREE.NearestFilter;
+    shadowMap.depthTexture!.minFilter = shadowMap.depthTexture!.magFilter = THREE.NearestFilter;
+    const stage = new THREE.Scene();
+    const parent = root.parent;
+    stage.add(root);
+    stage.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(root);
+    const sunDir = uniforms.uSunDir.value as ThreeNS.Vector3;
+    const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+    const centre = box.getCenter(new THREE.Vector3());
+    const radius = box.getSize(new THREE.Vector3()).length() / 2;
+    cam.position.copy(centre).addScaledVector(sunDir, radius + 1);
+    cam.up.set(0, 1, 0);
+    if (Math.abs(sunDir.y) > 0.98) cam.up.set(1, 0, 0);
+    cam.lookAt(centre);
+    cam.updateMatrixWorld(true);
+    // Fit the box as the sun sees it, so no texel is spent on empty ground.
+    const inv = cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+    const fit = new THREE.Box3();
+    const corner = new THREE.Vector3();
+    for (let i = 0; i < 8; i++) fit.expandByPoint(corner.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).applyMatrix4(inv));
+    cam.left = fit.min.x;
+    cam.right = fit.max.x;
+    cam.bottom = fit.min.y;
+    cam.top = fit.max.y;
+    cam.near = Math.max(0.05, -fit.max.z - 0.5);
+    cam.far = -fit.min.z + 0.5;
+    cam.updateProjectionMatrix();
+    // Depth only, with a stand-in per mesh: opaque things share one, cut-outs
+    // keep their texture and threshold, see-through things cast nothing.
+    const solid = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+    const cutouts = new Map<ThreeNS.Material, ThreeNS.Material>();
+    const swapped: [ThreeNS.Mesh, ThreeNS.Material | ThreeNS.Material[], boolean][] = [];
+    root.traverse((o) => {
+      const mesh = o as ThreeNS.Mesh;
+      if (!mesh.isMesh) return;
+      const m = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as ThreeNS.MeshStandardMaterial;
+      swapped.push([mesh, mesh.material, mesh.visible]);
+      if (m.transparent) mesh.visible = false;
+      else if (m.alphaTest > 0 && m.map) {
+        let c = cutouts.get(m);
+        if (!c) cutouts.set(m, (c = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide, map: m.map, alphaTest: m.alphaTest })));
+        mesh.material = c;
+      } else mesh.material = solid;
+    });
+    const r = opts.renderer;
+    const prevTarget = r.getRenderTarget();
+    const prevAuto = r.autoClear;
+    r.autoClear = true;
+    r.setRenderTarget(shadowMap);
+    r.render(stage, cam);
+    r.setRenderTarget(prevTarget);
+    r.autoClear = prevAuto;
+    for (const [mesh, mat, vis] of swapped) {
+      mesh.material = mat;
+      mesh.visible = vis;
+    }
+    solid.dispose();
+    for (const c of cutouts.values()) c.dispose();
+    stage.remove(root);
+    parent?.add(root);
+    uniforms.uSunDepth.value = shadowMap.depthTexture;
+    // World -> the map's uv and depth.
+    (uniforms.uSunMatrix.value as ThreeNS.Matrix4)
+      .set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1)
+      .multiply(cam.projectionMatrix)
+      .multiply(cam.matrixWorldInverse);
+    const texelMetres = Math.max(cam.right - cam.left, cam.top - cam.bottom) / size;
+    (uniforms.uSunTexel.value as ThreeNS.Vector3).set(1 / size, texelMetres * 2.5, 0);
+  }
+
   // ---- The sky -------------------------------------------------------------------------
+  // The map's own (light.sky, an equirectangular picture) or, when the cut has
+  // none, one painted here: a gradient from the horizon up, under drifting-
+  // looking (still) clouds — in the colours the computed light takes its sky
+  // from, so the scene and its sky agree.
   let sky: ThreeNS.Mesh | null = null;
-  if (skyTex && light?.sky) {
-    skyTex.wrapS = THREE.RepeatWrapping;
+  if (baked || skyTex) {
+    if (skyTex) {
+      skyTex.wrapS = THREE.RepeatWrapping;
+      skyTex.generateMipmaps = true;
+      skyTex.minFilter = THREE.LinearMipmapLinearFilter;
+      skyTex.needsUpdate = true;
+    }
+    const look = tune.look;
+    const k = tune.sky * tune.baked;
     const mat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
       depthTest: true,
       fog: false,
+      defines: skyTex ? { SKY_TEXTURE: 1 } : {},
       uniforms: {
         tSky: { value: skyTex },
-        uRange: { value: (light.sky.range ?? 1) * tune.sky * tune.baked },
-        uTint: { value: new THREE.Vector3(...three(light.sky.tint, [1, 1, 1])) },
-        uYaw: { value: light.sky.yaw ?? 0 },
+        uRange: { value: (light?.sky?.range ?? 1) * k },
+        uTint: { value: new THREE.Vector3(...three(light?.sky?.tint, [1, 1, 1])) },
+        uYaw: { value: light?.sky?.yaw ?? 0 },
+        uHigh: { value: new THREE.Vector3(...look.skyHigh).multiplyScalar(k) },
+        uLow: { value: new THREE.Vector3(...look.skyLow).multiplyScalar(k) },
+        uCloud: { value: new THREE.Vector3(...look.cloud).multiplyScalar(k) },
+        uCover: { value: look.cloudCover },
+        uScale: { value: look.cloudScale },
+        uSun: { value: (uniforms.uSunDir.value as ThreeNS.Vector3).clone() },
+        uSunGlow: { value: (uniforms.uSunColor.value as ThreeNS.Vector3).clone().multiplyScalar(hasSun ? 0.06 : 0) },
       },
       vertexShader: /* glsl */ `
         varying vec3 vDir;
@@ -337,19 +488,46 @@ export async function applySceneLighting(
       fragmentShader: /* glsl */ `
         varying vec3 vDir;
         uniform sampler2D tSky;
-        uniform float uRange, uYaw;
-        uniform vec3 uTint;
+        uniform float uRange, uYaw, uCover, uScale;
+        uniform vec3 uTint, uHigh, uLow, uCloud, uSun, uSunGlow;
+        float hash( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+        float noise( vec2 p ) {
+          vec2 i = floor( p ), f = fract( p );
+          f = f * f * ( 3.0 - 2.0 * f );
+          return mix( mix( hash( i ), hash( i + vec2( 1.0, 0.0 ) ), f.x ), mix( hash( i + vec2( 0.0, 1.0 ) ), hash( i + vec2( 1.0, 1.0 ) ), f.x ), f.y );
+        }
+        float fbm( vec2 p ) {
+          float v = 0.0, a = 0.5;
+          for ( int i = 0; i < 5; i ++ ) { v += a * noise( p ); p = p * 2.03 + vec2( 17.0, 31.0 ); a *= 0.5; }
+          return v;
+        }
         void main() {
           vec3 d = normalize( vDir );
-          vec2 uv = vec2( atan( d.z, d.x ) * 0.15915494 + 0.5 + uYaw, acos( clamp( d.y, -1.0, 1.0 ) ) * 0.31830989 );
-          // The seam: the wrap in u would otherwise pick the smallest mip.
-          vec3 c = textureGrad( tSky, uv, dFdx( d.xz ) * 0.16, dFdy( d.xz ) * 0.16 ).rgb;
-          gl_FragColor = vec4( c * c * uRange * uTint, 1.0 );
+          #ifdef SKY_TEXTURE
+            vec2 uv = vec2( atan( d.z, d.x ) * 0.15915494 + 0.5 + uYaw, acos( clamp( d.y, -1.0, 1.0 ) ) * 0.31830989 );
+            // The seam: the wrap in u would otherwise pick the smallest mip.
+            vec3 c = textureGrad( tSky, uv, dFdx( d.xz ) * 0.16, dFdy( d.xz ) * 0.16 ).rgb;
+            gl_FragColor = vec4( c * c * uRange * uTint, 1.0 );
+          #else
+            float up = max( d.y, 0.0 );
+            vec3 c = mix( uLow, uHigh, pow( up, 0.55 ) );
+            // Clouds on a flat ceiling, thinning toward the horizon's haze.
+            vec2 q = d.xz / ( up + 0.12 ) * uScale;
+            float cover = fbm( q + vec2( fbm( q * 0.5 ), fbm( q * 0.5 + 9.0 ) ) * 0.9 );
+            // fbm sits around 0.5 within ±0.2: the cover moves the threshold
+            // across that band.
+            float edge = mix( 0.68, 0.3, uCover );
+            float cloud = smoothstep( edge, edge + 0.16, cover ) * smoothstep( 0.0, 0.2, up );
+            // Lit from the sun's side, greyer away from it.
+            float toSun = max( dot( d, uSun ), 0.0 );
+            c = mix( c, uCloud * ( 0.75 + 0.5 * toSun ), cloud * 0.85 );
+            c += uSunGlow * ( pow( toSun, 6.0 ) + 4.0 * pow( toSun, 60.0 ) );
+            // Below the horizon: the haze, darkening.
+            c = mix( c, uLow * 0.6, smoothstep( 0.0, -0.3, d.y ) );
+            gl_FragColor = vec4( c, 1.0 );
+          #endif
         }`,
     });
-    skyTex.generateMipmaps = true;
-    skyTex.minFilter = THREE.LinearMipmapLinearFilter;
-    skyTex.needsUpdate = true;
     sky = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), mat);
     sky.frustumCulled = false;
     sky.renderOrder = -10;
@@ -361,7 +539,10 @@ export async function applySceneLighting(
     textures,
     sky,
     counts,
+    shadowMap,
     dispose() {
+      shadowMap?.depthTexture?.dispose();
+      shadowMap?.dispose();
       for (const m of variants.values()) m.dispose();
       for (const t of textures) t.dispose();
       if (sky) {
@@ -375,6 +556,7 @@ export async function applySceneLighting(
 /** A cut material's extras (scripts/scene-lite.mjs liteMaterial). */
 interface MaterialExtras {
   shader?: string;
+  overlay?: boolean;
   flags?: Record<string, number>;
   blend?: { color: { index: number }; tint?: number[]; scale?: number[]; softness?: number };
   window?: {
@@ -429,7 +611,30 @@ varying vec3 vnWorld;
 #endif
 #ifdef VN_VL
   varying vec4 vVl;
-  uniform float uVlRange;
+  uniform vec3 uSkyHigh;
+  uniform vec3 uSkyLow;
+  uniform vec3 uShade;
+  uniform vec3 uBounce;
+#endif
+#ifdef VN_SUNMAP
+  uniform sampler2D uSunDepth;
+  uniform mat4 uSunMatrix;
+  uniform vec3 uSunTexel;
+  // The sun's shadow: sixteen taps on a rotated spiral, a few texels wide.
+  float vnSunShadow( vec3 world, vec3 n ) {
+    // Off the surface along its normal by a texel: no acne on a wall the sun grazes.
+    vec4 s = uSunMatrix * vec4( world + n * uSunTexel.y, 1.0 );
+    if ( s.x < 0.0 || s.x > 1.0 || s.y < 0.0 || s.y > 1.0 || s.z > 1.0 ) return 1.0;
+    float turn = fract( sin( dot( gl_FragCoord.xy, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 ) * 6.2831853;
+    float lit = 0.0;
+    for ( int i = 0; i < 16; i ++ ) {
+      float fi = float( i );
+      float a = fi * 2.39996323 + turn;
+      vec2 o = vec2( cos( a ), sin( a ) ) * sqrt( ( fi + 0.5 ) / 16.0 ) * uSunTexel.x * 2.5;
+      lit += step( s.z - 0.0006, texture2D( uSunDepth, s.xy + o ).x );
+    }
+    return lit / 16.0;
+  }
 #endif
 #ifdef VN_SUN
   uniform vec3 uSunDir;
@@ -470,12 +675,13 @@ const FRAGMENT_LAYERS = /* glsl */ `
 #if defined( VN_BLEND ) && defined( USE_MAP )
   {
     // csgo_environment_blend: the second layer where the vertex paint says,
-    // its edge broken up by the first layer's own shade (the game uses the
-    // layers' height maps; a layer's dark joints fill first either way).
+    // its edge broken up by the first layer's own shade, read a few mips down
+    // so it breaks in patches, not in grains (the game uses the layers'
+    // height maps; a layer's dark joints fill first either way).
     vec4 second = texture2D( uBlendMap, vMapUv * uBlendScale );
     float paint = saturate( vBlend.x * 1.1 - 0.05 );
-    float shade = dot( sampledDiffuseColor.rgb, vec3( 0.3333 ) );
-    float share = smoothstep( 0.3, 0.7, paint + ( 0.5 - shade ) * 0.5 );
+    float shade = dot( texture2D( map, vMapUv, 3.0 ).rgb, vec3( 0.3333 ) );
+    float share = smoothstep( 0.3, 0.7, paint + ( 0.45 - shade ) * 0.35 );
     diffuseColor.rgb = mix( diffuseColor.rgb, second.rgb * uBlendTint, share );
   }
 #endif
@@ -489,12 +695,21 @@ const FRAGMENT_LAYERS = /* glsl */ `
     mat3 tbnW = getTangentFrame( - vViewPosition, vnG, vMapUv );
     float ndv = clamp( dot( vnV, vnG ), 1e-4, 1.0 );
     vec2 slide = vec2( dot( - vnV, tbnW[ 0 ] ), dot( - vnV, tbnW[ 1 ] ) ) * ( pow( ndv, 0.7 ) / - ndv );
-    float frame = texture2D( uWinMask, vMapUv ).r;
+    #ifdef VN_WINDOW_MASK
+      float frame = texture2D( uWinMask, vMapUv ).r;
+    #else
+      // No mask on this mount: all pane, the grime of layer 0 thinly over it.
+      float frame = 0.12;
+    #endif
     vec4 curtain = texture2D( uWinLayer1, vMapUv + slide * uWinOffset.x );
     #ifdef VN_WINDOW_ROOM
       vec3 room = texture2D( uWinLayer2, vMapUv + slide * uWinOffset.y ).rgb;
     #else
       vec3 room = vec3( 0.02 );
+    #endif
+    #ifndef VN_WINDOW_MASK
+      // Seen through glass from a bright street, a curtain is in the dark.
+      curtain.rgb *= 0.22;
     #endif
     vec3 inside = mix( room, curtain.rgb, curtain.a );
     diffuseColor.rgb = mix( inside, sampledDiffuseColor.rgb, frame ) * diffuse;
@@ -504,7 +719,13 @@ const FRAGMENT_LAYERS = /* glsl */ `
 #endif
 #ifdef VN_GLASS
   // csgo_glass: the base colour is the dust on the pane, its alpha how opaque.
-  vnGlassOpacity = diffuseColor.a;
+  #ifdef USE_MAP
+    vnGlassOpacity = diffuseColor.a;
+  #else
+    // No dust texture on this mount: a clean pane with a thin film.
+    diffuseColor.rgb = vec3( 0.5 );
+    vnGlassOpacity = 0.08;
+  #endif
 #endif
 `;
 
@@ -513,6 +734,9 @@ const FRAGMENT_ROUGHNESS = /* glsl */ `
   // A map that rains: stone carries a film of water.
   roughnessFactor *= uWet;
 #endif
+// A backdrop's highlights are a sheen, never a glitter: a polished, bumpy
+// surface seen at a grazing angle through a half-size target sparkles.
+roughnessFactor = max( roughnessFactor, 0.3 );
 #ifdef VN_WINDOW
   // The pane itself is glass, whatever is painted behind it.
   roughnessFactor = mix( roughnessFactor, 0.08, vnWindowPane );
@@ -546,8 +770,16 @@ const FRAGMENT_LIGHT = /* glsl */ `
       vnShadow = texture2D( uLmShadow, vLm );
     #endif
   #elif defined( VN_VL )
-    irradiance += vVl.rgb * vVl.rgb * uVlRange;
-    vnVis = vVl.a;
+  {
+    // The computed light (scripts/scene-light.mjs): the shares of high sky,
+    // low sky and sunlit surface this point sees, and how open it is.
+    vec4 seen = vVl * vVl;
+    float closed = saturate( 1.0 - seen.r - seen.g );
+    irradiance += uSkyHigh * seen.r + uSkyLow * seen.g + uBounce * seen.b + uShade * closed * ( 0.35 + 0.65 * seen.a );
+  }
+  #endif
+  #ifdef VN_SUNMAP
+    vnVis *= vnSunShadow( vnWorld, normalize( inverseTransformDirection( geometryNormal, viewMatrix ) ) );
   #endif
   #ifdef VN_SUN
   {
@@ -597,6 +829,10 @@ const FRAGMENT_OUT = /* glsl */ `
     #endif
     vec3 through = ( 1.0 - fres ) * tint * ( 1.0 - vnGlassOpacity );
     vec3 lit = ( reflectedLight.directDiffuse + reflectedLight.indirectDiffuse ) * vnGlassOpacity + reflectedLight.directSpecular + reflectedLight.indirectSpecular + totalEmissiveRadiance;
+    #ifndef VN_GLASS_TINT
+      // The tint texture is what colours a pane; without it, a little green.
+      through *= vec3( 0.86, 0.93, 0.9 );
+    #endif
     gl_FragColor = vec4( lit, 1.0 - dot( through, vec3( 0.3333 ) ) * clear );
   }
 #endif

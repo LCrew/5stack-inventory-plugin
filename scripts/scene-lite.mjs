@@ -185,12 +185,30 @@ const ENTITY_KEYS = {
 // ---- What to keep -------------------------------------------------------------------
 
 /** Shader families that are not scenery a backdrop wants. */
-const DROP_SHADERS = /^(csgo_effects|csgo_static_overlay|csgo_black_unlit|csgo_character|csgo_decal|csgo_sprite)/;
+const DROP_SHADERS = /^(csgo_effects|csgo_black_unlit|csgo_character|csgo_decal|csgo_sprite)/;
 /** Baking helpers and tool geometry, by node or material name. */
 const DROP_NAMES = /blocklight|steam_backdrop|_physics|toolsskybox|tools\/|clip/i;
 
 const shaderOf = (m) => m?.extras?.vmat?.ShaderName ?? "";
 const intParams = (m) => m?.extras?.vmat?.IntParams ?? {};
+
+/**
+ * AN OVERLAY (csgo_static_overlay): a sheet laid on a wall — a shop's sign, the
+ * ivy's stems, the streaks under a sill. Kept when it is one a glTF material
+ * can say: blended by its alpha (F_BLEND_MODE 1) or cut out by it (2). The
+ * others multiply into what is behind them. Returns the alphaMode, or null.
+ */
+function overlayMode(m) {
+  if (!/^csgo_static_overlay/.test(shaderOf(m))) return null;
+  return { 1: "BLEND", 2: "MASK" }[intParams(m).F_BLEND_MODE] ?? null;
+}
+/** Is this primitive's material scenery the cut draws? */
+function drawn(m) {
+  if (DROP_SHADERS.test(shaderOf(m)) || DROP_NAMES.test(m?.name ?? "")) return false;
+  return !/^csgo_static_overlay/.test(shaderOf(m)) || overlayMode(m) !== null;
+}
+/** How far an overlay is lifted off its wall, metres: it is coplanar with it. */
+const OVERLAY_LIFT_M = 0.004;
 
 /**
  * Roughness for a material the export gave no rough/metal map. A wet surface's
@@ -255,8 +273,7 @@ const keepNode = (n) => {
   const mesh = doc.meshes[n.mesh];
   return mesh.primitives.some((p) => {
     if (p.attributes.JOINTS_0 !== undefined) return false; // an entity's preview model
-    const m = doc.materials[p.material];
-    return !DROP_SHADERS.test(shaderOf(m)) && !DROP_NAMES.test(m?.name ?? "");
+    return drawn(doc.materials[p.material]);
   });
 };
 
@@ -355,7 +372,8 @@ function liteMaterial(i) {
   const flags = Object.fromEntries(Object.entries(v.IntParams ?? {}).filter(([k]) => k.startsWith("F_")));
   const wants = [];
   const info = { wants, blend: false };
-  const extras = { shader, flags };
+  const overlay = overlayMode(m);
+  const extras = { shader, flags, ...(overlay ? { overlay: true } : {}) };
 
   let color = liteTexture(pbr.baseColorTexture, "colour", wants);
   const orm = liteTexture(pbr.metallicRoughnessTexture, "orm", wants);
@@ -421,7 +439,7 @@ function liteMaterial(i) {
     ...(normal ? { normalTexture: normal } : {}),
     ...(orm && m.occlusionTexture ? { occlusionTexture: { index: orm.index } } : {}),
     ...(emissive ? { emissiveTexture: emissive, emissiveFactor: m.emissiveFactor ?? [1, 1, 1] } : {}),
-    ...(m.alphaMode ? { alphaMode: m.alphaMode } : {}),
+    ...(overlay ? { alphaMode: overlay } : m.alphaMode ? { alphaMode: m.alphaMode } : {}),
     ...(m.alphaCutoff !== undefined ? { alphaCutoff: m.alphaCutoff } : {}),
     ...(m.doubleSided ? { doubleSided: true } : {}),
     extras,
@@ -494,18 +512,65 @@ function lightmapUv(p, srcIdx) {
   return null;
 }
 
-const stats = { lightmapped: 0, vertexLit: 0, unlit: 0, blended: 0 };
+const stats = { lightmapped: 0, vertexLit: 0, unlit: 0, blended: 0, lodTriangles: 0 };
+
+/**
+ * THE COARSER LEVELS OF DETAIL of a prop, which the export writes beside the
+ * finest: more nodes of the same name, each a mesh of the same material in the
+ * same place with fewer triangles (a scooter at 25k, 13k and 5k). Drawn
+ * together they fight over every pixel. A primitive is one when another of a
+ * node of its name and its material fills the same box with more triangles.
+ * Returns them as `mesh:primitive`.
+ */
+function coarserLods(nodes) {
+  const out = new Set();
+  const byName = new Map();
+  for (const n of nodes) {
+    if (n.mesh === undefined) continue;
+    if (!byName.has(n.name)) byName.set(n.name, []);
+    byName.get(n.name).push(n);
+  }
+  for (const group of byName.values()) {
+    const list = [];
+    const meshes = new Set(group.map((n) => n.mesh));
+    if (group.length < 2 && doc.meshes[group[0].mesh].primitives.length < 2) continue;
+    for (const mi of meshes) {
+      doc.meshes[mi].primitives.forEach((p, i) => {
+        if (p.attributes.JOINTS_0 !== undefined || p.indices === undefined || (p.mode ?? 4) !== 4 || !drawn(doc.materials[p.material])) return;
+        list.push({ key: `${mi}:${i}`, p, b: primBounds(p), n: doc.accessors[p.indices].count });
+      });
+    }
+    for (const a of list) {
+      for (const b of list) {
+        if (a === b || a.p.material !== b.p.material || b.n <= a.n) continue;
+        const diag = Math.hypot(b.b.max[0] - b.b.min[0], b.b.max[1] - b.b.min[1], b.b.max[2] - b.b.min[2]);
+        const tol = 0.04 * diag + 0.02;
+        if ([0, 1, 2].every((c) => Math.abs(a.b.min[c] - b.b.min[c]) <= tol && Math.abs(a.b.max[c] - b.b.max[c]) <= tol)) {
+          out.add(a.key);
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+let lods = new Set();
 
 function liteMesh(meshIndex, matrix) {
   const mesh = doc.meshes[meshIndex];
   const prims = [];
-  for (const p of mesh.primitives) {
+  for (const [primIndex, p] of mesh.primitives.entries()) {
     if (p.attributes.JOINTS_0 !== undefined) continue;
+    if (lods.has(`${meshIndex}:${primIndex}`)) {
+      stats.lodTriangles += doc.accessors[p.indices].count / 3;
+      continue;
+    }
     const m = doc.materials[p.material];
-    if (DROP_SHADERS.test(shaderOf(m)) || DROP_NAMES.test(m?.name ?? "")) continue;
+    if (!drawn(m)) continue;
     if ((p.mode ?? 4) !== 4) continue;
     const pos = readAccessor(doc, bin, p.attributes.POSITION);
     const nrm = p.attributes.NORMAL !== undefined ? readAccessor(doc, bin, p.attributes.NORMAL) : null;
+    const lift = overlayMode(m) && nrm ? OVERLAY_LIFT_M : 0;
     const uv = p.attributes.TEXCOORD_0 !== undefined ? readAccessor(doc, bin, p.attributes.TEXCOORD_0) : null;
     const srcIdx = p.indices !== undefined ? readAccessor(doc, bin, p.indices).data : Float64Array.from({ length: pos.a.count }, (_, k) => k);
     // ONLY THE VERTICES THIS PRIMITIVE DRAWS. The export writes an
@@ -536,7 +601,7 @@ function liteMesh(meshIndex, matrix) {
       const hi = [-Infinity, -Infinity, -Infinity];
       for (let k = 0; k < n; k++) {
         for (let c = 0; c < 3; c++) {
-          const x = pos.data[used[k] * 3 + c];
+          const x = pos.data[used[k] * 3 + c] + (lift ? nrm.data[used[k] * 3 + c] * lift : 0);
           buf.writeFloatLE(x, (k * 3 + c) * 4);
           lo[c] = Math.min(lo[c], x);
           hi[c] = Math.max(hi[c], x);
@@ -575,8 +640,28 @@ function liteMesh(meshIndex, matrix) {
       attributes.TEXCOORD_0 = out.accessors.length - 1;
     }
     if (light) {
-      // CS2's BAKED LIGHTING (scene-light.mjs): the lightmap where the map
-      // has one for this surface, else a light per vertex.
+      // World-space copies for the lighting: what this primitive blocks, and
+      // where its vertices are.
+      const world = new Float32Array(n * 3);
+      const worldN = nrm ? new Float32Array(n * 3) : null;
+      for (let k = 0; k < n; k++) {
+        const s3 = used[k] * 3;
+        const v = [pos.data[s3], pos.data[s3 + 1], pos.data[s3 + 2]];
+        const w = matrix ? [matrix[0] * v[0] + matrix[4] * v[1] + matrix[8] * v[2] + matrix[12], matrix[1] * v[0] + matrix[5] * v[1] + matrix[9] * v[2] + matrix[13], matrix[2] * v[0] + matrix[6] * v[1] + matrix[10] * v[2] + matrix[14]] : v;
+        world.set(w, k * 3);
+        if (worldN) {
+          const q = [nrm.data[s3], nrm.data[s3 + 1], nrm.data[s3 + 2]];
+          worldN.set(matrix ? [matrix[0] * q[0] + matrix[4] * q[1] + matrix[8] * q[2], matrix[1] * q[0] + matrix[5] * q[1] + matrix[9] * q[2], matrix[2] * q[0] + matrix[6] * q[1] + matrix[10] * q[2]] : q, k * 3);
+        }
+      }
+      // Leaves, panes and the sheets on walls let the light by.
+      if (!m?.alphaMode && !overlayMode(m) && !/^csgo_glass/.test(shaderOf(m))) {
+        const tris = new Float32Array(idx.length * 3);
+        for (let k = 0; k < idx.length; k++) tris.set(world.subarray(idx[k] * 3, idx[k] * 3 + 3), k * 3);
+        light.addOccluder(tris);
+      }
+      // CS2's lightmap where the map has one for this surface (TEXCOORD_1),
+      // else a light computed per vertex (`_LIGHT`) — see scene-light.mjs.
       const lm = light.lightmap ? lightmapUv(p, srcIdx) : null;
       if (lm) {
         // 16-bit: a texel of a 4096 lightmap in sixteen steps.
@@ -589,9 +674,12 @@ function liteMesh(meshIndex, matrix) {
         attributes.TEXCOORD_1 = out.accessors.length - 1;
         stats.lightmapped += idx.length / 3;
       } else {
-        const baked = light.vertexLight?.(pos.data, nrm?.data, used, matrix, { node: mesh.name, material: m?.name });
-        if (baked) {
-          out.accessors.push({ ...bytes4((buf, o, _v) => buf.set(baked.subarray(o, o + 4), o)), type: "VEC4" });
+        // Filled when every mesh is in (the rays need the whole scene).
+        const buf = Buffer.alloc(n * 4, 255);
+        if (light.vertexLight(world, worldN, buf)) {
+          const view = pushView(buf, 34962);
+          out.bufferViews[view].byteStride = 4;
+          out.accessors.push({ bufferView: view, componentType: 5121, normalized: true, count: n, type: "VEC4" });
           attributes._LIGHT = out.accessors.length - 1;
           stats.vertexLit += idx.length / 3;
         } else stats.unlit += idx.length / 3;
@@ -849,9 +937,50 @@ for (const e of allEnts) {
   entities.push(kept);
 }
 
-// CS2's baked lighting for this scene, when the step decoded it.
-const light = process.env.SCENE_LIGHT ? loadSceneLight(process.env.SCENE_LIGHT, { entities: allEnts, outDir: outTexDir, uriPrefix }) : null;
+// The scene's lighting: CS2's own bake where the step decoded it (SCENE_LIGHT),
+// computed from the scene's geometry where not. SCENE_LIGHT_OFF=1: neither.
+fs.mkdirSync(outTexDir, { recursive: true });
+const light = process.env.SCENE_LIGHT_OFF === "1" ? null : loadSceneLight(process.env.SCENE_LIGHT ?? "", { entities: allEnts, outDir: outTexDir, uriPrefix });
 
+/** How far past the cut's own reach geometry is still kept as an occluder. */
+const OCCLUDER_REACH_M = Number(process.env.SCENE_LIGHT_OCCLUDER_M ?? 10);
+/** A node the cut leaves out still stands in the light's way. */
+function occluderOnly(n) {
+  if (!light?.computes) return;
+  const matrix = nodeMatrix(n);
+  // Only what stands within a ray's reach of the cut (a hall 140 m long is
+  // eighteen million triangles of which a case's corner needs one).
+  const centre = cutMarker?.at;
+  const far = FAR_M + OCCLUDER_REACH_M;
+  for (const p of doc.meshes[n.mesh].primitives) {
+    const m = doc.materials[p.material];
+    if (p.attributes.JOINTS_0 !== undefined || !drawn(m) || m?.alphaMode || overlayMode(m) || /^csgo_glass/.test(shaderOf(m)) || p.indices === undefined) continue;
+    if (centre) {
+      const b = primBounds(p);
+      const d = Math.hypot(...[0, 1, 2].map((r) => Math.max(b.min[r] - centre[r], 0, centre[r] - b.max[r])));
+      if (d > far) continue;
+    }
+    const pos = readAccessor(doc, bin, p.attributes.POSITION).data;
+    const idx = readAccessor(doc, bin, p.indices).data;
+    // Triangle by triangle: an aggregate's fragment is spread over the map.
+    const tris = new Float32Array(idx.length * 3);
+    let o = 0;
+    for (let k = 0; k + 2 < idx.length; k += 3) {
+      let near = !centre;
+      for (let c = 0; c < 3; c++) {
+        const v = idx[k + c] * 3;
+        const x = pos[v], y = pos[v + 1], z = pos[v + 2];
+        const w = [matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12], matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13], matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]];
+        tris.set(w, o + c * 3);
+        if (!near && Math.hypot(w[0] - centre[0], w[1] - centre[1], w[2] - centre[2]) <= far) near = true;
+      }
+      if (near) o += 9;
+    }
+    light.addOccluder(tris.subarray(0, o));
+  }
+}
+
+lods = coarserLods(doc.scenes[0].nodes.map((ni) => doc.nodes[ni]).filter(keepNode));
 const meshMap = new Map();
 let dropped = 0;
 let culled = 0;
@@ -864,6 +993,7 @@ for (const ni of doc.scenes[0].nodes) {
   }
   if (!nearAnAnchor(n)) {
     culled++;
+    occluderOnly(n);
     continue;
   }
   let mi = meshMap.get(n.mesh);
