@@ -15456,6 +15456,33 @@ async function buildViewer(
   const holdFrame = () => {
     if (!disposed && renderer.domElement.parentElement === container) drawFrame(true);
   };
+  /**
+   * The shared renderer at THIS viewer's size, stated per frame because another
+   * viewer (or a bake) may have drawn through it since.
+   *
+   * Only ASSIGNED when it differs. setSize writes the canvas's width and height
+   * unconditionally, and a canvas treats that write as a reset whether or not
+   * the number changed — which, for the one viewer that is on screen nearly all
+   * the time, was two resets a frame of a canvas already the right size. The
+   * viewport is restated either way: first person and the composer both leave
+   * their own behind.
+   */
+  const rendererSize = new THREE.Vector2();
+  const sizeRenderer = () => {
+    const canvas = renderer.domElement;
+    const dpr = renderer.getPixelRatio();
+    renderer.getSize(rendererSize);
+    if (
+      rendererSize.x === cssW &&
+      rendererSize.y === cssH &&
+      canvas.width === Math.floor(cssW * dpr) &&
+      canvas.height === Math.floor(cssH * dpr)
+    ) {
+      renderer.setViewport(0, 0, cssW, cssH);
+      return;
+    }
+    renderer.setSize(cssW, cssH, false);
+  };
   const drawFrame = (forceBlit = false) => {
     const top = drawingViewers[drawingViewers.length - 1];
     const direct = directWanted && !released && top === screen;
@@ -15467,7 +15494,7 @@ async function buildViewer(
     // the one that put the canvas here.
     if (direct && (renderer.domElement.parentElement !== container || directOwner !== screen)) takeSharedCanvas();
     else if (!direct) dropSharedCanvas();
-    renderer.setSize(cssW, cssH, false);
+    sizeRenderer();
     // Per frame, because the renderer is shared: the last viewer to draw would
     // otherwise decide every other viewer's exposure.
     renderer.toneMappingExposure = exposureNow;
