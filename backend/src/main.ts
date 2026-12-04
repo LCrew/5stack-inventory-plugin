@@ -2666,9 +2666,11 @@ app.post<{ Params: { id: string } }>("/api/cases/:id/open", async (request, repl
   const { rows } = await pool.query<ItemRow>(
     `INSERT INTO inventory.owned_items (steam_id, item_id, wear, seed, stattrak, origin)
      VALUES ($1,$2,$3,$4,$5,'unboxed')
-     RETURNING id, item_id, wear, seed, stattrak, stattrak_count, souvenir, highlight, nametag, style, upgrade_level, stickers, charm_id, charm_offset, patches, sticker_group`,
+     RETURNING id, item_id, wear, seed, stattrak, stattrak_count, souvenir, highlight, nametag, style, upgrade_level, stickers, charm_id, charm_offset, patches, sticker_group, origin`,
     [identity.steamId, roll.itemId, checked.clean.wear ?? null, checked.clean.seed ?? null, checked.clean.stattrak ?? false],
   );
+  // `origin` rides along (it is in RETURNING): the page marks and locks an unboxed
+  // item by it, and without it a fresh unboxing showed neither until a reload.
   return { item: await instanceResponse(identity.steamId, rows[0]), roll };
 });
 
@@ -2785,7 +2787,7 @@ app.post<{ Params: { id: string }; Body: Partial<ItemRow> }>(
          souvenir = COALESCE($19, souvenir),
          highlight = COALESCE($20, highlight)
        WHERE id = $1 AND steam_id = $2
-       RETURNING id, item_id, wear, seed, stattrak, stattrak_count, souvenir, highlight, nametag, style, upgrade_level, stickers, charm_id, charm_offset, patches, sticker_group`,
+       RETURNING id, item_id, wear, seed, stattrak, stattrak_count, souvenir, highlight, nametag, style, upgrade_level, stickers, charm_id, charm_offset, patches, sticker_group, origin`,
       [
         // `?? null` keeps the COALESCE contract: a key validateCraftAttrs left
         // unset is one the request never sent, and null means "leave it alone".

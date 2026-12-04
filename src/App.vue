@@ -3188,7 +3188,9 @@ async function saveCraft(andEquip = false) {
       // entrance-animation state on every save. Exactly one instance changed
       // and updateInstance already hands back its new state.
       inventory.value = inventory.value.map((i) =>
-        String(i.id) === String(updated.id) ? updated : i,
+        // The edit can't change where an item came from; keep it when the answer
+        // leaves it out, or an unboxed item lost its mark and lock on Save.
+        String(i.id) === String(updated.id) ? { ...updated, origin: updated.origin ?? i.origin } : i,
       );
       // Loadout rows keep their OWN copy of the editable fields, so a row
       // equipping this instance has to follow it — otherwise the slot goes on
@@ -3338,8 +3340,12 @@ function trimPaintCache() {
 // (see saveCraft): at the front, with its card baked in the background.
 function onCaseOpened(inst: InventoryItem) {
   if (inventory.value.some((i) => String(i.id) === String(inst.id))) return;
-  inventory.value = [inst, ...inventory.value];
-  void generateRender(inst);
+  // Unboxed whatever the response says: a backend that leaves `origin` out of
+  // its answer (every one before it was added to RETURNING) would otherwise put
+  // it in the inventory unmarked and editable until the next reload.
+  const unboxed: InventoryItem = { ...inst, origin: "unboxed" };
+  inventory.value = [unboxed, ...inventory.value];
+  void generateRender(unboxed);
 }
 // LCrew fork, for testing: Discard on the reveal deletes what was just unboxed.
 async function onCaseDiscard(inst: InventoryItem) {
