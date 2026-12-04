@@ -340,11 +340,11 @@ async function reveal() {
     wear: r.item.wear ?? undefined,
     seed: r.item.seed ?? undefined,
     stattrak: r.item.stattrak ? { count: r.item.stattrak_count ?? 0 } : null,
-    // In the picture's own box, fitted to it the way the econ art fills its
-    // frame, with the lighting but no scene behind it — so the model takes over
-    // at the size the picture had.
+    // Full-pane, so zooming in never clips, but FITTED to the picture's box
+    // (frameBox) the way the econ art fills its frame — the model takes over at
+    // the size the picture had. Lighting, no scene behind it.
     frame: "fit",
-    frameInset: { right: 0 },
+    frameBox: { ...revealBoxPx.value },
     noBackdrop: true,
     }),
     () => {
@@ -356,10 +356,11 @@ async function reveal() {
 /** "Loading 3D model…" while the reveal's model builds — Spotlight's pill. */
 const revealLoading = ref(false);
 /** The picture's box, which the 3D takes over: 4:3 like the econ art. */
-const revealBox = computed(() => {
+const revealBoxPx = computed(() => {
   const w = Math.min(760, paneW.value * 0.78, (paneH.value * 0.6) / 0.75);
-  return { width: `${w}px`, height: `${w * 0.75}px` };
+  return { width: w, height: w * 0.75 };
 });
+const revealBox = computed(() => ({ width: `${revealBoxPx.value.width}px`, height: `${revealBoxPx.value.height}px` }));
 
 function discard() {
   const r = result.value;
@@ -604,16 +605,17 @@ function toggleMute() {
     </div>
 
     <!-- ============ the reveal ============ -->
-    <!-- The picture and the model share one box, the model with Spotlight's
-         framing and no scene behind it, so the 3D takes over at the size the
-         picture had. -->
+    <!-- The picture sits in a box in the middle; the model fills the whole pane
+         (so zooming never clips) but starts fitted to that box, with no scene
+         behind it, so the 3D takes over at the size the picture had. -->
     <div v-if="phase === 'reveal' && result" class="case-reveal absolute inset-0 z-[6]">
       <div class="absolute inset-0" :style="{ background: `radial-gradient(55% 50% at 50% 50%, color-mix(in srgb, ${wonRarity} 22%, transparent), transparent 70%)` }" />
-      <div class="absolute" :style="{ ...revealBox, left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }">
+      <!-- The model: the whole pane, framed to the picture's box. -->
+      <div ref="revealEl" class="absolute inset-0 transition-opacity duration-500" :style="{ opacity: revealReady ? 1 : 0 }" />
+      <div class="pointer-events-none absolute" :style="{ ...revealBox, left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }">
         <div v-if="!revealReady" class="absolute inset-0 grid place-items-center">
           <ItemArt :image="result.skin?.image ?? result.item.item?.image" class="h-full w-full object-contain" />
         </div>
-        <div ref="revealEl" class="absolute inset-0 transition-opacity duration-500" :style="{ opacity: revealReady ? 1 : 0 }" />
         <div v-if="revealLoading" class="pointer-events-none absolute inset-x-0 z-[3] flex justify-center" style="top: 100%">
           <span class="flex items-center gap-2 rounded-full border border-border/60 bg-background/80 px-3 py-1.5 text-f10 uppercase tracking-cs2 text-muted-foreground backdrop-blur">
             <Loader2 class="h-3.5 w-3.5 animate-spin text-[color:var(--acc)]" />

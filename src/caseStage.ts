@@ -92,32 +92,51 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   root.traverse((o) => {
     if ((o as import("three").Mesh).isMesh) o.frustumCulled = false;
   });
-  // The old CS:GO crates' emblem and side art: the export gives those
-  // materials the body's yellow, and the extraction lists their real decal
-  // texture (models/cases.json `decals`). Laid on with alpha, over the body.
+  // The old CS:GO crates' emblem and side art. The export gives those panels
+  // the body's yellow and nothing else; the extraction lists their real decal
+  // texture (models/cases.json `decals`). The panel keeps its yellow and the
+  // art goes on a COPY of it drawn on top (same geometry, same skeleton), so
+  // what the art leaves transparent shows the case, not the scene behind it.
   // The newer CS2 crates export their decal properly and are not listed.
   const decals = (await caseManifest())?.decals?.[model];
   if (decals) {
     const loader = new THREE.TextureLoader();
+    const panels: { mesh: import("three").Mesh; mat: import("three").MeshStandardMaterial; path: string }[] = [];
     root.traverse((o) => {
       const mesh = o as import("three").Mesh;
       const mat = mesh.isMesh ? (mesh.material as import("three").MeshStandardMaterial) : null;
       const path = mat && !Array.isArray(mat) ? decals[mat.name] : undefined;
-      if (!mat || !path) return;
+      if (mat && path) panels.push({ mesh, mat, path });
+    });
+    for (const { mesh, mat, path } of panels) {
       const tex = loader.load(withAssetVersion(`${getAssetOrigin()}/${path}`));
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.flipY = false;
-      const own = mat.clone();
-      own.map = tex;
-      own.transparent = true;
-      own.alphaTest = 0.02;
-      own.depthWrite = false;
-      own.polygonOffset = true;
-      own.polygonOffsetFactor = -2;
-      own.polygonOffsetUnits = -2;
-      mesh.material = own;
-    });
+      // The art is laid out on the panels' second UV set (TEXCOORD_1, the whole
+      // 0..1 square); their first is a thin strip of the body's atlas.
+      if (mesh.geometry.getAttribute("uv1")) tex.channel = 1;
+      // The emblem and the side art share the same panels: the emblem on top.
+      const emblem = mat.name.endsWith("_decal");
+      const art = mat.clone();
+      art.map = tex;
+      art.transparent = true;
+      art.alphaTest = 0.02;
+      art.depthWrite = false;
+      art.polygonOffset = true;
+      art.polygonOffsetFactor = emblem ? -4 : -2;
+      art.polygonOffsetUnits = emblem ? -4 : -2;
+      const skinned = mesh as import("three").SkinnedMesh;
+      const layer = skinned.isSkinnedMesh ? new THREE.SkinnedMesh(skinned.geometry, art) : new THREE.Mesh(mesh.geometry, art);
+      if (skinned.isSkinnedMesh) (layer as unknown as import("three").SkinnedMesh).bind(skinned.skeleton, skinned.bindMatrix);
+      layer.position.copy(mesh.position);
+      layer.quaternion.copy(mesh.quaternion);
+      layer.scale.copy(mesh.scale);
+      layer.frustumCulled = false;
+      layer.renderOrder = emblem ? 2 : 1;
+      mesh.parent?.add(layer);
+    }
   }
+
   const pivot = new THREE.Group();
   pivot.add(root);
   scene.add(pivot);

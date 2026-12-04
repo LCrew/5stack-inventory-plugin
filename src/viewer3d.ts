@@ -3803,6 +3803,14 @@ export interface ViewerOpts {
    */
   frameInset?: { right?: number };
   /**
+   * LCrew fork. With `frame: "fit"`: fit the model as if into a box of this
+   * many CSS pixels centred in the pane, instead of into the whole pane. The
+   * pane and its canvas stay full size, so zooming in never clips at the box's
+   * edge — only the STARTING size follows the box. The case reveal passes its
+   * picture's box, so the model takes over at the size the picture had.
+   */
+  frameBox?: { width: number; height: number };
+  /**
    * A pane narrower than it is tall (the docked layout's focus
    * stage) keeps the whole weapon across it: no inset shift once the room left
    * of the panel is narrower than the pane is tall (the gun sits below the
@@ -5578,7 +5586,7 @@ async function buildViewer(
     // strictly tighter than the perspective solve it replaces — the near corners
     // no longer demand room they only needed because they were near — so a card
     // comes out marginally larger, which is free pixels on the weapon.
-    const aspect = paneAspect();
+    const aspect = opts?.frameBox ? opts.frameBox.width / Math.max(1, opts.frameBox.height) : paneAspect();
     // Guns want a tight crop; a knife tilted to 30 degrees needs slack or it
     // reads as zoomed-in against the frame. The dual-wield tent is flat-on but
     // NOT tilted, so it wants the tight one — the slack costs it a third of its
@@ -5618,7 +5626,8 @@ async function buildViewer(
    * the reference crops its sides rather than shrinking the weapon, as before.
    */
   const frameHalfH = (aspect: number) => {
-    if (opts?.frame === "fit") return halfH;
+    // frameBox: the box's fit, held at the box's pixel size whatever the pane is.
+    if (opts?.frame === "fit") return opts?.frameBox ? halfH * ((container.clientHeight || opts.frameBox.height) / Math.max(1, opts.frameBox.height)) : halfH;
     const h = Math.max(halfH * Math.min(1, FRAME_REF_ASPECT / Math.max(aspect, 1e-3)), Math.min(halfH, extentUp * FRAME_MIN_SLACK));
     return opts?.narrowFit && aspect < 1 ? Math.max(h, halfH / Math.max(aspect, 1e-3)) : h;
   };
