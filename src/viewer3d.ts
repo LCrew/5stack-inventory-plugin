@@ -1098,21 +1098,59 @@ const BLOOM = debugFlag("bloom", true);
  */
 const INSPECT_CLIP_OVERRIDE = debugText("inspectclip");
 /**
- * Bloom tuning, read PER FRAME rather than at mount.
+ * A set of numeric knobs that is asked for on EVERY FRAME, read only when one of
+ * them can have changed.
+ *
+ * debugNumber is not a cheap read: it parses the query string and goes to
+ * localStorage, per knob. Three knobs for bloom made that three parses, three
+ * storage reads and a fresh object on every frame of every live viewer, for
+ * values that change when somebody drags a slider. The two things a value can
+ * come from are the stored number (every write bumps numbersVersion) and the
+ * query string, so those are what is compared; the same gate syncLiveSettings
+ * uses, with the query added because these are read outside it.
+ *
+ * The version is recorded AFTER the read, for the reason syncLiveSettings gives:
+ * a query value writes itself through, which bumps the counter just compared.
+ */
+function liveNumbers<T>(read: () => T): () => T {
+  let value: T | undefined;
+  let at = -1;
+  let query: string | null = null;
+  return () => {
+    let q = "";
+    try {
+      q = location.search;
+    } catch {
+      /* no location: only the stored values apply */
+    }
+    if (value !== undefined && at === numbersVersion.value && query === q) return value;
+    const next = read();
+    at = numbersVersion.value;
+    query = q;
+    value = next;
+    return next;
+  };
+}
+/**
+ * Bloom tuning, LIVE rather than read at mount.
  *
  * These are sliders in the dev HUD, and a slider you have to reload to see is
  * not a slider — the whole point is dragging strength while watching the model.
- * The read is a localStorage hit per frame per knob, which is nothing next to a
- * five-mip bloom, and it only happens while bloom is on.
+ * Asked for per frame, and re-read when a number is written — see liveNumbers.
  *
  * `?bloomstrength=0.8` still works and still writes the stored value, exactly as
  * the boolean flags do.
  */
-const bloomParams = () => ({
+const bloomParams = liveNumbers(() => ({
   strength: debugNumber("bloomstrength", 0.05),
   radius: debugNumber("bloomradius", 0.3),
   threshold: debugNumber("bloomthreshold", 0.18),
-});
+}));
+/** The first-person frame's shift, asked for per frame like the bloom knobs. */
+const fpvShiftParams = liveNumbers(() => ({
+  x: debugNumber("fpvshiftx", 0.1),
+  y: debugNumber("fpvshifty", 0.12),
+}));
 
 /**
  * Frame-time and mount-cost HUD — `?perf=1`. Hoisted to module scope because the
@@ -15338,8 +15376,9 @@ async function buildViewer(
   const applyFpvShift = (w: number, h: number) => {
     if (!fpvCamera) return;
     // Not for a knife — see fpvKnife.
-    const fx = fpvKnife ? 0 : debugNumber("fpvshiftx", 0.1);
-    const fy = fpvKnife ? 0 : debugNumber("fpvshifty", 0.12);
+    const shift = fpvKnife ? null : fpvShiftParams();
+    const fx = shift ? shift.x : 0;
+    const fy = shift ? shift.y : 0;
     const key = `${w}x${h}:${fx}:${fy}`;
     if (key === fpvShiftKey) return;
     fpvShiftKey = key;
