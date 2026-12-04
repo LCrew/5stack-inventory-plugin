@@ -6357,9 +6357,19 @@ const spotTarget = computed<ViewerTarget | null>(() => {
   const key = occupantModel(selected.value);
   return key ? { model: key, kind: "weapon" } : null;
 });
+// The item's look (wear, pattern, StatTrak, style...) as its render key, not
+// the displayed source: a saved edit remounts the model, a finished bake or
+// equipping the item on show does not. (From upstream #98.)
+const spot3dLook = computed(() => {
+  const inst = cellInstance(selected.value);
+  return inst ? renderUrlFor(inst) : "";
+});
+// The kill count and the patches are not in that key (a card shows neither);
+// they land on the mounted model in place. (From upstream #101.)
+const spotLiveLook = computed(() => liveLook(focusAttachments.value, spotTarget.value?.kind, focusRow.value));
 const spot3dKey = computed(() => {
   const t = spotTarget.value;
-  return t && spot3d.value ? `${t.model}|${dockShownId.value}|${team.value}` : "";
+  return t && spot3d.value ? `${t.model}|${dockShownId.value}|${team.value}|${spot3dLook.value}` : "";
 });
 const dockShow3d = computed(() => spot3dReady.value && !!spot3dKey.value && !dockHover.value);
 /** LCrew fork: the stage is waiting on its 3D model — shows "Loading 3D model…". */
@@ -6379,6 +6389,36 @@ watch([spot3dKey, dockOpening], ([key, opening]) => {
   spot3dFailed.value = false;
   spot3dTimer = setTimeout(() => void mountSpot3d(key), 60);
 });
+// The kill count and the patches: a card's key leaves both out (the card shows
+// neither), so an edit to them lands on the mounted model in place.
+function liveLook(src: AttachSource | null | undefined, kind: ViewerKind | undefined, row?: LoadoutEntry | null) {
+  return {
+    stattrak: src?.stattrak || row?.stattrak ? { count: src?.stattrak_count ?? row?.stattrak_count ?? 0 } : null,
+    patches: kind === "agent" ? (src?.patches ?? []).map((x) => x?.image ?? null) : undefined,
+  };
+}
+type LiveLook = ReturnType<typeof liveLook>;
+function applyLiveLook(h: ViewerHandle, was: LiveLook, now: LiveLook) {
+  if (now.stattrak?.count !== was.stattrak?.count) {
+    h.setStatTrak(now.stattrak);
+  }
+  if (now.patches?.join("\n") !== was.patches?.join("\n")) {
+    void h.setPatches(now.patches ?? []);
+  }
+}
+// A change while the model loads has no handle to land on; the stage's
+// onReady catches it up against the look its build used.
+function followLiveLook(viewer: { current: () => ViewerHandle | null }, key: () => string, mounted: () => string, look: () => LiveLook) {
+  watch(
+    () => [key(), look()] as const,
+    ([k, now], [wasKey, was]) => {
+      const h = viewer.current();
+      if (h && k === wasKey && k === mounted()) {
+        applyLiveLook(h, was, now);
+      }
+    },
+  );
+}
 async function mountSpot3d(key: string) {
   const t = spotTarget.value;
   if (!t || key !== spot3dKey.value) return;
@@ -6386,6 +6426,7 @@ async function mountSpot3d(key: string) {
   const row = focusRow.value;
   const att: AttachSource | null = focusAttachments.value;
   const isWeapon = (t.kind ?? "weapon") === "weapon";
+  let builtLook = spotLiveLook.value;
   await spotViewer.mount(
     t.model,
     async () => ({
@@ -6398,8 +6439,7 @@ async function mountSpot3d(key: string) {
       petStage: t.kind === "pet" ? ((att as InventoryItem | null)?.upgrade_level ?? null) : null,
       ...(isWeapon ? await stickerGeom(t.model) : {}),
       ...(isWeapon ? instPlacements(att) : {}),
-      patches: t.kind === "agent" ? (att?.patches ?? []).map((x) => x?.image ?? null) : undefined,
-      stattrak: att?.stattrak || row?.stattrak ? { count: att?.stattrak_count ?? row?.stattrak_count ?? 0 } : null,
+      ...(builtLook = spotLiveLook.value),
       frameInset: { right: 0 },
       // LCrew fork: the stage is taller than wide, and without this the viewer
       // holds the model's height and crops its sides — a long rifle came up
@@ -6410,8 +6450,10 @@ async function mountSpot3d(key: string) {
       // and the 3D window keep the preset's backdrop.
       noBackdrop: true,
     }),
-    () => {
-      if (spot3dMounted === key) spot3dReady.value = true;
+    (h) => {
+      if (spot3dMounted !== key || spot3dKey.value !== key || spotViewer.current() !== h) return;
+      applyLiveLook(h, builtLook, spotLiveLook.value);
+      spot3dReady.value = true;
     },
   );
 }
@@ -8424,6 +8466,9 @@ watch(
     }
   },
 );
+// Down here, not with its stage: the Spotlight's look reads focusAttachments,
+// and a watcher reads its source as it is created.
+followLiveLook(spotViewer, () => spot3dKey.value, () => spot3dMounted, () => spotLiveLook.value);
 /** Focus's title: a named pet by its name (namedPetTitle — the instance's tag,
  *  or a visitor's row's), else the slot's weapon over the finish. */
 const focusIdentityName = computed(() => {
