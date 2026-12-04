@@ -6398,6 +6398,30 @@ const spot3dKey = computed(() => {
   return t && spot3d.value ? `${t.model}|${dockShownId.value}|${team.value}|${spot3dLook.value}` : "";
 });
 const dockShow3d = computed(() => spot3dReady.value && !!spot3dKey.value && !dockHover.value);
+// The model RESTS while a hovered card is shown in its place. In a Spotlight
+// visit the pointer is over the picker most of the time, and all of that time
+// the model was hidden (opacity 0) and still drawing every frame. Suspended, it
+// keeps its scene and stops its loop — what the focus view does under a modal.
+//
+// After a beat, not at once: the stage takes 200ms to fade the model out, and
+// one that stops mid-fade is seen to stop. The same beat lets a model that
+// became ready UNDER a hover draw its first frames first — that is where its
+// textures upload, and it should happen behind the picture, not when the
+// pointer leaves the picker and the model is due on screen.
+const SPOT_REST_MS = 400;
+let spotRestTimer: ReturnType<typeof setTimeout> | undefined;
+watch([dockShow3d, spot3dReady], ([shown, ready]) => {
+  clearTimeout(spotRestTimer);
+  const h = spotViewer.current();
+  if (!h || !ready) return;
+  if (shown) {
+    h.setSuspended(false);
+    return;
+  }
+  spotRestTimer = setTimeout(() => {
+    if (spotViewer.current() === h && spot3dReady.value && !dockShow3d.value) h.setSuspended(true);
+  }, SPOT_REST_MS);
+});
 /** LCrew fork: the stage is waiting on its 3D model — shows "Loading 3D model…". */
 const spot3dLoading = computed(() => !!spot3dKey.value && !spot3dReady.value && !spot3dFailed.value && !dockHover.value);
 let spot3dMounted = "";
