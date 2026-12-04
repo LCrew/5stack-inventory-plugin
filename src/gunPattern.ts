@@ -11,7 +11,8 @@
  * A finish whose envelope is a single value (solids, anodized, most custom
  * paints) has no trait there: no pattern moves it, so it gets no bar.
  */
-import { seededVisuals, type PaintDef } from "./paintComposite";
+import type { PaintDef } from "./paintComposite";
+import { seededVisuals } from "./paintShared";
 import { buildTraitTable, type TraitTable } from "./traitSearch";
 
 export interface GunTrait {

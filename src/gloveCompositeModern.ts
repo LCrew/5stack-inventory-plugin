@@ -69,7 +69,9 @@
  * the legacy compositor came from squinting at a 200px thumbnail.
  */
 import type * as ThreeNS from "three";
-import { paintFetch, paintTextureUrl, UniformRandomStream } from "./paintComposite";
+// From ./paintShared rather than ./paintComposite, so this module does not
+// drag the weapon compositor in with it.
+import { paintFetch, paintTextureUrl, gloveRolled, type GloveRoll } from "./paintShared";
 import { inputBudget, TextureLru } from "./textureBudget";
 import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
 
@@ -117,12 +119,9 @@ export interface GloveModernDef {
   rolls: GloveRoll[];
 }
 
-/** One RANDOM_ROLL entry: a loose variable and the range each component is
- *  drawn from (one for `.x`, two for `.xy`). */
-export interface GloveRoll {
-  name: string;
-  bounds: [number, number][];
-}
+// GloveRoll, gloveRolled and gloveSeedMoves are in ./paintShared (re-exported
+// here): the craft form reads them before any compositor is loaded.
+export { gloveRolled, gloveSeedMoves, type GloveRoll } from "./paintShared";
 
 /**
  * The pattern number's draws, off the vcompmat's RANDOM_ROLL mutators.
@@ -195,17 +194,6 @@ export function gloveRolls(comp: unknown): GloveRoll[] {
     });
     return { name, bounds };
   });
-}
-
-/** The values a pattern rolls, by variable name, drawn in the finish's order. */
-export function gloveRolled(def: { rolls: GloveRoll[] }, seed: number): Map<string, number[]> {
-  const rs = new UniformRandomStream(seed);
-  return new Map(def.rolls.map((r) => [r.name, r.bounds.map(([lo, hi]) => rs.randomFloat(lo, hi))]));
-}
-
-/** Does the pattern change anything on this finish at all? */
-export function gloveSeedMoves(def: { rolls: GloveRoll[] }): boolean {
-  return def.rolls.some((r) => r.bounds.some(([lo, hi]) => lo !== hi));
 }
 
 /**
