@@ -51,6 +51,8 @@ import {
   verifyStoredComposite,
   type CompositeIdentity,
 } from "./compositeStore";
+import { inputBudget, textureBytes, TextureLru } from "./textureBudget";
+import { loadTextureOffThread, uniformTextures, uploadAcrossFrames } from "./bitmapTexture";
 
 type THREE = typeof import("three");
 
@@ -1801,16 +1803,22 @@ registerCompositeShader(VERT, FRAG + VALVE_RUNTIME_REV + INPUT_DECODE_REV);
 // ---- Texture loading ------------------------------------------------------------
 // One shared cache across composites; colorSpace flags follow the shader's
 // SrgbRead() declarations so the GPU linearizes exactly what the game does.
-const texCache = new Map<string, Promise<import("three").Texture | null>>();
+//
+// Budgeted (textureBudget.ts): these are read while a composite renders and
+// not again until the same weapon is recomposited, so the least recently used
+// ones are disposed once more than this is resident besides the inputs of the
+// composite that just ran. It was a session-lifetime Map, and after fifteen
+// different weapons that was over a gigabyte of masks and patterns on the GPU.
+const texCache = new TextureLru(inputBudget(128));
 
 /**
  * Drop cached input textures whose URL `keep` rejects, freeing their GPU copy.
- * For catalog-wide sweeps only: the cache is session-lifetime by design, which
- * is right for a viewer and means a sweep over 2000 finishes would otherwise
- * hold every pattern it ever touched. Weapon inputs are what a sweep reuses.
+ * For catalog-wide sweeps only: the budget above is sized for a viewer, and a
+ * sweep over 2000 finishes wants every pattern gone the moment it is done with
+ * it. Weapon inputs are what a sweep reuses.
  */
 export async function evictPaintTextures(keep: (url: string) => boolean) {
-  for (const [key, p] of [...texCache]) {
+  for (const [key, p] of texCache.list()) {
     if (keep(key.split("|")[0])) continue;
     texCache.delete(key);
     (await p)?.dispose();
@@ -1916,7 +1924,9 @@ function loadTex(
     cached = loadRawPngTexture(THREE, url)
       // prefetchedUrl: held bytes when src/prefetch.ts warmed this file. The
       // cache key above stays the real URL either way.
-      .then((raw) => raw ?? prefetchedUrl(url).then((src) => new THREE.TextureLoader().loadAsync(src)))
+      // ...and decoded off the main thread where that gives the same pixels
+      // (bitmapTexture.ts); TextureLoader where it does not.
+      .then((raw) => raw ?? prefetchedUrl(url).then((src) => loadTextureOffThread(THREE, src, { flipY: false })))
       .then((t) => {
         t.colorSpace = opts.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         if (opts.addr) {
@@ -1996,6 +2006,12 @@ const compositeCaches = new WeakMap<import("three").WebGLRenderer, RendererCache
 // desktop — real, but the alternative is re-decoding two 2k textures per switch.
 // Coarse-pointer devices cap composites at 1k, which quarters it to ~90MB.
 const COMPOSITE_CACHE_MAX = COARSE_POINTER ? 4 : 8;
+// ...and that sizing assumed 2k pairs. A projected finish composites at 4096
+// on a desktop, where a pair is ~170MB with its mips, so eight of THOSE was
+// 1.4GB. The count stays; this caps what the idle pairs may hold at what eight
+// 2k pairs do. A pair somebody still wears is never evicted, whatever it weighs.
+const COMPOSITE_CACHE_BYTES = 384 * 1024 * 1024;
+const entryBytes = (e: CacheEntry) => textureBytes(e.result.albedo) + textureBytes(e.result.rm);
 
 function cacheFor(renderer: import("three").WebGLRenderer): RendererCache {
   let cache = compositeCaches.get(renderer);
@@ -2007,7 +2023,13 @@ function cacheFor(renderer: import("three").WebGLRenderer): RendererCache {
 }
 
 function evictIfNeeded(cache: RendererCache) {
-  while (cache.size > COMPOSITE_CACHE_MAX) {
+  const over = () => {
+    if (cache.size > COMPOSITE_CACHE_MAX) return true;
+    let idle = 0;
+    for (const v of cache.values()) if (v.refs <= 0) idle += entryBytes(v);
+    return idle > COMPOSITE_CACHE_BYTES;
+  };
+  while (over()) {
     let victim: string | null = null;
     for (const [k, v] of cache) {
       if (v.refs <= 0) {
@@ -2083,7 +2105,18 @@ export function weaponInputsAt(weapon: WeaponInputs | null | undefined, sizeCap:
   return weapon?.at2048 && sizeCap <= 2048 ? { ...weapon, ...weapon.at2048 } : weapon;
 }
 
-export async function compositePaint(
+export async function compositePaint(...args: Parameters<typeof compositePaintNow>): Promise<CompositeResult | null> {
+  // The input cache keeps whatever this composite reads, and gives back the
+  // least recently used of the rest when it is done — see texCache.
+  const use = texCache.begin();
+  try {
+    return await compositePaintNow(...args);
+  } finally {
+    texCache.trim(use);
+  }
+}
+
+async function compositePaintNow(
   three: THREE,
   renderer: import("three").WebGLRenderer,
   def: PaintDef,
@@ -2286,6 +2319,15 @@ export async function compositePaint(
   // Solid-style paints legitimately have no pattern; anything else without
   // one has nothing to composite.
   if (!pattern && !overlayTex && def.style !== 0 && !def.colors.length) return null;
+
+  // On the GPU before the passes below, a frame's worth at a time, rather than
+  // all inside the first pass's draw. HERE and not next to the render: the port
+  // pass draws with a module-wide material, and nothing may await between
+  // setting its uniforms and drawing with them.
+  await uploadAcrossFrames(renderer, [
+    magTex, posTex, surfTex, pattern, wearT, grunge, masks, ao, baseColor, baseRM, roughTex, metalTex,
+    overlayTex, overlayMaskTex, caseRampTex, paintNormalTex, pearlMaskTex,
+  ]);
 
   const sv = seededVisuals(def, seed);
   // Overlay placement is authored — unless the vcompmat rolls it from the seed,
@@ -2592,6 +2634,8 @@ export async function compositePaint(
     const combo = await loadValveCombo(valveComboId(def, opts.weapon)).catch(() => null);
     const mats = combo ? await buildValveMaterials(valveInputs, combo, "runtime").catch(() => null) : null;
     if (mats) {
+      // Whatever this combo reads beyond the inputs uploaded above.
+      await uploadAcrossFrames(renderer, [...uniformTextures(mats.albedo), ...uniformTextures(mats.rm)]);
       const vscene = new THREE.Scene();
       const mesh = new THREE.Mesh(quadGeom, mats.albedo);
       vscene.add(mesh);

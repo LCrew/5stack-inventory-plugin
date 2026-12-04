@@ -70,6 +70,8 @@
  */
 import type * as ThreeNS from "three";
 import { paintFetch, paintTextureUrl, UniformRandomStream } from "./paintComposite";
+import { inputBudget, TextureLru } from "./textureBudget";
+import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
 
 type Three = typeof ThreeNS;
 
@@ -955,7 +957,9 @@ export interface GloveModernComposite {
   dispose: () => void;
 }
 
-const texCache = new Map<string, Promise<ThreeNS.Texture | null>>();
+// Budgeted, not session-lifetime: a glove's inputs are read while it composites
+// and not again until the same finish is recomposited — see textureBudget.ts.
+const texCache = new TextureLru(inputBudget(128));
 
 /**
  * Which inputs the shader sRGB-DECODES on read, off the .vcs variable table
@@ -972,8 +976,9 @@ function loadTex(THREE: Three, path: string, srgb: boolean): Promise<ThreeNS.Tex
   const key = `${path}|${srgb ? "s" : "l"}`;
   let hit = texCache.get(key);
   if (!hit) {
-    hit = new THREE.TextureLoader()
-      .loadAsync(paintTextureUrl(path))
+    // Decoded off the main thread where that gives the same pixels
+    // (bitmapTexture.ts); TextureLoader where it does not.
+    hit = loadTextureOffThread(THREE, paintTextureUrl(path), { flipY: false })
       .then((t) => {
         t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         t.wrapS = t.wrapT = THREE.RepeatWrapping;
@@ -990,7 +995,17 @@ function loadTex(THREE: Three, path: string, srgb: boolean): Promise<ThreeNS.Tex
  * Composite one substrate/surface glove finish into albedo + rough/metal/cloth
  * + normal. Eight resolve passes, then three shading passes.
  */
-export async function compositeGloveModern(
+export async function compositeGloveModern(...args: Parameters<typeof compositeGloveModernNow>): Promise<GloveModernComposite | null> {
+  // Keeps what this composite reads; gives back the rest past the budget.
+  const use = texCache.begin();
+  try {
+    return await compositeGloveModernNow(...args);
+  } finally {
+    texCache.trim(use);
+  }
+}
+
+async function compositeGloveModernNow(
   THREE: Three,
   renderer: ThreeNS.WebGLRenderer,
   def: GloveModernDef,
@@ -1008,6 +1023,9 @@ export async function compositeGloveModern(
       if (def.tex[n]) loaded.set(n, await loadTex(THREE, def.tex[n], SRGB_READ.has(n)));
     }),
   );
+  // On the GPU before the passes, a frame's worth at a time, rather than all
+  // inside the first pass's draw.
+  await uploadAcrossFrames(renderer, loaded.values());
   const layerId = loaded.get("g_tLayerId");
   if (!layerId) return null;
   const incomplete = names.some((n) => !!def.tex[n] && !loaded.get(n));

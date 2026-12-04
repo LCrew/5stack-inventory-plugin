@@ -56,7 +56,9 @@ function yawDegrees(): number {
 }
 
 export async function mountCaseStage(host: HTMLElement, model: string): Promise<CaseStageHandle> {
-  const { THREE, RoomEnvironment, cloneSkeleton, gltf } = await loadCaseModel(model);
+  // `releaseModel`: the stage holds the shared parse until dispose() — the glTF
+  // cache frees a parse only when nobody does (viewer3d's leaseGltf).
+  const { THREE, RoomEnvironment, cloneSkeleton, gltf, release: releaseModel } = await loadCaseModel(model);
 
   // ---- renderer and light ---------------------------------------------------
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
@@ -155,7 +157,10 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     const m = await caseManifest();
     for (const anims of m?.anims ?? []) {
       try {
-        const extra = (await loadCaseModel(anims)).gltf.animations.filter(binds);
+        const animModel = await loadCaseModel(anims);
+        const extra = animModel.gltf.animations.filter(binds);
+        // Only its clips are kept, and a clip is plain data.
+        animModel.release();
         if (extra.length) {
           clipPool = [...clipPool, ...extra];
           break;
@@ -471,6 +476,7 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       renderer.dispose();
       renderer.forceContextLoss();
       canvas.remove();
+      releaseModel();
     },
   };
 }

@@ -46,7 +46,10 @@ import { compositeGlove, gloveLegacySeedMoves, loadGlovePaintDef } from "./glove
 import { compositeGloveModern, gloveSeedMoves, loadGloveModernDef } from "./gloveCompositeModern";
 import { isQuadModel } from "./viewerModel";
 import { hasModel, modelUrlFor } from "./modelAvailability";
-import { gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
+import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
+import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
+import { releaseInputTextures, trimInputTextures } from "./textureBudget";
+import { loadTextureOffThread } from "./bitmapTexture";
 import { INCOMPLETE } from "./viewerSentinel";
 // The one media query the viewer answers to. Everything else about layout is a
 // component's business, but "should this move on its own" is the renderer's.
@@ -822,26 +825,42 @@ export function gltfTextureUrls(buf: ArrayBuffer, variant: GltfVariant): string[
   return json ? keptTextureUrls(json, discardableImages(json, variant)) : [];
 }
 
+const COARSE_POINTER = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
+
 // Parsed-GLTF LRU (the heavy part — geometry + textures). Keyed by model AND
 // variant: the two bodies and the painted/unpainted cases each drop a different
 // set of textures, so they are genuinely different parses.
-const gltfCache = new Map<string, Promise<import("three/examples/jsm/loaders/GLTFLoader.js").GLTF>>();
+//
+// LEASED, and freed by BYTES — see src/gltfCache.ts for the whole contract. In
+// short: whoever builds from a parse holds it (a ParseHold) until it is
+// disposed; a parse nobody holds is DISPOSED, textures and geometry, once the
+// cache is over its count or its byte budget. It used to drop the reference
+// and wait for the collector, which left a gigabyte of textures resident after
+// a dozen items.
+type Gltf = import("three/examples/jsm/loaders/GLTFLoader.js").GLTF;
 // Raised from 8 with the variant key — the same weapon can now legitimately
 // occupy two entries (hd painted for the viewer, hd unpainted for the default).
 const GLTF_CACHE_MAX = 12;
-async function loadGltf(model: string, variant: GltfVariant) {
+// What the parses may hold on the GPU between them. A knife is ~80MB, a rifle
+// with a 4096 normal map ~110MB: about five recent items stay instant on a
+// desktop and two on a phone, where memory is what reloads the tab. The parse
+// last used is kept whatever it weighs.
+const GLTF_CACHE_BYTES =
+  (COARSE_POINTER || ((typeof navigator !== "undefined" ? (navigator as { deviceMemory?: number }).deviceMemory : undefined) ?? 8) <= 4
+    ? 192
+    : 512) *
+  1024 *
+  1024;
+const gltfCache = new ParseCache<Gltf>(GLTF_CACHE_MAX, GLTF_CACHE_BYTES);
+/** The parse for `model`, leased to `hold` — release that when done with it. */
+function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promise<Gltf> {
   const key = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.bare ? "|bare" : ""}`;
-  // Hit or miss, this parse is in use — src/prefetch.ts won't warm it again.
-  notePrefetchUse(gltfUseKey(modelUrlFor(model), variant));
-  const existing = gltfCache.get(key);
-  if (existing) {
-    // refresh LRU order
-    gltfCache.delete(key);
-    gltfCache.set(key, existing);
-    return existing;
-  }
-  const { THREE, GLTFLoader } = await loadThree();
-  const entry = (async () => {
+  // Hit or miss, this parse is in use — src/prefetch.ts won't warm it again,
+  // until the cache frees it (the last argument below).
+  const useKey = gltfUseKey(modelUrlFor(model), variant);
+  notePrefetchUse(useKey);
+  return gltfCache.lease(key, async () => {
+    const { THREE, GLTFLoader } = await loadThree();
     // Fetched here rather than through GLTFLoader so the JSON chunk can be read
     // BEFORE the loader starts pulling images — deciding what to skip is only
     // possible while there is still something to skip.
@@ -879,15 +898,7 @@ async function loadGltf(model: string, variant: GltfVariant) {
     // against the root so those resolve. Harmless for top-level models, whose
     // folder already IS the root.
     return loader.parseAsync(buf, `${getAssetOrigin()}/models/`);
-  })();
-  gltfCache.set(key, entry);
-  // A rejected parse must not sit in the cache poisoning every later mount.
-  entry.catch(() => gltfCache.delete(key));
-  if (gltfCache.size > GLTF_CACHE_MAX) {
-    const oldest = gltfCache.keys().next().value;
-    if (oldest) gltfCache.delete(oldest);
-  }
-  return entry;
+  }, hold, () => forgetPrefetchUse(useKey));
 }
 
 /**
@@ -899,8 +910,15 @@ async function loadGltf(model: string, variant: GltfVariant) {
  */
 export async function loadCaseModel(model: string) {
   const three = await loadThree();
-  const gltf = await loadGltf(model, { legacy: false, painted: false });
-  return { THREE: three.THREE, RoomEnvironment: three.RoomEnvironment, cloneSkeleton: three.cloneSkeleton, gltf };
+  // The stage holds the parse until it calls `release` — see leaseGltf.
+  const hold = parseHold();
+  try {
+    const gltf = await leaseGltf(model, { legacy: false, painted: false }, hold);
+    return { THREE: three.THREE, RoomEnvironment: three.RoomEnvironment, cloneSkeleton: three.cloneSkeleton, gltf, release: hold.release };
+  } catch (e) {
+    hold.release();
+    throw e;
+  }
 }
 
 /**
@@ -2252,8 +2270,10 @@ function bakePose(
     posedCache.set(cacheKey, { geoms, droppedTris, hiddenBones, poseXform, poseBone });
     if (posedCache.size > POSED_CACHE_MAX) {
       const oldest = posedCache.keys().next().value;
-      // Reference dropped, NOT disposed — the same contract gltfCache uses for
-      // its geometry. A viewer opened 12 models ago may still be on screen and
+      // Reference dropped, NOT disposed (gltfCache frees its own geometry now,
+      // but it knows who holds a parse; nothing counts who holds these, and
+      // they are a few MB of vertex buffers, not textures). A viewer opened 12
+      // models ago may still be on screen and
       // still drawing this exact BufferGeometry; disposing it here would empty
       // the buffers out from under a live render. Letting the collector take it
       // once nothing points at it trades a slow reclaim for never doing that.
@@ -2454,8 +2474,6 @@ export const viewersIdle = () =>
         idleWaiters.push(resolve);
       });
 
-const COARSE_POINTER = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
-
 /**
  * A paint's own normal map, shared across mounts.
  *
@@ -2488,8 +2506,10 @@ function paintNormalTexture(
     paintNormals.set(url, hit);
     return hit;
   }
-  const p = new THREE.TextureLoader()
-    .loadAsync(url)
+  // Decoded off the main thread where that gives the same pixels
+  // (bitmapTexture.ts) — through TextureLoader the 4096 upload below was the
+  // browser decoding the file a second time, ~200ms inside texSubImage2D.
+  const p = loadTextureOffThread(THREE, url, { flipY: false })
     .then((t) => {
       t.flipY = false;
       t.channel = 0; // paint UV = the weapon material's own uv set
@@ -2541,6 +2561,9 @@ function flushIdleWaiters() {
 }
 function releaseViewer() {
   if (--liveViewers > 0) return;
+  // The inputs of the last composite were being kept for a wear or pattern
+  // drag; with no viewer left there is nothing to drag. Back to the budget.
+  trimInputTextures();
   if (!COARSE_POINTER) return flushIdleWaiters();
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
@@ -2552,6 +2575,13 @@ function releaseViewer() {
     // holding render-target pairs for on a desktop and is not worth an OOM on
     // a phone — the next mount recomposites from cache-warm inputs anyway.
     if (sharedGL) dropCompositeCache(sharedGL.renderer);
+    // And the compositors' input textures, which only the next composite
+    // reads, and the paints' 4096 normal maps (85MB each with their mips).
+    releaseInputTextures();
+    for (const [url, p] of [...paintNormals]) {
+      paintNormals.delete(url);
+      void p.then((t) => t?.dispose());
+    }
     flushIdleWaiters();
   }, IDLE_SETTLE_MS);
 }
@@ -4035,6 +4065,12 @@ async function buildViewer(
   mounted: { view?: HTMLCanvasElement; undo: Array<() => void> } = { undo: [] },
 ): Promise<ViewerHandle> {
   const mt = mountTimer();
+  // Every parse this viewer builds from — the model, its StatTrak module, name
+  // tag, charm, first-person arms — is leased here and given back in dispose(),
+  // or by mountViewer's undo when the build dies first. See leaseGltf.
+  const gltfHold = parseHold();
+  mounted.undo.push(gltfHold.release);
+  const loadGltf = (m: string, variant: GltfVariant) => leaseGltf(m, variant, gltfHold);
   // A studio rig (every card bake among them) starts its HDRI download now, so
   // it arrives alongside three and the GLB instead of after them.
   if (rigUsesStudioEnv(mountRig(opts))) void loadStudioHdr();
@@ -6383,12 +6419,19 @@ async function buildViewer(
   // Layout is part of the key: bodySpanL below probes the SILHOUETTE, and a
   // dual-wield pair has two of them depending on how they are laid out.
   const metrics = metricsFor(model, `${bodyVariant}${dualSideBySide ? "|dual" : ""}`);
-  const [bodyL0, bodyL1] = (metrics.span ??= bodySpanL());
   // 96 full-mesh raycasts, and the answer depends only on (model, bodyVariant).
-  mt.mark("span");
-  // Inset so slot 0 and slot 4 don't hang off the ends of the body, then space
-  // the five slots evenly across what's left.
+  //
+  // MEASURED ONLY WHEN A SLOT ASKS. It used to run on every first mount of a
+  // model, and its one reader is slotBaseL — where a sticker goes when its
+  // slot has no markup. A model that takes no stickers paid for it anyway, and
+  // on a SKINNED mesh the price is three's per-ray, per-triangle bone
+  // transform: 880ms of frozen main thread opening a pair of gloves (CPU
+  // profile, headless Chrome on an M3 Pro), ~90ms for a pistol's static mesh.
+  // The probe casts at the same meshes, where they stand, whenever it runs —
+  // which the cast that then places the sticker (castAt, below) relies on
+  // already — so asking late changes nothing about the answer.
   const slotBaseL = (slot: number) => {
+    const [bodyL0, bodyL1] = (metrics.span ??= bodySpanL());
     const inset = (bodyL1 - bodyL0) * 0.12;
     const a = bodyL0 + inset;
     const b = bodyL1 - inset;
@@ -16839,6 +16882,9 @@ async function buildViewer(
       // cache's geometry, and the POSED geometry is shared too now (posedCache)
       // — a viewer that disposed either would empty the buffers out from under
       // the next mount of the same weapon. Both LRUs own their own lifetimes.
+      // What this viewer does is stop HOLDING its parses, which is what lets
+      // the glTF cache free them once it is over budget — see leaseGltf.
+      gltfHold.release();
     },
   };
 
