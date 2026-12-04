@@ -219,6 +219,14 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   let H = 1;
   let insetTarget = 0;
   let insetNow = 0;
+  // The loop's state, up here because resize() reads it and runs once before
+  // the loop exists. `parked`: the loop has stopped on a settled picture.
+  let raf = 0;
+  let parked = false;
+  let disposed = false;
+  let last = performance.now() / 1000;
+  /** Unlock's timer has not started the lid's clip yet. */
+  let lidPending = false;
   const V = THREE.Vector3;
   function fitDist(visibleH: number): number {
     const tv = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
@@ -227,13 +235,24 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     return Math.max(dw, dh) + size.z / 2;
   }
   type Mark = { pos: import("three").Vector3; look: import("three").Vector3 };
-  // The game's three camera marks, in case-relative terms.
-  function mark(name: "intro" | "rest" | "open"): Mark {
+  // The game's three camera marks, in case-relative terms. Written INTO `out`:
+  // the loop asks for two of these on every frame.
+  function mark(name: "intro" | "rest" | "open", out: Mark): Mark {
     const d = fitDist(name === "open" ? H : H - insetTarget);
-    if (name === "intro") return { pos: new V(0, d * 0.42, d * 1.45), look: new V(0, -size.y * 0.04, 0) };
-    if (name === "rest") return { pos: new V(0, d * 0.2, d), look: new V(0, 0, 0) };
-    return { pos: new V(0, d * 0.48, d * 0.86), look: new V(0, size.y * 0.05, 0) };
+    if (name === "intro") {
+      out.pos.set(0, d * 0.42, d * 1.45);
+      out.look.set(0, -size.y * 0.04, 0);
+    } else if (name === "rest") {
+      out.pos.set(0, d * 0.2, d);
+      out.look.set(0, 0, 0);
+    } else {
+      out.pos.set(0, d * 0.48, d * 0.86);
+      out.look.set(0, size.y * 0.05, 0);
+    }
+    return out;
   }
+  const markFrom: Mark = { pos: new V(), look: new V() };
+  const markTo: Mark = { pos: new V(), look: new V() };
   flash.position.set(0, size.y * 0.8, size.z * 0.5);
   const cam: { from: Mark | null; to: "rest" | "open"; start: number; dur: number } = { from: null, to: "rest", start: 0.25, dur: 1.0 };
   const look = new THREE.Vector3();
@@ -246,6 +265,9 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     // A narrow pane widens the shot instead of cropping the case's sides.
     camera.fov = W / H < 1.1 ? 30 * (1.1 / (W / H)) ** 0.75 : 30;
     camera.updateProjectionMatrix();
+    // Resizing cleared the canvas. A stage that has stopped drawing (see
+    // `parked`) would show nothing until something moved again.
+    if (parked && !frame()) run();
   };
   resize();
   const ro = new ResizeObserver(resize);
@@ -257,8 +279,10 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   const t0 = performance.now() / 1000;
   let opening: number | null = null;
   let landed = false;
+  const actions: import("three").AnimationAction[] = [];
   if (introClip) {
     const a = mixer.clipAction(introClip);
+    actions.push(a);
     a.setLoop(THREE.LoopOnce, 1);
     a.clampWhenFinished = true;
     a.play();
@@ -266,14 +290,14 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       mixer.addEventListener("finished", (e) => {
         if ((e as unknown as { action: { getClip(): unknown } }).action.getClip() === introClip && opening === null) {
           mixer.stopAllAction();
-          mixer.clipAction(idleClip).play();
+          actions.push(mixer.clipAction(idleClip).play());
         }
       });
     }
     window.setTimeout(() => void playCaseSound("drop", 0.6), landingMs(introClip));
     landed = true;
   } else if (idleClip) {
-    mixer.clipAction(idleClip).play();
+    actions.push(mixer.clipAction(idleClip).play());
   }
 
   /** When the arrival clip sets the case down: the first time its body's track
@@ -304,10 +328,17 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     return 0;
   }
 
-  let raf = 0;
-  let last = performance.now() / 1000;
-  const tick = () => {
-    raf = requestAnimationFrame(tick);
+  /**
+   * One frame. Returns whether the stage has SETTLED: opened, the camera on its
+   * mark, the lid (or the jolt and flash that stand in for it) finished, the
+   * view no longer easing. From then on every frame would be the same picture,
+   * and the stage sits behind the reel for six seconds, dimmed and blurred —
+   * so the loop stops there (`parked`) instead of redrawing it sixty times a
+   * second, and is started again by the only things that can still change the
+   * picture: a resize and setInset. Before Unlock the case breathes, so it
+   * never settles.
+   */
+  function frame(): boolean {
     const now = performance.now() / 1000;
     const t = now - t0;
     const dt = Math.min(0.1, now - last);
@@ -315,13 +346,16 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     last = now;
 
     // Camera between its marks, and the view eased up over what covers the bottom.
-    const from = cam.from ?? mark("intro");
-    const to = mark(cam.to);
+    const from = cam.from ?? mark("intro", markFrom);
+    const to = mark(cam.to, markTo);
     const k = ease(clamp01((t - cam.start) / cam.dur));
     camera.position.lerpVectors(from.pos, to.pos, k);
     look.lerpVectors(from.look, to.look, k);
     camera.lookAt(look);
     insetNow += (insetTarget - insetNow) * Math.min(1, dt * 5);
+    // The ease never arrives on its own; within a quarter pixel it has.
+    const insetDone = Math.abs(insetTarget - insetNow) < 0.25;
+    if (insetDone) insetNow = insetTarget;
     if (Math.abs(insetNow) > 0.5) camera.setViewOffset(W, H, 0, insetNow / 2, W, H);
     else camera.clearViewOffset();
 
@@ -350,8 +384,28 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       pivot.rotation.y = Math.sin(t * 0.6) * 0.025;
     }
     renderer.render(scene, camera);
+    // 1.75s: the flash has faded and the jolt is over. The lid's clip is
+    // started by a timer at 0.75s, which a throttled tab can run late — so it
+    // is waited for by name (lidPending) rather than by the clock.
+    return (
+      opening !== null &&
+      now - opening > 1.75 &&
+      !lidPending &&
+      t >= cam.start + cam.dur &&
+      insetDone &&
+      !actions.some((a) => a.isRunning())
+    );
+  }
+  const tick = () => {
+    raf = 0;
+    if (frame()) parked = true;
+    else raf = requestAnimationFrame(tick);
   };
-  raf = requestAnimationFrame(tick);
+  function run() {
+    parked = false;
+    if (!raf && !disposed) raf = requestAnimationFrame(tick);
+  }
+  run();
   if (debug) {
     window.setTimeout(() => {
       const now = new THREE.Box3().setFromObject(root, true);
@@ -388,9 +442,13 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       cam.start = now;
       cam.dur = 1.5;
       if (openClip) {
+        lidPending = true;
         window.setTimeout(() => {
+          lidPending = false;
+          if (disposed) return;
           mixer.stopAllAction();
           const a = mixer.clipAction(openClip);
+          actions.push(a);
           a.setLoop(THREE.LoopOnce, 1);
           a.clampWhenFinished = true;
           a.play();
@@ -398,9 +456,13 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       }
     },
     setInset(px: number) {
-      insetTarget = Math.max(0, px);
+      const next = Math.max(0, px);
+      if (next === insetTarget) return;
+      insetTarget = next;
+      if (parked) run();
     },
     dispose() {
+      disposed = true;
       cancelAnimationFrame(raf);
       ro.disconnect();
       mixer.stopAllAction();
