@@ -494,6 +494,12 @@ createServer(async (req, res) => {
     res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream" });
     res.end(data);
   } catch (e) {
+    // A proxied body that fails mid-read has already sent its head: writing a
+    // second one threw ERR_HTTP_HEADERS_SENT and took the whole mock down.
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
     res.writeHead(404);
     res.end(String(e));
   }
