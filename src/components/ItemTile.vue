@@ -22,6 +22,7 @@ import SlotStatus from "./SlotStatus.vue";
 import { approxNote, PRICE_WINDOW_LABEL } from "../api";
 import { wearTier } from "../itemVisuals";
 import { hoverPrefetch } from "../prefetch";
+import { isCoarse } from "../responsive";
 
 const props = withDefaults(
   defineProps<{
@@ -168,9 +169,11 @@ const warm = hoverPrefetch(() => (props.hideActions || props.disabled ? null : p
 // Measured on a 600-item grid: 30.5k elements -> 17.3k, 11.2k listeners -> 8.5k.
 // Once built it stays, so the fade out on leave and every later hover are the
 // component's own, unchanged; the first fade in is `tile-actions-in` (style.css).
+// Never on touch: the cluster draws nothing there (TileActions hides itself, a
+// tap or long-press opens the menu instead), so there is nothing to build.
 const actionsBuilt = ref(false);
 function onEnter() {
-  actionsBuilt.value = true;
+  if (!isCoarse.value) actionsBuilt.value = true;
   warm.enter();
 }
 
