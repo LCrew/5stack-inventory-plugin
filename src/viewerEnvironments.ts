@@ -315,8 +315,11 @@ export const ANCIENT_NIGHT_VIEW: SceneView = { yaw: 84.5, pitch: -5.7, dist: 1, 
 const PLATE_BLUR = 0.35;
 
 const ANCIENT_NIGHT_LIGHT = {
-  lighting: { env: 2.4, ambient: 0.32 },
-  exposure: 1.2,
+  // Lifted for the game's own night screenshot (darker than the render it
+  // replaced, and the reflections are built from it): the skin still reads,
+  // the scene stays night.
+  lighting: { env: 2.6, key: 1.05, ambient: 0.38 },
+  exposure: 1.38,
   colors: { key: 0xc9d8ff, rim: 0xb8c8ff, spot: 0xdbe4ff },
 };
 /** THE ITALY CAMERA: the game's own, tilted 12° up — off the paving at its
