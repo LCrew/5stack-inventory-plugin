@@ -19,8 +19,12 @@
  *            the middle, sharp magnified ones (360x270). A 4px #b1af2d bar
  *            marks the centre. The case behind dims and blurs.
  *   t=2.1    The scroll: 6s, cubic-bezier(0.075, 0.82, 0.165, 1), stopping at a
- *            random 10-90% across the winning tile — never dead centre. The
- *            tick plays on the game's fixed 42-step schedule, not per tile.
+ *            random 10-90% across the winning tile — never dead centre. A
+ *            tick plays as each tile passes the marker, read off the reel as
+ *            it is drawn (see startTicks) — the game's own fixed 42-step list
+ *            (_TickSoundIntervals) ran ahead of and past this reel: 16 ticks
+ *            in the first second where 24 tiles fly by, and ticking on to 5s
+ *            after the last tile had crossed at ~3.9s (user, 2026-12-04).
  *   t=8.1    The reveal: the popup closes onto the item in 3D, with the reveal
  *            sting for its rarity.
  *
@@ -35,7 +39,6 @@ import { Loader2, Volume2, VolumeX, X } from "lucide-vue-next";
 import ItemArt from "./ItemArt.vue";
 import { fetchCase, openCase, type CaseDetail, type CaseRoll, type CaseSummary, type InventoryItem, type Skin } from "../api";
 import {
-  TICK_SCHEDULE,
   caseModelFor,
   caseRareImageFor,
   caseVolume,
@@ -297,8 +300,43 @@ async function unlock() {
   await nextTick();
   await sleep(100);
   scrolling.value = true;
-  for (const t of TICK_SCHEDULE) later(t * 1000, () => void playCaseSound("tick", 0.6));
+  startTicks();
   later(6000, reveal);
+}
+
+/**
+ * THE TICK, IN STEP WITH THE REEL: every frame, where the magnified track
+ * actually is (its computed transform mid-transition, so whatever the browser
+ * draws), and a tick each time a gap between tiles has passed the marker.
+ * Never more than one per ~28 ms: in the first fraction of a second tiles
+ * cross every 15 ms and stacked clicks only turn to mush.
+ */
+const magTrack = ref<HTMLElement | null>(null);
+let tickRaf = 0;
+function startTicks() {
+  cancelAnimationFrame(tickRaf);
+  const el = magTrack.value;
+  if (!el) return;
+  const { tw, m } = big.value;
+  const slot = tw + 2 * m;
+  // The track's own x under the marker (the pane's centre) at translate 0.
+  const c0 = paneW.value / 2;
+  let passed = Math.floor(c0 / slot);
+  let lastPlay = -1e9;
+  const step = (now: number) => {
+    if (!scrolling.value) return;
+    const tx = new DOMMatrixReadOnly(getComputedStyle(el).transform).m41;
+    const k = Math.floor((c0 - tx) / slot);
+    if (k > passed) {
+      passed = k;
+      if (now - lastPlay > 28) {
+        lastPlay = now;
+        void playCaseSound("tick", 0.6);
+      }
+    }
+    tickRaf = requestAnimationFrame(step);
+  };
+  tickRaf = requestAnimationFrame(step);
 }
 
 // ---- reveal ------------------------------------------------------------------------------
@@ -401,6 +439,7 @@ onMounted(() => window.addEventListener("keydown", onKey));
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
   timers.forEach(clearTimeout);
+  cancelAnimationFrame(tickRaf);
   ro?.disconnect();
   lootRo?.disconnect();
   stage?.dispose();
@@ -517,7 +556,7 @@ function toggleMute() {
       </div>
       <div class="case-reel__lens" :style="{ width: `${lensD}px`, height: `${lensD}px` }" />
       <div class="case-reel__mag" :style="{ height: `${lensD}px`, '--lens': `${lensD / 2}px` }">
-        <div class="case-reel__track" :class="{ 'case-reel__track--go': scrolling }" :style="{ transform: reelTransform(big) }">
+        <div ref="magTrack" class="case-reel__track" :class="{ 'case-reel__track--go': scrolling }" :style="{ transform: reelTransform(big) }">
           <div
             v-for="t in reel"
             :key="t.key"

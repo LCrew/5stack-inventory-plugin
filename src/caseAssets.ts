@@ -168,14 +168,3 @@ export function revealSoundFor(rarity: string, special: boolean): CaseSound {
       return "reveal_rare";
   }
 }
-
-/**
- * The reel's tick schedule, seconds after the scroll starts, copied from CS2's
- * popup_capability_decodable.js (_TickSoundIntervals) — including the 1.351
- * that sits after 1.483 in the game's own list.
- */
-export const TICK_SCHEDULE = [
-  0.0, 0.063, 0.125, 0.188, 0.25, 0.313, 0.375, 0.438, 0.5, 0.563, 0.625, 0.688, 0.75, 0.813, 0.875, 0.938, 1.0,
-  1.063, 1.125, 1.188, 1.25, 1.313, 1.375, 1.483, 1.351, 1.62, 1.701, 1.786, 1.872, 2.003, 2.154, 2.313, 2.466,
-  2.615, 2.773, 2.941, 3.104, 3.339, 3.63, 3.953, 4.385, 5.004,
-];
