@@ -41,10 +41,21 @@
 // its highest level. Not worth a second copy of every GLB and a decoder in the
 // client. Meshopt's real wins come from quantising, which would move vertices.
 //
-// No dependencies beyond node itself (zlib).
+// A third pass, LCrew fork (no version bump: it only adds a directory):
+//
+//   node scripts/lighten-assets.mjs texture-sidecars --models /cs2-models/models --paints /cs2-models/paints
+//
+//   texture-sidecars  <root>/lod2k/<path> — a 2048 copy of every model texture,
+//                and every paint normal map, that is larger — listed in
+//                <root>/lod2k/manifest.json. See "texture-sidecars" below.
+//
+// No dependencies beyond node itself (zlib); texture-sidecars also runs
+// dwebp and cwebp, which the image has for the other texture steps.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 
 const argv = process.argv.slice(2);
@@ -466,6 +477,454 @@ async function cmdInputs2048() {
   );
 }
 
+// ==== texture-sidecars ==========================================================
+// A 2048 copy of every model and paint texture that is larger, for the VIEWER
+// (inputs-2048 above is the compositor's): `<root>/lod2k/<same relative path>`,
+// listed in `<root>/lod2k/manifest.json`. The viewer loads the copy, and swaps
+// the original in only once the user has zoomed in far enough for the
+// difference to reach the screen (src/textureLod.ts).
+//
+// MEASURED on the Galil AR | Control, whose 3D view downloaded 60.6MB before it
+// appeared: three 4096 lossless WebPs were 45.1MB of that (two normal maps and
+// the ORM), and each is 64MB on the GPU before mips.
+//
+// A DIRECTORY OF ITS OWN, NOT FILES BESIDE THE ORIGINALS, for three reasons:
+//   - the paint chain PRUNES paints/textures of every file its run did not
+//     reference, so a copy in there would be deleted by the next full run;
+//   - the manifest lives in the same directory as what it lists. When an
+//     extraction rebuilds the paints from scratch (a CS2 build change) the
+//     directory goes, and its manifest goes with it: a client is never told
+//     about a copy that is not there;
+//   - nothing that reads the mount today looks in it. Every existing file keeps
+//     its name, its format and its bytes, which is what the installed plugin
+//     sharing this mount needs.
+//
+// THE PIXELS. The copy is the original's own mip chain from level 1 down: a
+// 2x2 box filter per channel, alpha never weighting colour (`halve`, as for
+// the composite inputs), in linear light for the textures a material reads as
+// colour and as stored for everything else. So at any view where the GPU
+// would have sampled the original at mip 1 or smaller, it samples the same
+// texels from the copy.
+//   data    (normal maps, ORM/AO, masks — anything not known to be colour)
+//           lossless WebP's near-lossless mode at 60: every channel within 2
+//           levels of 255, no chroma subsampling, ~32% smaller than exact. A
+//           texture with texels under alpha 255 is encoded exact instead:
+//           cwebp ignores near-lossless under -exact, and without -exact it
+//           rewrites the RGB under zero alpha, which is data here.
+//   colour  (an image no GLB uses as anything but baseColor or emissive)
+//           lossy WebP at q95 with sharp YUV, alpha plane exact.
+//
+// WHICH TEXTURES. Every .webp over 2048px under models/. Under paints/ only the
+// ones the viewer draws straight from the file — a finish's own normal map
+// (g_tNormal). The rest of a paint's textures are compositor inputs, which
+// must stay the originals: the composite is stored and shared, and card bakes
+// are made from it. `--paints-scope all` copies every paint texture anyway.
+//
+// CHEAP ON A SHARED BOX. Decoding and encoding are dwebp/cwebp, niced to 19,
+// at most SIDECAR_JOBS at once (default 3, each ~350MB at its peak), fewer
+// while the machine is short of memory. Incremental: a copy is kept when it is
+// no older than its source and the manifest already lists it for that source,
+// so a second run stats files and does nothing. Safe to interrupt: copies are
+// written to a temp name and renamed, and the manifest is rewritten as the run
+// goes, never listing a copy that is not complete.
+const LOD_DIR = "lod2k";
+const LOD_MAX = 2048;
+// Bumped when the downscale or the encoder settings change: every copy is then
+// rebuilt, and (the token is on the copy's URL) fetched again.
+const LOD_REV = 1;
+const LOD_NEAR_LOSSLESS = 60;
+const LOD_COLOUR_Q = 95;
+
+const execFileP = promisify(execFile);
+
+/** Width and height off a WebP's header, or null. */
+function webpSize(b) {
+  if (b.length < 30 || b.toString("latin1", 0, 4) !== "RIFF" || b.toString("latin1", 8, 12) !== "WEBP") return null;
+  const chunk = b.toString("latin1", 12, 16);
+  if (chunk === "VP8X") return { w: 1 + b.readUIntLE(24, 3), h: 1 + b.readUIntLE(27, 3) };
+  if (chunk === "VP8L" && b[20] === 0x2f) {
+    const bits = b.readUInt32LE(21);
+    return { w: 1 + (bits & 0x3fff), h: 1 + ((bits >>> 14) & 0x3fff) };
+  }
+  if (chunk === "VP8 " && b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a) {
+    return { w: b.readUInt16LE(26) & 0x3fff, h: b.readUInt16LE(28) & 0x3fff };
+  }
+  return null;
+}
+
+function headOf(file, n = 32) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const b = Buffer.alloc(n);
+    return b.subarray(0, fs.readSync(fd, b, 0, n, 0));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** A GLB's JSON chunk, or null. Reads the header and that chunk only. */
+function glbJsonOf(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    const head = Buffer.alloc(20);
+    if (fs.readSync(fd, head, 0, 20, 0) < 20 || head.toString("latin1", 0, 4) !== "glTF") return null;
+    const len = head.readUInt32LE(12);
+    if (head.toString("latin1", 16, 20) !== "JSON" || len > 64 * 1024 * 1024) return null;
+    const body = Buffer.alloc(len);
+    fs.readSync(fd, body, 0, len, 20);
+    return JSON.parse(body.toString("utf8"));
+  } catch {
+    return null;
+  } finally {
+    if (fd != null) fs.closeSync(fd);
+  }
+}
+
+/**
+ * The model textures that are COLOUR: named by some GLB as a base colour or an
+ * emissive map, and by none as anything else. The ORM is bound as occlusion and
+ * as metallic-roughness and stays data; so does every image no GLB names.
+ */
+function colourImages(models, files) {
+  const colour = new Set();
+  const data = new Set();
+  for (const rel of files) {
+    if (!rel.endsWith(".glb")) continue;
+    const j = glbJsonOf(path.join(models, rel));
+    if (!j?.images?.length) continue;
+    const uriOf = (t) => {
+      const src = t?.index == null ? null : j.textures?.[t.index]?.source;
+      const uri = src == null ? null : j.images[src]?.uri;
+      if (!uri || /^([a-z][a-z0-9+.-]*:|\/)/i.test(uri)) return null;
+      try {
+        return decodeURIComponent(uri);
+      } catch {
+        return uri;
+      }
+    };
+    for (const m of j.materials ?? []) {
+      const pbr = m.pbrMetallicRoughness ?? {};
+      for (const t of [pbr.baseColorTexture, m.emissiveTexture]) {
+        const u = uriOf(t);
+        if (u) colour.add(u);
+      }
+      const other = [pbr.metallicRoughnessTexture, m.normalTexture, m.occlusionTexture];
+      // Extensions carry textures too (clearcoat, transmission, specular…).
+      // None is plain colour for certain, so anything found there is data.
+      const find = (o) => {
+        if (!o || typeof o !== "object") return;
+        if (typeof o.index === "number") other.push(o);
+        for (const v of Object.values(o)) find(v);
+      };
+      find(m.extensions);
+      for (const t of other) {
+        const u = uriOf(t);
+        if (u) data.add(u);
+      }
+    }
+  }
+  for (const u of data) colour.delete(u);
+  return colour;
+}
+
+/** The paint textures the viewer draws straight from the file: every finish's
+ *  g_tNormal, as paths relative to the paints root. */
+function paintNormals(paints) {
+  const out = new Set();
+  let names = [];
+  try {
+    names = fs.readdirSync(path.join(paints, "materials"));
+  } catch {
+    return out;
+  }
+  const take = (p) => {
+    if (typeof p === "string" && p) out.add(p.replace(/^\/+/, ""));
+  };
+  const find = (o) => {
+    if (!o || typeof o !== "object") return;
+    if (Array.isArray(o)) return o.forEach(find);
+    if (o.m_strName === "g_tNormal") take(o.m_strTextureRuntimeResourcePath);
+    if (o.m_name === "g_tNormal") take(o.m_pValue);
+    for (const v of Object.values(o)) find(v);
+  };
+  for (const n of names) {
+    if (!n.endsWith(".json")) continue;
+    try {
+      const text = fs.readFileSync(path.join(paints, "materials", n), "utf8");
+      if (text.includes("g_tNormal")) find(JSON.parse(text));
+    } catch {
+      /* unreadable: its normal simply gets no copy */
+    }
+  }
+  return out;
+}
+
+function memAvailableMB() {
+  try {
+    const m = /MemAvailable:\s+(\d+)/.exec(fs.readFileSync("/proc/meminfo", "utf8"));
+    if (m) return Math.round(Number(m[1]) / 1024);
+  } catch {
+    /* not Linux */
+  }
+  return Infinity;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function parsePam(buf) {
+  const end = buf.indexOf("ENDHDR\n");
+  if (end < 0 || buf.toString("latin1", 0, 2) !== "P7") return null;
+  const head = buf.toString("latin1", 0, end);
+  const num = (k) => Number(new RegExp(`${k}\\s+(\\d+)`).exec(head)?.[1] ?? 0);
+  const width = num("WIDTH"), height = num("HEIGHT");
+  if (num("DEPTH") !== 4 || num("MAXVAL") !== 255 || !width || !height) return null;
+  const data = buf.subarray(end + 7);
+  if (data.length < width * height * 4) return null;
+  return { width, height, data };
+}
+
+/** PPM when every texel is opaque (the copy then has no alpha channel, like a
+ *  source without one), PAM otherwise. */
+function toPnm(img) {
+  const { width, height, data } = img;
+  let opaque = true;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] !== 255) {
+      opaque = false;
+      break;
+    }
+  }
+  if (!opaque) {
+    const head = Buffer.from(`P7\nWIDTH ${width}\nHEIGHT ${height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n`, "latin1");
+    return { opaque, body: Buffer.concat([head, data]) };
+  }
+  const head = Buffer.from(`P6\n${width} ${height}\n255\n`, "latin1");
+  const body = Buffer.alloc(head.length + width * height * 3);
+  head.copy(body);
+  for (let i = 0, o = head.length; i < data.length; i += 4, o += 3) {
+    body[o] = data[i];
+    body[o + 1] = data[i + 1];
+    body[o + 2] = data[i + 2];
+  }
+  return { opaque, body };
+}
+
+async function cmdTextureSidecars() {
+  const PAINTS = path.resolve(arg("paints", path.join(MODELS, "..", "paints")));
+  const scope = arg("paints-scope", process.env.SIDECAR_PAINTS ?? "normals");
+  for (const tool of ["dwebp", "cwebp"]) {
+    if (spawnSync(tool, ["-version"], { stdio: "ignore" }).error) {
+      console.log(`!! \`${tool}\` not found — no texture copies made; clients load the full-size textures.`);
+      return;
+    }
+  }
+  const nice = spawnSync("nice", ["-n", "19", "true"], { stdio: "ignore" }).status === 0;
+  try {
+    os.setPriority(19);
+  } catch {
+    /* not permitted: the children are niced anyway */
+  }
+  const run = (tool, args, opts) => (nice ? execFileP("nice", ["-n", "19", tool, ...args], opts) : execFileP(tool, args, opts));
+
+  const jobsWanted = Math.max(1, Math.min(8, parseInt(process.env.SIDECAR_JOBS ?? "", 10) || Math.min(3, poolSize())));
+  const tally = { made: 0, kept: 0, failed: 0, odd: 0, full: 0, small: 0, dropped: 0 };
+  const t0 = Date.now();
+
+  // ---- what to copy, per root ----------------------------------------------
+  const roots = [];
+  {
+    const files = walk(MODELS).filter((f) => !f.startsWith(`${LOD_DIR}/`));
+    const colour = colourImages(MODELS, files);
+    roots.push({ name: "models", dir: MODELS, files: files.filter((f) => /\.webp$/i.test(f)), isColour: (f) => colour.has(f) });
+  }
+  if (fs.existsSync(path.join(PAINTS, "textures"))) {
+    const all = walk(PAINTS).filter((f) => !f.startsWith(`${LOD_DIR}/`) && /\.webp$/i.test(f));
+    const normals = scope === "all" ? null : paintNormals(PAINTS);
+    roots.push({ name: "paints", dir: PAINTS, files: normals ? all.filter((f) => normals.has(f)) : all, isColour: () => false });
+  }
+
+  // On the copy's URL, so a copy rebuilt from a changed source is a new URL and
+  // an immutable cache entry for the old one cannot be served in its place.
+  const tokenOf = (st) => `${LOD_REV}${Math.floor(st.mtimeMs / 1000).toString(36)}${st.size.toString(36)}`;
+  const jobs = [];
+  for (const root of roots) {
+    root.out = path.join(root.dir, LOD_DIR);
+    root.listed = {};
+    try {
+      const prev = JSON.parse(fs.readFileSync(path.join(root.out, "manifest.json"), "utf8"));
+      root.prev = prev?.version === 1 && prev.files && typeof prev.files === "object" ? prev.files : {};
+    } catch {
+      root.prev = {};
+    }
+    for (const rel of root.files) {
+      const src = path.join(root.dir, rel);
+      let st, size;
+      try {
+        st = fs.statSync(src);
+        // Anything over 2048² is far larger than this; skips the small files unread.
+        if (st.size < 4096) continue;
+        size = webpSize(headOf(src));
+      } catch {
+        continue;
+      }
+      if (!size || (size.w <= LOD_MAX && size.h <= LOD_MAX)) continue;
+      jobs.push({ root, rel, src, st, size });
+    }
+  }
+
+  const writeManifest = (root, listed) => {
+    const file = path.join(root.out, "manifest.json");
+    const names = Object.keys(listed).sort();
+    if (!names.length) {
+      fs.rmSync(file, { force: true });
+      fs.rmSync(`${file}.gz`, { force: true });
+      return;
+    }
+    const body = JSON.stringify({ version: 1, size: LOD_MAX, files: Object.fromEntries(names.map((n) => [n, listed[n]])) });
+    try {
+      if (fs.readFileSync(file, "utf8") === body) return;
+    } catch {
+      /* none yet */
+    }
+    writeAtomic(file, body);
+    // nginx sends a .gz without checking it against its original; the
+    // precompress step writes a fresh one after this.
+    fs.rmSync(`${file}.gz`, { force: true });
+  };
+
+  let stdinOk = true;
+  const one = async (j) => {
+    const { root, rel, src, st, size } = j;
+    const token = tokenOf(st);
+    const out = path.join(root.out, rel);
+    try {
+      const ost = fs.statSync(out);
+      if (root.prev[rel] === token && ost.mtimeMs >= st.mtimeMs && ost.size > 0) {
+        root.listed[rel] = token;
+        tally.kept++;
+        tally.full += st.size;
+        tally.small += ost.size;
+        return;
+      }
+    } catch {
+      /* no copy yet */
+    }
+    // Halved until it fits, so every step needs even edges (see lowResCopy).
+    for (let w = size.w, h = size.h; w > LOD_MAX || h > LOD_MAX; w /= 2, h /= 2) {
+      if (w % 2 || h % 2) {
+        tally.odd++;
+        return;
+      }
+    }
+    // Short of memory: wait rather than push a game server into swap. Gives up
+    // waiting after a minute — one texture at a time is ~350MB.
+    for (let waited = 0; memAvailableMB() < 1024 && waited < 60; waited++) await sleep(1000);
+    const { stdout } = await run("dwebp", [src, "-pam", "-o", "-"], { encoding: "buffer", maxBuffer: 1 << 30 });
+    let img = parsePam(stdout);
+    if (!img) throw new Error("dwebp gave no RGBA image");
+    const colour = root.isColour(rel);
+    while (img.width > LOD_MAX || img.height > LOD_MAX) img = halve(img, colour);
+    const { opaque, body } = toPnm(img);
+    img = null;
+    const args = colour
+      ? ["-q", String(LOD_COLOUR_Q), "-m", "4", "-sharp_yuv", "-alpha_q", "100", "-exact"]
+      : opaque
+        ? ["-near_lossless", String(LOD_NEAR_LOSSLESS), "-m", "4"]
+        : ["-lossless", "-exact", "-m", "4"];
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    const tmp = `${out}${TMP_SUFFIX}${process.pid}`;
+    const pnm = `${tmp}.pnm`;
+    try {
+      let made = false;
+      if (stdinOk) {
+        try {
+          const p = run("cwebp", ["-quiet", ...args, "-o", tmp, "--", "-"], { maxBuffer: 1 << 20 });
+          p.child.stdin.on("error", () => {});
+          p.child.stdin.end(body);
+          await p;
+          made = fs.statSync(tmp).size > 0;
+        } catch {
+          // A cwebp that reads no stdin: from a file, for the rest of the run.
+          stdinOk = false;
+        }
+      }
+      if (!made) {
+        fs.writeFileSync(pnm, body);
+        await run("cwebp", ["-quiet", ...args, pnm, "-o", tmp], { maxBuffer: 1 << 20 });
+      }
+      // Rewritten while this one was made: the next run redoes it.
+      if (fs.statSync(src).mtimeMs !== st.mtimeMs) throw new Error("source changed during the copy");
+      fs.renameSync(tmp, out);
+    } finally {
+      fs.rmSync(pnm, { force: true });
+      fs.rmSync(tmp, { force: true });
+    }
+    root.listed[rel] = token;
+    tally.made++;
+    tally.full += st.size;
+    tally.small += fs.statSync(out).size;
+  };
+
+  let next = 0, done = 0, active = 0, sinceManifest = 0;
+  progress(0, jobs.length, true);
+  const worker = async (slot) => {
+    while (next < jobs.length) {
+      // The extra workers stand down while memory is short.
+      if (slot > 0 && active > 0 && memAvailableMB() < 2048) {
+        await sleep(2000);
+        continue;
+      }
+      const j = jobs[next++];
+      active++;
+      try {
+        await one(j);
+      } catch (e) {
+        // Never fatal: the texture is not listed, so it loads at full size.
+        console.log(`!!   ${j.root.name}/${j.rel}: ${String(e.message).split("\n")[0]} — no copy`);
+        tally.failed++;
+      }
+      active--;
+      progress(++done, jobs.length);
+      if (done % 50 === 0) console.log(`---   texture copies ${done}/${jobs.length}`);
+      // Publish as it goes: clients use what is ready, and a killed run keeps it.
+      if (tally.made && ++sinceManifest >= 100) {
+        sinceManifest = 0;
+        for (const r of roots) {
+          // Not reached yet this run but current from the last one: still listed.
+          const listed = { ...r.listed };
+          for (const q of jobs.slice(next)) {
+            if (q.root === r && r.prev[q.rel] === tokenOf(q.st) && fs.existsSync(path.join(r.out, q.rel))) {
+              listed[q.rel] = r.prev[q.rel];
+            }
+          }
+          writeManifest(r, listed);
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: jobsWanted }, (_, i) => worker(i)));
+
+  for (const root of roots) {
+    // A copy nothing lists any more (its source went, shrank, or failed this
+    // time) is dead weight — and so are the temp files of a run that was killed.
+    for (const rel of walk(root.out)) {
+      if (rel === "manifest.json" || rel === "manifest.json.gz" || rel in root.listed) continue;
+      fs.rmSync(path.join(root.out, rel), { force: true });
+      if (!rel.includes(TMP_SUFFIX)) tally.dropped++;
+    }
+    writeManifest(root, root.listed);
+  }
+  progress(jobs.length, jobs.length, true);
+  const pct = tally.full ? Math.round((100 * tally.small) / tally.full) : 0;
+  console.log(
+    `--- texture sidecars: ${tally.made} made, ${tally.kept} already current` +
+      `${tally.failed ? `, ${tally.failed} failed` : ""}${tally.odd ? `, ${tally.odd} with odd sizes left alone` : ""}` +
+      `${tally.dropped ? `, ${tally.dropped} stale removed` : ""} — ${mb(tally.full)} of >${LOD_MAX}px textures` +
+      ` have ${mb(tally.small)} of ${LOD_MAX}px copies (${pct}%), ${Math.round((Date.now() - t0) / 1000)}s, ${jobsWanted} at a time`,
+  );
+}
+
 // ==== gzip =====================================================================
 // GLB and JSON only. EXR is zip-compressed inside already (97% at gzip -9, not
 // worth a file), PNG/WebP likewise, and audio is range-streamed: nginx answers a
@@ -566,7 +1025,8 @@ if (!fs.existsSync(MODELS)) {
 }
 if (cmd === "inputs-2048") await cmdInputs2048();
 else if (cmd === "gzip") await cmdGzip();
+else if (cmd === "texture-sidecars") await cmdTextureSidecars();
 else {
-  console.log("usage: lighten-assets.mjs <inputs-2048|gzip> --models <dir> [--step <id>]");
+  console.log("usage: lighten-assets.mjs <inputs-2048|gzip|texture-sidecars> --models <dir> [--paints <dir>] [--step <id>]");
   process.exit(1);
 }
