@@ -2632,9 +2632,10 @@ app.post<{ Body: Partial<ItemRow> }>("/api/inventory/craft", async (request, rep
 
 // ---- LCrew fork: weapon case openings ----------------------------------------
 // The shelf and one case's contents are catalog data (no sign-in needed); an
-// opening is a craft the SERVER rolls — see cases.ts for the odds. The roll is
-// stored as an ordinary crafted item, so everything that handles a crafted skin
-// (cards, 3D, equipping, the game-server feed) handles an unboxed one unchanged.
+// opening is a craft the SERVER rolls — see cases.ts for the odds. The row is an
+// ordinary owned item with origin 'unboxed' (origin is free text: crafted |
+// steam | copied | unboxed), so cards, 3D, equipping and the game-server feed
+// handle it unchanged, and the edit endpoint keeps what the case rolled.
 app.get("/api/cases", async () => listCases());
 app.get<{ Params: { id: string } }>("/api/cases/:id", async (request, reply) => {
   const c = getCase(Number(request.params.id));
@@ -2663,8 +2664,8 @@ app.post<{ Params: { id: string } }>("/api/cases/:id/open", async (request, repl
     return reply.status(500).send({ error: checked.error });
   }
   const { rows } = await pool.query<ItemRow>(
-    `INSERT INTO inventory.owned_items (steam_id, item_id, wear, seed, stattrak)
-     VALUES ($1,$2,$3,$4,$5)
+    `INSERT INTO inventory.owned_items (steam_id, item_id, wear, seed, stattrak, origin)
+     VALUES ($1,$2,$3,$4,$5,'unboxed')
      RETURNING id, item_id, wear, seed, stattrak, stattrak_count, souvenir, highlight, nametag, style, upgrade_level, stickers, charm_id, charm_offset, patches, sticker_group`,
     [identity.steamId, roll.itemId, checked.clean.wear ?? null, checked.clean.seed ?? null, checked.clean.stattrak ?? false],
   );
@@ -2685,8 +2686,9 @@ app.post<{ Params: { id: string }; Body: Partial<ItemRow> }>(
     // attachment rules need to know WHAT is being attached to.
     const chk = await pool.query<{
       origin: string | null; item_id: number; souvenir: boolean; stattrak: boolean; stickers: unknown[] | null;
+      wear: number | null; seed: number | null; nametag: string | null;
     }>(
-      `SELECT origin, item_id, souvenir, stattrak, stickers FROM inventory.owned_items WHERE id = $1 AND steam_id = $2`,
+      `SELECT origin, item_id, souvenir, stattrak, stickers, wear, seed, nametag FROM inventory.owned_items WHERE id = $1 AND steam_id = $2`,
       [Number(request.params.id), identity.steamId],
     );
     // Existence is settled HERE, before anything is written. linkAttachments
@@ -2711,6 +2713,21 @@ app.post<{ Params: { id: string }; Body: Partial<ItemRow> }>(
     const checked = validateCraftAttrs(stored.item_id, { wear, seed, stattrak, souvenir, highlight, nametag, style, upgrade_level });
     if ("error" in checked) {
       return reply.status(400).send({ error: checked.error });
+    }
+    // LCrew fork: an UNBOXED item keeps what the case rolled. Stickers and charms
+    // still go on; float, pattern, StatTrak, Souvenir and the name tag stay. The
+    // editor sends every field on save, so a value equal to the stored one passes.
+    if (stored.origin === "unboxed") {
+      const c = checked.clean;
+      const moved =
+        (c.wear !== undefined && Math.abs((c.wear ?? 0) - (stored.wear ?? 0)) > 1e-6) ||
+        (c.seed !== undefined && (c.seed ?? null) !== (stored.seed ?? null)) ||
+        (c.stattrak !== undefined && !!c.stattrak !== !!stored.stattrak) ||
+        (c.souvenir !== undefined && !!c.souvenir !== !!stored.souvenir) ||
+        (c.nametag !== undefined && (c.nametag || null) !== (stored.nametag || null));
+      if (moved) {
+        return reply.status(400).send({ error: "Unboxed items keep their float, pattern, StatTrak™ and name — only stickers and charms can be added." });
+      }
     }
     // Souvenir and StatTrak as they will STAND after this write: a key the
     // request leaves out keeps the row's value (the COALESCE below), so the

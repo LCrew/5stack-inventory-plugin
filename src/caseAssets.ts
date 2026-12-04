@@ -7,6 +7,8 @@
 //   anims   the shared crate animation models that were exported
 //   sounds  "tick" | "unlock" | "drop" | "reveal_<rarity>" | "inspect_<kind>"
 //           -> a path under the asset origin, e.g. anims/sfx/ui/case/case_unlock_01.wav
+//   rareItems  definition index -> the case's "★ Rare Special Item" card
+//           (image_unusual_item), e.g. models/cases/default_rare_item.png
 //
 // Everything here degrades to nothing: no manifest (the step has not run on this
 // mount) means every case opens on its picture and in silence, which is also
@@ -20,6 +22,9 @@ export interface CaseManifest {
   models: Record<string, { clips: string[]; rawClips?: string[]; nodes?: number }>;
   anims: string[];
   sounds: Record<string, string>;
+  rareItems?: Record<string, string>;
+  /** model -> material name -> its decal texture (old crates' emblem / side art). */
+  decals?: Record<string, Record<string, string>>;
 }
 
 let manifest: Promise<CaseManifest | null> | null = null;
@@ -37,6 +42,13 @@ export async function caseModelFor(def: number | null | undefined): Promise<stri
   if (def == null) return null;
   const m = await caseManifest();
   return m?.cases[String(def)] ?? null;
+}
+
+/** The case's ★ card picture, when the extraction has it. */
+export async function caseRareImageFor(def: number | null | undefined): Promise<string | null> {
+  if (def == null) return null;
+  const path = (await caseManifest())?.rareItems?.[String(def)];
+  return path ? withAssetVersion(`${getAssetOrigin()}/${path}`) : null;
 }
 
 // ---- sound ----------------------------------------------------------------------

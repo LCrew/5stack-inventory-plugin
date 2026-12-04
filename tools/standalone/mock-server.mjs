@@ -432,6 +432,13 @@ createServer(async (req, res) => {
     // contents and odds the backend serves. An opening lands in the in-memory
     // inventory like a craft would.
     if (p === "/api/cases") return json(res, caseShop.listCases());
+    // Discarding an unboxed item (and any delete): gone from the in-memory list.
+    const del = req.method === "DELETE" && p.match(/^\/api\/inventory\/(\d+)$/);
+    if (del) {
+      const at = INVENTORY.findIndex((r) => r.id === del[1]);
+      if (at >= 0) INVENTORY.splice(at, 1);
+      return json(res, { ok: true });
+    }
     const caseRoute = p.match(/^\/api\/cases\/(\d+)(\/open)?$/);
     if (caseRoute && !caseRoute[2]) {
       const c = caseShop.getCase(Number(caseRoute[1]));
@@ -453,7 +460,7 @@ createServer(async (req, res) => {
         slot: cat.slotForItem(roll.itemId),
         item: cat.getItem(roll.itemId),
         equipped: [],
-        origin: "crafted",
+        origin: "unboxed",
       };
       INVENTORY.unshift(row);
       return json(res, { item: row, roll });

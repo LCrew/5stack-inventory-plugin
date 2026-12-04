@@ -322,7 +322,9 @@ export interface InventoryItem {
   slot: string | null;
   item: CatalogItem | null;
   equipped: { team: Team; slot: string }[];
-  origin?: "crafted" | "steam" | "copied";
+  /** "unboxed": opened from a case (LCrew fork) — its float, pattern and
+   *  StatTrak stay as rolled; stickers and charms can still go on. */
+  origin?: "crafted" | "steam" | "copied" | "unboxed";
   /** This item's own market price. Summing this column across an inventory
    *  counts every thing exactly once — an applied sticker is its own row here
    *  as well as a line on the weapon it sits on. */
@@ -858,7 +860,7 @@ export interface CaseTier {
 }
 
 export interface CaseDetail extends CaseSummary {
-  /** Highest tier first, the rare special pool last. */
+  /** Lowest tier first, the rare special pool last — the game's order. */
   tiers: CaseTier[];
   statTrakChance: number;
 }

@@ -217,6 +217,9 @@
     "deck": {
       "open": "{count} colours — open"
     },
+    "cases": {
+      "discarded": "Discarded."
+    },
     "tile": {
       "baking": "baking",
       "queued": "queued",

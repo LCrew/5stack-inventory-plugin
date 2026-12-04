@@ -175,6 +175,10 @@ export function itemName(
 // Steam imports mirror a real inventory, so the backend rejects edits to them
 // (POST /api/inventory/:id). The UI offers "duplicate to edit" instead.
 export const isReadOnly = (i: InventoryItem) => i.origin === "steam";
+/** LCrew fork: opened from a case. Not read-only — stickers and charms still go
+ *  on — but its float, pattern, StatTrak and name stay as the case rolled them
+ *  (the backend enforces it; the editor locks those controls). */
+export const isUnboxed = (i?: { origin?: string | null } | null) => i?.origin === "unboxed";
 
 // Which cs2-lib types we can actually put on screen in 3D. Music kits and
 // graffiti have no 3D form at all; offering a button that silently falls back

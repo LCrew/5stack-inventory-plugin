@@ -1571,12 +1571,32 @@ def parse_kv(text):
     return cur
 
 cases = {}
+rare_images = {}
 if ITEMS_GAME and os.path.exists(ITEMS_GAME):
     root = parse_kv(open(ITEMS_GAME, encoding="utf8", errors="replace").read())
-    items = (root.get("items_game") or root).get("items") or {}
+    game = root.get("items_game") or root
+    items = game.get("items") or {}
+    prefabs = game.get("prefabs") or {}
+
+    def inherited(it, key, depth=0):
+        """A key from the item or, failing that, its prefab chain."""
+        if key in it or depth > 8:
+            return it.get(key)
+        for name in (it.get("prefab") or "").split():
+            hit = inherited(prefabs.get(name) or {}, key, depth + 1)
+            if hit:
+                return hit
+        return None
+
     for idx, it in items.items():
         if not isinstance(it, dict) or not idx.isdigit():
             continue
+        # The "★ Rare Special Item" card: the case's own `image_unusual_item`,
+        # or weapon_case_base's econ/weapon_cases/default_rare_item.
+        if "weapon_case" in (it.get("prefab") or "") and "weapon_case_key" not in (it.get("prefab") or ""):
+            img = inherited(it, "image_unusual_item")
+            if img:
+                rare_images[idx] = img
         mp = it.get("model_player", "")
         # Souvenir packages are crates too, but the Cases screen lists weapon cases only.
         prefab = it.get("prefab", "")
@@ -1647,7 +1667,8 @@ for n, m in enumerate(models, 1):
             if uri in files:
                 shutil.copyfile(os.path.join(rt, uri), tgt)
                 break
-    report[m] = {"clips": clip_names(doc), "rawClips": raw_clips, "nodes": len((doc or {}).get("nodes", []) or [])}
+    report[m] = {"clips": clip_names(doc), "rawClips": raw_clips, "nodes": len((doc or {}).get("nodes", []) or []),
+                 "materials": [mt.get("name") or "" for mt in (doc or {}).get("materials", []) or []]}
     print(f"---   {os.path.basename(m)}: {len(report[m]['clips'])} clips {report[m]['clips'][:6]}")
 
 # ---- sounds ---------------------------------------------------------------------
@@ -1671,8 +1692,12 @@ os.makedirs(SFX, exist_ok=True)
 subprocess.run([CLI, "-i", VPK, "-o", snd_raw, "-d", "-f", ",".join(p + ".vsnd_c" for p in SOUNDS.values())],
                capture_output=True)
 sounds = {}
+AUDIO = (".wav", ".mp3", ".ogg", ".flac")
 for key, p in SOUNDS.items():
-    hit = next(iter(sorted(glob.glob(glob.escape(os.path.join(snd_raw, p)) + ".*"))), None)
+    # Audio only: some events decode to a .vsnd definition beside the audio, and
+    # a plain sorted glob picked it first (the reel's tick, on the first run).
+    found = glob.glob(glob.escape(os.path.join(snd_raw, p)) + ".*")
+    hit = next(iter(sorted((f for f in found if f.lower().endswith(AUDIO)), key=lambda f: AUDIO.index(os.path.splitext(f)[1].lower()))), None)
     if hit is None:
         print(f"!! sound {key}: {p} did not decode")
         continue
@@ -1680,19 +1705,79 @@ for key, p in SOUNDS.items():
     shutil.move(hit, os.path.join(SFX, name))
     sounds[key] = "anims/sfx/ui/case/" + name
 
+# ---- the rare special item card ---------------------------------------------------
+# panorama/images/<path>_png.vtex_c -> models/cases/<name>.png. Its own folder,
+# where model-textures never looks (it converts only what a GLB names).
+RARE_DIR = os.path.join(DEST, "cases")
+os.makedirs(RARE_DIR, exist_ok=True)
+wanted_imgs = sorted(set(rare_images.values()))
+img_raw = os.path.join(RAW, "_images")
+os.makedirs(img_raw, exist_ok=True)
+if wanted_imgs:
+    subprocess.run([CLI, "-i", VPK, "-o", img_raw, "-d", "-f",
+                    ",".join(f"panorama/images/{p}_png.vtex_c" for p in wanted_imgs)], capture_output=True)
+rare_files = {}
+for p in wanted_imgs:
+    hit = next(iter(sorted(glob.glob(glob.escape(os.path.join(img_raw, "panorama", "images", p + "_png")) + ".*"))), None)
+    if hit is None:
+        print(f"!! rare item image {p} did not decode")
+        continue
+    name = os.path.basename(p) + os.path.splitext(hit)[1].lower()
+    shutil.move(hit, os.path.join(RARE_DIR, name))
+    rare_files[p] = "models/cases/" + name
+
+# ---- the case's emblem and side art -------------------------------------------------
+# The glTF export puts the case body's yellow on every material, the emblem
+# (`<case>_decal`) and side art (`<case>_side`) included: their own colour sits
+# in a decal texture the exporter doesn't map. Those are named after the
+# material — csgo_drop_crate_community_27_decal_psd_fe3c8d4f.vtex_c,
+# ..._side_decal_psd_9f627acd.vtex_c — so they are found by name and decoded
+# next to the rare item cards; the page lays them on the matching material.
+decal_src = {}
+for m, info in report.items():
+    for mat in info.get("materials", []):
+        if not mat or not (mat.endswith("_decal") or mat.endswith("_side")):
+            continue
+        pre = "/" + mat + "_"
+        hit = sorted(x for x in listed if x.endswith(".vtex_c") and pre in x and "_psd_" in x and "_vmat_g_t" not in x)
+        if hit:
+            decal_src.setdefault(m, {})[mat] = hit[0][: -len(".vtex_c")]
+decal_raw = os.path.join(RAW, "_decals")
+os.makedirs(decal_raw, exist_ok=True)
+all_decals = sorted({p for d in decal_src.values() for p in d.values()})
+for i in range(0, len(all_decals), 40):
+    subprocess.run([CLI, "-i", VPK, "-o", decal_raw, "-d", "-f", ",".join(p + ".vtex_c" for p in all_decals[i:i + 40])],
+                   capture_output=True)
+decal_files = {}
+for p in all_decals:
+    hit = next(iter(sorted(glob.glob(glob.escape(os.path.join(decal_raw, p)) + ".*"))), None)
+    if hit is None:
+        continue
+    name = os.path.basename(p) + os.path.splitext(hit)[1].lower()
+    shutil.move(hit, os.path.join(RARE_DIR, name))
+    decal_files[p] = "models/cases/" + name
+decals = {m: {mat: decal_files[p] for mat, p in d.items() if p in decal_files} for m, d in decal_src.items()}
+decals = {m: d for m, d in decals.items() if d}
+print(f"---   decals: {sum(len(d) for d in decals.values())} textures for {len(decals)} models")
+
 manifest = {
     "version": 1,
     "cases": {d: m for d, m in sorted(cases.items(), key=lambda kv: int(kv[0])) if m in report},
     "models": report,
     "anims": [m for m in models if m.endswith("_anims") and m in report],
     "sounds": sounds,
+    # Every weapon case's ★ card, by definition index — with or without a model.
+    "rareItems": {d: rare_files[p] for d, p in sorted(rare_images.items(), key=lambda kv: int(kv[0])) if p in rare_files},
+    # model -> material name -> its decal texture (the emblem, the side art).
+    "decals": decals,
 }
 os.makedirs(DEST, exist_ok=True)
 with open(os.path.join(DEST, "cases.json"), "w") as fh:
     json.dump(manifest, fh, indent=1)
 shutil.rmtree(RAW, ignore_errors=True)
 progress(len(models), len(models), "done")
-print(f"--- Cases: {placed}/{len(models)} models, {len(sounds)}/{len(SOUNDS)} sounds -> {DEST}/cases.json")
+print(f"--- Cases: {placed}/{len(models)} models, {len(sounds)}/{len(SOUNDS)} sounds, "
+      f"{len(rare_files)}/{len(wanted_imgs)} rare item cards -> {DEST}/cases.json")
 PYEOF
 
 fi

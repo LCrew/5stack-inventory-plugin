@@ -21,6 +21,7 @@ const props = defineProps<{ caseId: number | null; compact?: boolean }>();
 const emit = defineEmits<{
   (e: "select", id: number | null): void;
   (e: "opened", inst: InventoryItem): void;
+  (e: "discard", inst: InventoryItem): void;
   (e: "notify", message: string, kind: "error" | "success"): void;
 }>();
 
@@ -132,6 +133,7 @@ const kindOf = (c: CaseSummary) => (/terminal/i.test(c.name) ? "Terminal" : /pac
       :compact="compact"
       @close="emit('select', null)"
       @opened="(inst) => emit('opened', inst)"
+      @discard="(inst) => emit('discard', inst)"
       @notify="(m, k) => emit('notify', m, k)"
     />
   </div>

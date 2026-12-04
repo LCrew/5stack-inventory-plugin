@@ -19,6 +19,7 @@
 // models are tried, if their tracks bind to this case's bones. With no clip at
 // all the case still arrives and reacts — a scripted drop and a jolt — it just
 // can't lift a lid it has no clip for.
+import { getAssetOrigin, withAssetVersion } from "./api";
 import { caseManifest, playCaseSound } from "./caseAssets";
 import { loadCaseModel } from "./viewer3dLazy";
 
@@ -27,19 +28,28 @@ export interface CaseStageHandle {
   clips: { intro: string | null; open: string | null; idle: string | null };
   /** Unlock: the camera move, and the lid at 0.75s. */
   open(): void;
+  /** Pixels at the bottom covered by something (the contents panel): the case
+   *  is framed in the space above them, easing there when it changes. */
+  setInset(px: number): void;
   dispose(): void;
 }
 
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const clamp01 = (t: number) => Math.min(1, Math.max(0, t));
 
-/** Dev knob: turn the case if a model's front turns out not to face +Z. */
+/**
+ * Which way the case faces. The crates are built along Source X (their width)
+ * with the key and lock at -Y, the front; glb-source-space's root node maps
+ * Source Y to three's X, so the front looks down -X and a quarter turn brings
+ * it round to the camera on +Z. `cs2inv.caseYaw` (degrees) overrides it.
+ */
 function yawDegrees(): number {
   try {
-    const v = Number(localStorage.getItem("cs2inv.caseYaw"));
-    return Number.isFinite(v) ? v : 0;
+    const raw = localStorage.getItem("cs2inv.caseYaw");
+    const v = raw == null ? NaN : Number(raw);
+    return Number.isFinite(v) ? v : 90;
   } catch {
-    return 0;
+    return 90;
   }
 }
 
@@ -73,6 +83,39 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
 
   // ---- the case -------------------------------------------------------------
   const root = cloneSkeleton(gltf.scene) as import("three").Object3D;
+  // Skinned, and culled by the geometry's RAW bounds — in Source inches, far
+  // from where the bones draw it — so three judged it off-screen and drew
+  // nothing (0 draw calls on the first real export). viewer3d does the same
+  // for its skinned models.
+  root.traverse((o) => {
+    if ((o as import("three").Mesh).isMesh) o.frustumCulled = false;
+  });
+  // The old CS:GO crates' emblem and side art: the export gives those
+  // materials the body's yellow, and the extraction lists their real decal
+  // texture (models/cases.json `decals`). Laid on with alpha, over the body.
+  // The newer CS2 crates export their decal properly and are not listed.
+  const decals = (await caseManifest())?.decals?.[model];
+  if (decals) {
+    const loader = new THREE.TextureLoader();
+    root.traverse((o) => {
+      const mesh = o as import("three").Mesh;
+      const mat = mesh.isMesh ? (mesh.material as import("three").MeshStandardMaterial) : null;
+      const path = mat && !Array.isArray(mat) ? decals[mat.name] : undefined;
+      if (!mat || !path) return;
+      const tex = loader.load(withAssetVersion(`${getAssetOrigin()}/${path}`));
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.flipY = false;
+      const own = mat.clone();
+      own.map = tex;
+      own.transparent = true;
+      own.alphaTest = 0.02;
+      own.depthWrite = false;
+      own.polygonOffset = true;
+      own.polygonOffsetFactor = -2;
+      own.polygonOffsetUnits = -2;
+      mesh.material = own;
+    });
+  }
   const pivot = new THREE.Group();
   pivot.add(root);
   scene.add(pivot);
@@ -108,33 +151,79 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
 
   // Frame on the case at rest: centred, ground under it, the camera's
   // distance from the height of the view it has to fill.
+  //
+  // PRECISE, through the skin. The crate is a skinned mesh whose vertices are
+  // stored in Source inches; the bones (under the root's inch->metre node) are
+  // what bring them down to metres. A box from the raw geometry came out ~40x
+  // too big, the camera stood that far back, and the case was a speck — which
+  // is what "no 3D case" was on the first real export.
+  if (idleClip) mixer.clipAction(idleClip).play();
   mixer.update(0);
   root.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(root);
+  root.traverse((o) => (o as import("three").SkinnedMesh).skeleton?.update());
+  const box = new THREE.Box3().setFromObject(root, true);
+  mixer.stopAllAction();
   const size = box.getSize(new THREE.Vector3());
   const centre = box.getCenter(new THREE.Vector3());
   root.position.sub(centre);
   const radius = Math.max(size.x, size.y, size.z) * 0.62 || 1;
 
+  // localStorage cs2inv.caseDebug=1: what the stage measured, in the console.
+  const debug = (() => {
+    try {
+      return !!localStorage.getItem("cs2inv.caseDebug");
+    } catch {
+      return false;
+    }
+  })();
+  if (debug) {
+    const meshes: string[] = [];
+    root.traverse((o) => {
+      if ((o as import("three").Mesh).isMesh) meshes.push(`${o.name}${(o as import("three").SkinnedMesh).isSkinnedMesh ? " (skinned)" : ""}`);
+    });
+    console.log("[case stage] " + model + " " + JSON.stringify({
+      size: size.toArray().map((v) => +v.toFixed(3)),
+      centre: centre.toArray().map((v) => +v.toFixed(3)),
+      clips: clipPool.map((c) => `${c.name} ${c.duration.toFixed(2)}s`),
+      meshes,
+    }));
+  }
   const camera = new THREE.PerspectiveCamera(30, 1, radius / 50, radius * 50);
-  const dist = radius / Math.tan(THREE.MathUtils.degToRad(15)) * 1.05;
-  // The three camera marks, in case-relative terms.
-  const marks = {
-    intro: { pos: new THREE.Vector3(0, dist * 0.42, dist * 1.45), look: new THREE.Vector3(0, -size.y * 0.04, 0) },
-    rest: { pos: new THREE.Vector3(0, dist * 0.14, dist * 1.0), look: new THREE.Vector3(0, 0, 0) },
-    open: { pos: new THREE.Vector3(0, dist * 0.34, dist * 0.82), look: new THREE.Vector3(0, size.y * 0.08, 0) },
-  };
+  // FRAMING. The case takes ~40% of the width or ~55% of the height it can
+  // be seen in, whichever binds first — the game's case sits comfortably in
+  // its scene, it doesn't fill it. "Seen in" is the pane minus whatever covers
+  // its bottom (the contents panel, setInset): the camera's view is shifted up
+  // by half of that so the case is centred in the open space.
+  let W = 1;
+  let H = 1;
+  let insetTarget = 0;
+  let insetNow = 0;
+  const V = THREE.Vector3;
+  function fitDist(visibleH: number): number {
+    const tv = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+    const dw = size.x / 2 / (tv * (W / H) * 0.42);
+    const dh = size.y / 2 / (tv * 0.55 * Math.max(0.25, visibleH / H));
+    return Math.max(dw, dh) + size.z / 2;
+  }
+  type Mark = { pos: import("three").Vector3; look: import("three").Vector3 };
+  // The game's three camera marks, in case-relative terms.
+  function mark(name: "intro" | "rest" | "open"): Mark {
+    const d = fitDist(name === "open" ? H : H - insetTarget);
+    if (name === "intro") return { pos: new V(0, d * 0.42, d * 1.45), look: new V(0, -size.y * 0.04, 0) };
+    if (name === "rest") return { pos: new V(0, d * 0.2, d), look: new V(0, 0, 0) };
+    return { pos: new V(0, d * 0.48, d * 0.86), look: new V(0, size.y * 0.05, 0) };
+  }
   flash.position.set(0, size.y * 0.8, size.z * 0.5);
-  const cam = { from: marks.intro, to: marks.rest, start: 0.25, dur: 1.0 };
+  const cam: { from: Mark | null; to: "rest" | "open"; start: number; dur: number } = { from: null, to: "rest", start: 0.25, dur: 1.0 };
   const look = new THREE.Vector3();
 
   const resize = () => {
-    const w = Math.max(1, host.clientWidth);
-    const h = Math.max(1, host.clientHeight);
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
+    W = Math.max(1, host.clientWidth);
+    H = Math.max(1, host.clientHeight);
+    renderer.setSize(W, H, false);
+    camera.aspect = W / H;
     // A narrow pane widens the shot instead of cropping the case's sides.
-    camera.fov = w / h < 1.1 ? 30 * (1.1 / (w / h)) ** 0.75 : 30;
+    camera.fov = W / H < 1.1 ? 30 * (1.1 / (W / H)) ** 0.75 : 30;
     camera.updateProjectionMatrix();
   };
   resize();
@@ -155,14 +244,30 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     if (idleClip) {
       mixer.addEventListener("finished", (e) => {
         if ((e as unknown as { action: { getClip(): unknown } }).action.getClip() === introClip && opening === null) {
+          mixer.stopAllAction();
           mixer.clipAction(idleClip).play();
         }
       });
     }
-    window.setTimeout(() => void playCaseSound("drop", 0.6), 350);
+    window.setTimeout(() => void playCaseSound("drop", 0.6), landingMs(introClip));
     landed = true;
   } else if (idleClip) {
     mixer.clipAction(idleClip).play();
+  }
+
+  /** When the arrival clip sets the case down: the first time its body's track
+   *  reaches its final position — that is when the game's drop sound belongs. */
+  function landingMs(clip: import("three").AnimationClip): number {
+    const track = clip.tracks.find((t) => /^case\.position$/.test(t.name)) ?? clip.tracks.find((t) => t.name.endsWith(".position"));
+    if (!track) return 350;
+    const n = track.times.length;
+    const last = Array.from(track.values.slice((n - 1) * 3, n * 3));
+    const span = Math.max(1e-6, ...last.map((v, i) => Math.abs(v - track.values[i])));
+    for (let k = 0; k < n; k++) {
+      const d = Math.max(...last.map((v, i) => Math.abs(track.values[k * 3 + i] - v)));
+      if (d <= span * 0.02) return track.times[k] * 1000;
+    }
+    return clip.duration * 1000;
   }
 
   function dropOffset(t: number): number {
@@ -184,14 +289,20 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     raf = requestAnimationFrame(tick);
     const now = performance.now() / 1000;
     const t = now - t0;
-    mixer.update(Math.min(0.1, now - last));
+    const dt = Math.min(0.1, now - last);
+    mixer.update(dt);
     last = now;
 
-    // Camera between its marks.
+    // Camera between its marks, and the view eased up over what covers the bottom.
+    const from = cam.from ?? mark("intro");
+    const to = mark(cam.to);
     const k = ease(clamp01((t - cam.start) / cam.dur));
-    camera.position.lerpVectors(cam.from.pos, cam.to.pos, k);
-    look.lerpVectors(cam.from.look, cam.to.look, k);
+    camera.position.lerpVectors(from.pos, to.pos, k);
+    look.lerpVectors(from.look, to.look, k);
     camera.lookAt(look);
+    insetNow += (insetTarget - insetNow) * Math.min(1, dt * 5);
+    if (Math.abs(insetNow) > 0.5) camera.setViewOffset(W, H, 0, insetNow / 2, W, H);
+    else camera.clearViewOffset();
 
     // Scripted arrival and reaction, only where no clip does it.
     pivot.position.y = introClip ? 0 : dropOffset(t - 0.1);
@@ -211,7 +322,8 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
         pivot.rotation.z = 0;
         pivot.scale.setScalar(1);
       }
-      flash.intensity = o > 0.75 ? Math.max(0, 1 - (o - 0.75) / 1.0) * radius * radius * 40 : 0;
+      // No flash where the real lid opens: that is the game's whole effect.
+      flash.intensity = !openClip && o > 0.75 ? Math.max(0, 1 - (o - 0.75) / 1.0) * radius * radius * 6 : 0;
     } else {
       // Barely-there breathing, so the case doesn't read as a still image.
       pivot.rotation.y = Math.sin(t * 0.6) * 0.025;
@@ -219,6 +331,24 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     renderer.render(scene, camera);
   };
   raf = requestAnimationFrame(tick);
+  if (debug) {
+    window.setTimeout(() => {
+      const now = new THREE.Box3().setFromObject(root, true);
+      const mats: string[] = [];
+      root.traverse((o) => {
+        const m = (o as import("three").Mesh).material as import("three").MeshStandardMaterial | undefined;
+        if (m && !Array.isArray(m)) mats.push(`${m.name}:${m.transparent ? "T" : ""}${m.opacity}:${m.visible}:${m.side}:${m.map ? "map" : "nomap"}`);
+      });
+      console.log("[case stage] 2s " + JSON.stringify({
+        drawn: renderer.info.render,
+        camera: camera.position.toArray().map((v) => +v.toFixed(3)),
+        near: camera.near,
+        far: camera.far,
+        box: [now.min.toArray().map((v) => +v.toFixed(3)), now.max.toArray().map((v) => +v.toFixed(3))],
+        mats,
+      }));
+    }, 2000);
+  }
 
   return {
     clips: { intro: introClip?.name ?? null, open: openClip?.name ?? null, idle: idleClip?.name ?? null },
@@ -227,7 +357,7 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       opening = performance.now() / 1000;
       const now = opening - t0;
       cam.from = { pos: camera.position.clone(), look: look.clone() };
-      cam.to = marks.open;
+      cam.to = "open";
       cam.start = now;
       cam.dur = 1.5;
       if (openClip) {
@@ -239,6 +369,9 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
           a.play();
         }, 750);
       }
+    },
+    setInset(px: number) {
+      insetTarget = Math.max(0, px);
     },
     dispose() {
       cancelAnimationFrame(raf);

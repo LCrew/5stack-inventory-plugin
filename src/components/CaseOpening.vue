@@ -37,6 +37,7 @@ import { fetchCase, openCase, type CaseDetail, type CaseRoll, type CaseSummary, 
 import {
   TICK_SCHEDULE,
   caseModelFor,
+  caseRareImageFor,
   caseVolume,
   playCaseSound,
   revealSoundFor,
@@ -54,6 +55,8 @@ const emit = defineEmits<{
   (e: "close"): void;
   /** The unboxed item, once it has been revealed (or the popup closed on it). */
   (e: "opened", inst: InventoryItem): void;
+  /** For testing: delete what was just unboxed. */
+  (e: "discard", inst: InventoryItem): void;
   (e: "notify", message: string, kind: "error" | "success"): void;
 }>();
 
@@ -71,9 +74,18 @@ const in3d = ref(false);
 const stageReady = ref(false);
 
 const GOLD = "#ffd700";
+/** The game's own order: the list starts at the lowest tier and climbs toward
+ *  the ★ card at the end. Sorted here too, not just trusted from the server. */
+const TIER_ORDER = ["common", "uncommon", "rare", "mythical", "legendary", "ancient", "immortal"];
+const tierRank = (r: string) => (r === "special" ? 99 : TIER_ORDER.indexOf(r));
 const specialTier = computed(() => detail.value?.tiers.find((t) => t.rarity === "special") ?? null);
-const lootTiers = computed(() => detail.value?.tiers.filter((t) => t.rarity !== "special") ?? []);
+const lootTiers = computed(() =>
+  (detail.value?.tiers.filter((t) => t.rarity !== "special") ?? []).slice().sort((a, b) => tierRank(a.rarity) - tierRank(b.rarity)),
+);
+const oddsTiers = computed(() => (detail.value?.tiers ?? []).slice().sort((a, b) => tierRank(a.rarity) - tierRank(b.rarity)));
 const showSpecials = ref(false);
+/** The case's own "★ Rare Special Item" card, extracted from the game. */
+const rareImage = ref<string | null>(null);
 
 /** The tiers' own names, the way the game labels them. */
 const TIER_NAME: Record<string, string> = {
@@ -100,6 +112,7 @@ const pct = (p: number) => `${(p * 100).toFixed(p < 0.01 ? 2 : p < 0.1 ? 2 : 1)}
 
 onMounted(async () => {
   void warmCaseSounds();
+  void caseRareImageFor(props.summary.def).then((url) => (rareImage.value = url));
   try {
     detail.value = await fetchCase(props.summary.id);
   } catch (e) {
@@ -125,13 +138,14 @@ async function mountStage() {
   }
   const giveUp = window.setTimeout(() => {
     if (gen === stageGen) stageReady.value = true;
-  }, 5000);
+  }, 8000);
   try {
     const h = await mountCaseStage(stageEl.value, model);
     if (gen !== stageGen || phase.value !== "intro" || stageReady.value) {
       h.dispose();
     } else {
       stage = h;
+      stage.setInset(lootH.value);
       in3d.value = true;
     }
   } catch {
@@ -142,9 +156,9 @@ async function mountStage() {
 }
 
 // ---- size ----------------------------------------------------------------------------
-// The game draws all of this at 1080p reference pixels in a full-screen popup;
-// here it is a pane, so everything scales off the pane, a little larger than
-// strict proportion because a pane is smaller than a screen.
+// The game draws all of this in 1080p reference pixels; here it scales with the
+// pane's height the way Panorama scales with the screen's, so the tiles keep
+// the proportion they have in game (a 360px tile is a third of the height).
 const paneW = ref(1200);
 const paneH = ref(800);
 let ro: ResizeObserver | null = null;
@@ -160,7 +174,20 @@ onMounted(() => {
   );
   ro.observe(rootEl.value);
 });
-const s = computed(() => Math.min(1.1, Math.max(0.42, Math.min(paneW.value / 1436, paneH.value / 1080) * 1.35)));
+const s = computed(() => Math.min(1, Math.max(0.36, Math.min(paneW.value / 1436, paneH.value / 1080))));
+/** The contents panel's height: the case is framed in the space above it. */
+const lootEl = ref<HTMLElement | null>(null);
+const lootH = ref(0);
+let lootRo: ResizeObserver | null = null;
+onMounted(() => {
+  if (!lootEl.value) return;
+  lootRo = new ResizeObserver(() => requestAnimationFrame(() => (lootH.value = lootEl.value?.offsetHeight ?? 0)));
+  lootRo.observe(lootEl.value);
+});
+watch([lootH, phase, in3d], () => stage?.setInset(phase.value === "intro" ? lootH.value : 0));
+/** The magnifier: a round lens over the middle of the reel, ~2.1 magnified
+ *  tiles across (measured off the game's opening), dark inside. */
+const lensD = computed(() => 760 * s.value);
 
 // ---- the reel ------------------------------------------------------------------------
 interface ReelTile {
@@ -201,7 +228,7 @@ function buildReel(win: Skin | null, roll: CaseRoll) {
     if (i === WIN_INDEX) {
       tiles.push(
         roll.special
-          ? { key: `w${i}`, image: null, rarity: GOLD, special: true }
+          ? { key: `w${i}`, image: rareImage.value, rarity: GOLD, special: true }
           : { key: `w${i}`, image: win?.image ?? null, rarity: win?.rarity ?? "#4b69ff", special: false },
       );
     } else {
@@ -281,7 +308,10 @@ const revealReady = ref(false);
 const revealViewer = useViewerMount({
   label: "case reveal",
   host: () => revealEl.value,
-  onError: () => (revealReady.value = false),
+  onError: () => {
+    revealReady.value = false;
+    revealLoading.value = false;
+  },
 });
 
 async function reveal() {
@@ -300,6 +330,7 @@ async function reveal() {
   const skin = r.skin;
   const t = skin ? await resolveViewerModel(skin) : null;
   if (!t || !skin) return;
+  revealLoading.value = true;
   await revealViewer.mount(
     t.model,
     () => ({
@@ -309,10 +340,32 @@ async function reveal() {
     wear: r.item.wear ?? undefined,
     seed: r.item.seed ?? undefined,
     stattrak: r.item.stattrak ? { count: r.item.stattrak_count ?? 0 } : null,
+    // In the picture's own box, fitted to it the way the econ art fills its
+    // frame, with the lighting but no scene behind it — so the model takes over
+    // at the size the picture had.
     frame: "fit",
+    frameInset: { right: 0 },
+    noBackdrop: true,
     }),
-    () => (revealReady.value = phase.value === "reveal"),
+    () => {
+      revealReady.value = phase.value === "reveal";
+      revealLoading.value = false;
+    },
   );
+}
+/** "Loading 3D model…" while the reveal's model builds — Spotlight's pill. */
+const revealLoading = ref(false);
+/** The picture's box, which the 3D takes over: 4:3 like the econ art. */
+const revealBox = computed(() => {
+  const w = Math.min(760, paneW.value * 0.78, (paneH.value * 0.6) / 0.75);
+  return { width: `${w}px`, height: `${w * 0.75}px` };
+});
+
+function discard() {
+  const r = result.value;
+  if (!r) return;
+  emit("discard", r.item);
+  again();
 }
 
 function markOpened() {
@@ -324,6 +377,7 @@ function markOpened() {
 function again() {
   revealViewer.teardown();
   revealReady.value = false;
+  revealLoading.value = false;
   result.value = null;
   emitted = false;
   reel.value = [];
@@ -347,6 +401,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
   timers.forEach(clearTimeout);
   ro?.disconnect();
+  lootRo?.disconnect();
   stage?.dispose();
   revealViewer.teardown();
   markOpened();
@@ -393,11 +448,11 @@ function toggleMute() {
   >
     <!-- ============ the case ============ -->
     <div class="case-stage absolute inset-0" :class="{ 'case-stage--dim': phase === 'rolling' }">
-      <div ref="stageEl" class="absolute inset-x-0 top-0" :style="{ bottom: compact ? '38%' : '30%' }" />
+      <div ref="stageEl" class="absolute inset-0" />
       <div
         v-if="!in3d && phase !== 'reveal'"
         class="absolute inset-x-0 top-0 grid place-items-center p-10"
-        :style="{ bottom: compact ? '38%' : '30%' }"
+        :style="{ bottom: phase === 'intro' ? `${lootH}px` : '0px', transition: 'bottom 0.5s ease-in-out' }"
       >
         <img
           v-if="summary.image"
@@ -438,13 +493,18 @@ function toggleMute() {
     </div>
 
     <!-- ============ the reel ============ -->
-    <div v-if="reel.length" class="case-reel absolute inset-x-0 top-1/2 z-[4] -translate-y-1/2" :class="{ 'case-reel--hidden': !reelShown }">
-      <div class="case-reel__outer">
+    <!-- The game's two scrolling lists: small dim blurred tiles across the
+         width, and over the middle a round LENS (dark inside) showing the same
+         reel magnified and sharp. Both stop together, the marker inside the
+         lens. -->
+    <div v-if="reel.length" class="case-reel absolute inset-x-0 top-1/2 z-[4]" :class="{ 'case-reel--hidden': !reelShown }" :style="{ height: `${lensD}px` }">
+      <div class="case-reel__outer" :style="{ height: `${small.tw * 0.7 + 20 * s}px`, '--lens': `${lensD / 2}px` }">
         <div class="case-reel__track" :class="{ 'case-reel__track--go': scrolling }" :style="{ transform: reelTransform(small) }">
           <div
             v-for="t in reel"
             :key="t.key"
             class="case-tile"
+            :class="t.special && 'case-tile--special'"
             :style="{ width: `${small.tw}px`, height: `${small.tw * 0.7}px`, margin: `0 ${small.m}px`, '--r': t.rarity }"
           >
             <div class="case-tile__tint" />
@@ -454,18 +514,20 @@ function toggleMute() {
           </div>
         </div>
       </div>
-      <div class="case-reel__mag" :style="{ height: `${big.tw * 0.75 + 30 * s}px` }">
+      <div class="case-reel__lens" :style="{ width: `${lensD}px`, height: `${lensD}px` }" />
+      <div class="case-reel__mag" :style="{ height: `${lensD}px`, '--lens': `${lensD / 2}px` }">
         <div class="case-reel__track" :class="{ 'case-reel__track--go': scrolling }" :style="{ transform: reelTransform(big) }">
           <div
             v-for="t in reel"
             :key="t.key"
             class="case-tile case-tile--mag"
+            :class="t.special && 'case-tile--special'"
             :style="{ width: `${big.tw}px`, height: `${big.tw * 0.75}px`, margin: `0 ${big.m}px`, '--r': t.rarity }"
           >
             <div class="case-tile__tint" />
             <div class="case-tile__bar" />
             <img v-if="t.image" :src="t.image" alt="" draggable="false" class="case-tile__art" />
-            <div v-else-if="t.special" class="case-tile__star">★<span>Rare Special Item</span></div>
+            <div v-else-if="t.special" class="case-tile__star">★</div>
           </div>
         </div>
       </div>
@@ -473,15 +535,15 @@ function toggleMute() {
     </div>
 
     <!-- ============ what's inside + Unlock ============ -->
-    <div class="case-loot absolute inset-x-0 bottom-0 z-[3]" :class="{ 'case-loot--away': phase !== 'intro' }">
+    <div ref="lootEl" class="case-loot absolute inset-x-0 bottom-0 z-[3]" :class="{ 'case-loot--away': phase !== 'intro' }">
       <div class="flex flex-col gap-3" :class="compact ? 'px-3 pb-3' : 'px-12 pb-6'">
         <div class="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-3">
           <span class="text-base text-foreground">Open and receive one of the following:</span>
         </div>
-        <!-- The odds per tier: Valve's published figures, which is what the
-             server rolls with. CS2 itself doesn't print them; a simulator should. -->
+        <!-- The odds per tier, lowest first like the list: Valve's published
+             figures, which is what the server rolls with. -->
         <div v-if="detail" class="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-f10 uppercase tracking-cs1 text-muted-foreground">
-          <span v-for="t in detail.tiers" :key="t.rarity" class="flex items-center gap-1">
+          <span v-for="t in oddsTiers" :key="t.rarity" class="flex items-center gap-1">
             <span class="h-2 w-2 rounded-full" :style="{ background: TIER_COLOR[t.rarity] ?? '#888' }" />
             {{ TIER_NAME[t.rarity] ?? t.rarity }} <span class="font-mono normal-case tracking-normal text-foreground/80">{{ pct(t.chance) }}</span>
           </span>
@@ -500,13 +562,16 @@ function toggleMute() {
                 <span class="case-loot__bar" :style="{ background: it.rarity }" />
               </div>
             </template>
+            <!-- The game's own ★ card (image_unusual_item), last, after the
+                 highest tier. Opens onto the knives/gloves it stands for. -->
             <button
               v-if="specialTier"
               class="case-loot__tile case-loot__tile--special"
               :title="showSpecials ? 'Hide the rare special items' : 'Show the rare special items'"
               @click="showSpecials = !showSpecials"
             >
-              <span class="case-loot__star">★</span>
+              <img v-if="rareImage" :src="rareImage" alt="" draggable="false" class="case-loot__art" />
+              <span v-else class="case-loot__star">★</span>
               <span class="case-loot__name">★ Rare Special Item ★</span>
               <span class="case-loot__bar" :style="{ background: GOLD }" />
             </button>
@@ -525,11 +590,13 @@ function toggleMute() {
             <img v-if="summary.key.image" :src="summary.key.image" alt="" draggable="false" class="h-8 w-auto" />
             <span class="truncate">Use {{ summary.key.name }}</span>
           </div>
+          <!-- The site's primary action (tac-cta), as Save and Equip are. -->
           <button
-            class="case-unlock"
+            class="tac-cta flex h-9 items-center gap-1.5 rounded-md border border-transparent px-5 text-f11 font-bold uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-40"
             :disabled="!detail || !!loadError || !stageReady"
             @click="unlock"
           >
+            <Loader2 v-if="detail && !stageReady" class="h-3.5 w-3.5 animate-spin" />
             Unlock Container
           </button>
         </div>
@@ -537,30 +604,49 @@ function toggleMute() {
     </div>
 
     <!-- ============ the reveal ============ -->
+    <!-- The picture and the model share one box, the model with Spotlight's
+         framing and no scene behind it, so the 3D takes over at the size the
+         picture had. -->
     <div v-if="phase === 'reveal' && result" class="case-reveal absolute inset-0 z-[6]">
-      <div class="absolute inset-0" :style="{ background: `radial-gradient(60% 55% at 50% 48%, color-mix(in srgb, ${wonRarity} 22%, transparent), transparent 70%)` }" />
-      <!-- Full-bleed, as the game's inspect view is: the item in its scene, the
-           name and the buttons over it on soft shades. -->
-      <div ref="revealEl" class="absolute inset-0 transition-opacity duration-500" :style="{ opacity: revealReady ? 1 : 0 }" />
-      <div class="pointer-events-none absolute inset-x-0 top-0 z-[1] h-36" style="background: linear-gradient(180deg, rgba(0, 0, 0, 0.75), transparent)" />
-      <div class="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-28" style="background: linear-gradient(0deg, rgba(0, 0, 0, 0.75), transparent)" />
-      <div v-if="!revealReady" class="absolute inset-x-0 grid place-items-center p-8" style="top: 12%; bottom: 18%">
-        <ItemArt :image="result.skin?.image ?? result.item.item?.image" class="max-h-full object-contain" style="max-width: min(640px, 85%)" />
+      <div class="absolute inset-0" :style="{ background: `radial-gradient(55% 50% at 50% 50%, color-mix(in srgb, ${wonRarity} 22%, transparent), transparent 70%)` }" />
+      <div class="absolute" :style="{ ...revealBox, left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }">
+        <div v-if="!revealReady" class="absolute inset-0 grid place-items-center">
+          <ItemArt :image="result.skin?.image ?? result.item.item?.image" class="h-full w-full object-contain" />
+        </div>
+        <div ref="revealEl" class="absolute inset-0 transition-opacity duration-500" :style="{ opacity: revealReady ? 1 : 0 }" />
+        <div v-if="revealLoading" class="pointer-events-none absolute inset-x-0 z-[3] flex justify-center" style="top: 100%">
+          <span class="flex items-center gap-2 rounded-full border border-border/60 bg-background/80 px-3 py-1.5 text-f10 uppercase tracking-cs2 text-muted-foreground backdrop-blur">
+            <Loader2 class="h-3.5 w-3.5 animate-spin text-[color:var(--acc)]" />
+            Loading 3D model…
+          </span>
+        </div>
       </div>
       <div class="absolute left-0 right-0 top-0 z-[2] px-5 py-3">
         <div class="font-semibold text-foreground" :class="compact ? 'text-base' : 'text-xl'">{{ wonName }}</div>
         <div class="mt-1 h-1 w-40 rounded-full" :style="{ background: wonRarity }" />
-        <div class="mt-1.5 flex flex-wrap gap-x-3 text-f11 uppercase tracking-cs1" style="color: rgba(255, 255, 255, 0.78); text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6)">
+        <div class="mt-1.5 flex flex-wrap gap-x-3 text-f11 uppercase tracking-cs1 text-muted-foreground">
           <span :style="{ color: wonRarity }">{{ result.roll.special ? "★ " : "" }}{{ rarityName(wonRarity) }}</span>
           <span v-if="wonWear">{{ wonWear.tier }} <span class="font-mono normal-case tracking-normal">{{ wonWear.float }}</span></span>
           <span v-if="result.item.seed != null">Pattern <span class="font-mono">{{ result.item.seed }}</span></span>
           <span>{{ summary.name }}</span>
         </div>
       </div>
-      <div class="absolute inset-x-0 bottom-0 z-[2] flex items-center justify-end gap-2 px-5 py-4">
-        <span class="mr-auto text-f11" style="color: rgba(255, 255, 255, 0.78)">Added to your inventory.</span>
-        <button class="case-close" @click="close">Close</button>
-        <button class="case-unlock" @click="again">Open another</button>
+      <div class="absolute inset-x-0 bottom-0 z-[2] flex flex-wrap items-center justify-end gap-2 px-5 py-4">
+        <span class="mr-auto text-f11 text-muted-foreground">Added to your inventory.</span>
+        <!-- For testing: throw this one away again. -->
+        <button
+          class="case-discard flex h-9 items-center rounded-md border border-border px-4 text-f11 font-semibold uppercase tracking-wider text-muted-foreground transition-colors"
+          title="Delete this unboxed item from your inventory"
+          @click="discard"
+        >Discard</button>
+        <button
+          class="flex h-9 items-center rounded-md border border-transparent px-4 text-f11 font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
+          @click="close"
+        >Close</button>
+        <button
+          class="tac-cta flex h-9 items-center gap-1.5 rounded-md border border-transparent px-4 text-f11 font-bold uppercase tracking-wider"
+          @click="again"
+        >Open another</button>
       </div>
     </div>
   </div>
@@ -603,10 +689,10 @@ function toggleMute() {
 
 /* ---- the reel ---- */
 .case-reel {
-  height: calc(300px * var(--s));
+  transform: translateY(-50%);
 }
 /* Appearing is instant in the game (no transition on the base class);
-   only going away takes the .25s collapse with the white flash. */
+   only going away takes the .25s collapse. */
 .case-reel--hidden {
   opacity: 0;
   transform: translateY(-50%) scaleY(0);
@@ -623,19 +709,34 @@ function toggleMute() {
   display: flex;
   align-items: center;
 }
+/* The small list runs the width and fades out at both ends; it is cut away
+   inside the lens, where the magnified list shows instead. */
 .case-reel__outer {
-  height: 100%;
-  /* case-opening-outer: the strip fades out at both ends. */
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
-  mask-image: linear-gradient(90deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
-  background-image: radial-gradient(rgba(120, 160, 255, 0.05) 1px, transparent 1px);
-  background-size: 9px 9px;
+  -webkit-mask-image:
+    radial-gradient(circle at 50% 50%, transparent calc(var(--lens) - 1px), #000 var(--lens)),
+    linear-gradient(90deg, transparent 0%, #000 14%, #000 86%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    radial-gradient(circle at 50% 50%, transparent calc(var(--lens) - 1px), #000 var(--lens)),
+    linear-gradient(90deg, transparent 0%, #000 14%, #000 86%, transparent 100%);
+  mask-composite: intersect;
 }
-.case-reel__mag {
+/* The lens itself: a dark disc with a soft rim, behind the magnified tiles. */
+.case-reel__lens {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
   background: rgba(0, 0, 0, 0.5);
-  /* case-opening: the magnified layer only shows in a window in the middle. */
-  -webkit-mask-image: linear-gradient(90deg, transparent 18%, #000 27%, #000 73%, transparent 82%);
-  mask-image: linear-gradient(90deg, transparent 18%, #000 27%, #000 73%, transparent 82%);
+  box-shadow:
+    inset 0 0 calc(60px * var(--s)) rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+/* The magnified list shows only through the lens. */
+.case-reel__mag {
+  -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 calc(var(--lens) - 1.5px), transparent var(--lens));
+  mask-image: radial-gradient(circle at 50% 50%, #000 calc(var(--lens) - 1.5px), transparent var(--lens));
 }
 .case-reel__track {
   display: flex;
@@ -779,39 +880,9 @@ function toggleMute() {
   color: #ffd700;
   text-shadow: 0 0 18px rgba(255, 215, 0, 0.55);
 }
-/* CS2's positive popup button. */
-.case-unlock {
-  min-width: 190px;
-  border-radius: 3px;
-  padding: 10px 22px;
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: #fff;
-  background: linear-gradient(180deg, #5f9e34 0%, #487d24 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  transition: filter 0.15s;
-}
-.case-unlock:hover:not(:disabled) {
-  filter: brightness(1.12);
-}
-.case-unlock:disabled {
-  opacity: 0.45;
-}
-.case-close {
-  border-radius: 3px;
-  padding: 10px 18px;
-  font-size: 12px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: rgba(255, 255, 255, 0.85);
-  background: rgba(0, 0, 0, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  transition: background 0.15s;
-}
-.case-close:hover {
-  background: rgba(0, 0, 0, 0.65);
+.case-discard:hover {
+  border-color: rgba(235, 75, 75, 0.6);
+  color: #eb4b4b;
 }
 .case-reveal {
   background: linear-gradient(180deg, #14171c 0%, #0b0d10 100%);

@@ -7,7 +7,7 @@ import {
   Package, Hammer, Trash2, Copy, RotateCcw, Sparkles, Replace, RefreshCw, Pencil, Plus, X, Settings, Box, Clock, CircleDollarSign,
   Image as ImageIcon, Check, ExternalLink, SlidersHorizontal, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Palette, Link2,
   Layers, Sticker as StickerIcon, Group as GroupIcon, Ungroup as UngroupIcon, Move as MoveIcon,
-  Archive as CaseIcon,
+  Archive as CaseIcon, PackageOpen,
 } from "lucide-vue-next";
 import {
   fetchCatalog,
@@ -186,7 +186,7 @@ import type { SavedCraft } from "./stickerCraftsModel";
 import { loadStickerCrafts } from "./stickerCraftsModel";
 import { useStickerCraftPlacement, type OutlineSpot } from "./composables/useStickerCraftPlacement";
 import { usePersistedBool, usePersistedEnum, usePersistedNumber } from "./composables/usePersistedRef";
-import { accentSoft, ART_FADE_B, attachmentsOf, canInspect, CARD_ART, CARD_CHROME_PX, glowStyle, hasScratch, hasSeed, hasWear, isCustomizable, isReadOnly, itemName, RARITY_META, rarityName, rarityRank, selRing, STEAM_BLUE, stripName, weaponName, wearGradient, wearTier, wearPositionInTier } from "./itemVisuals";
+import { accentSoft, ART_FADE_B, attachmentsOf, canInspect, CARD_ART, CARD_CHROME_PX, glowStyle, hasScratch, hasSeed, hasWear, isCustomizable, isReadOnly, isUnboxed, itemName, RARITY_META, rarityName, rarityRank, selRing, STEAM_BLUE, stripName, weaponName, wearGradient, wearTier, wearPositionInTier } from "./itemVisuals";
 import { stackByDesign, TINT_SUFFIX } from "./decks";
 import { evictPaintTextures, loadPaintDef, seedMovesPattern, type PaintDef } from "./paintComposite";
 import { formatGunTrait, gunPlacement, gunPlacementTable, gunPlacementTraits } from "./gunPattern";
@@ -2903,6 +2903,10 @@ function openView(inst: InventoryItem) {
 const craftInst = computed(() =>
   craftInstId.value != null ? instanceById(craftInstId.value) ?? null : null,
 );
+/** LCrew fork: editing an UNBOXED item — its float, pattern, StatTrak,
+ *  Souvenir and name stay as the case rolled them; stickers and charms go on.
+ *  The backend refuses a change to the locked ones either way. */
+const craftLocked = computed(() => isUnboxed(craftInst.value));
 
 // ---- StatTrak history -------------------------------------------------------
 //
@@ -3336,6 +3340,16 @@ function onCaseOpened(inst: InventoryItem) {
   if (inventory.value.some((i) => String(i.id) === String(inst.id))) return;
   inventory.value = [inst, ...inventory.value];
   void generateRender(inst);
+}
+// LCrew fork, for testing: Discard on the reveal deletes what was just unboxed.
+async function onCaseDiscard(inst: InventoryItem) {
+  try {
+    await deleteInstance(Number(inst.id));
+    inventory.value = inventory.value.filter((i) => String(i.id) !== String(inst.id));
+    notify(tr("inventory.cases.discarded", "Discarded."), "success");
+  } catch (e) {
+    fail(e);
+  }
 }
 function generateRender(inst: InventoryItem, opts: { force?: boolean } = {}): Promise<boolean> {
   if (cardsStale) return Promise.resolve(false);
@@ -10165,6 +10179,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         :compact="isCompact"
         @select="(id: number | null) => go(id == null ? '/cases' : `/cases/${id}`)"
         @opened="onCaseOpened"
+        @discard="onCaseDiscard"
         @notify="notify"
       />
 
@@ -11857,16 +11872,27 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                  that is pure text entry and it applies to the item itself
                  rather than to a slot on it — buried under five sticker wells
                  it read as an afterthought. -->
+            <!-- LCrew fork: an unboxed item keeps what its case rolled. -->
+            <div
+              v-if="craftLocked"
+              class="animate-sheet-in flex items-start gap-2 rounded-md border p-2.5 text-f11 text-muted-foreground"
+              style="border-color: rgba(228, 174, 57, 0.35); background: rgba(228, 174, 57, 0.06)"
+            >
+              <PackageOpen class="mt-0.5 h-3.5 w-3.5 flex-none" style="color: #e4ae39" />
+              <span>Unboxed — the float, pattern and StatTrak™ stay as the case rolled them. Stickers and a charm can still go on.</span>
+            </div>
             <label
               v-if="craftHasNameTag"
               class="animate-sheet-in flex items-center gap-2 rounded-md bg-secondary/40 p-2.5"
+              :class="craftLocked && 'opacity-50'"
               :style="{ '--i': 0 }"
             >
               <span class="w-16 flex-none text-f10 uppercase tracking-cs1 text-muted-foreground">Name tag</span>
               <input
                 :value="craft.nametag"
+                :disabled="craftLocked"
                 placeholder="Type a custom name…"
-                class="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-f13 outline-none transition-colors focus:border-[color:var(--acc)]"
+                class="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-f13 outline-none transition-colors focus:border-[color:var(--acc)] disabled:cursor-not-allowed disabled:opacity-50"
                 @input="onNametagInput"
               />
             </label>
@@ -12149,6 +12175,10 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                 </label>
               </div>
             </div>
+            <!-- LCrew fork: the finish an unboxed item keeps (pattern, float,
+                 StatTrak, Souvenir) — one disabled fieldset turns every control
+                 in it off. Same column layout as its parent. -->
+            <fieldset :disabled="craftLocked" class="m-0 flex min-w-0 flex-none flex-col gap-2.5 border-0 p-0" :class="craftLocked && 'pointer-events-none opacity-50'">
             <!-- A CHARM's pattern gets the rail, wherever the charm is.
                  It was only wired up for a charm hanging off a weapon, so
                  opening one on its own fell through to the weapon control
@@ -12411,6 +12441,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                 @charm="applySouvenirCharm"
               />
             </div>
+            </fieldset>
             <!-- Music kits: the kit IS its sound, so the editor plays it — the
                  full menu theme and, when the mount has it, the round-MVP
                  anthem the game plays when you top a round. One volume for

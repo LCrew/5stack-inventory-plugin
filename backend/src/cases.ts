@@ -48,7 +48,8 @@ export interface CaseTier {
 }
 
 export interface CaseDetail extends CaseSummary {
-  /** Highest tier first, the rare special pool last. */
+  /** Lowest tier first, rising toward the rare special pool, which is last —
+   *  the order the game lists a case's contents in. */
   tiers: CaseTier[];
   /** Chance that a StatTrak-able drop comes out StatTrak, 0..1. */
   statTrakChance: number;
@@ -145,9 +146,9 @@ export function getCase(id: number): CaseDetail | null {
       // An id cs2-lib lists but cannot resolve: leave it off the list.
     }
   }
-  // listUnlockableItems walks the tiers lowest first; the game lists them
-  // highest first, with the rare special after everything.
-  const ordered = [...tiers.values()].reverse();
+  // listUnlockableItems walks the tiers lowest first, which is the game's
+  // order too; the rare special goes after everything.
+  const ordered = [...tiers.values()];
   const special = ordered.findIndex((t) => t.rarity === "special");
   if (special >= 0) ordered.push(...ordered.splice(special, 1));
   const st = odds.find((u) => u.statTrakChance > 0)?.statTrakChance ?? 0;
