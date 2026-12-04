@@ -524,6 +524,8 @@ const STEP_LABELS: Record<string, string> = {
   // LCrew fork: the case opening's models, clips and sounds.
   "case-assets": "Extracting weapon cases & opening sounds",
   // LCrew fork, a trial: runs only when asked for by name.
+  // LCrew fork: the engine textures CS2's weapon rain/frost samples.
+  "weather-assets": "Extracting weather textures",
   "vanity-scenes": "Trial: exporting inspect scenes",
   "model-textures": "Compressing model textures",
   "composite-inputs": "Extracting composite inputs",

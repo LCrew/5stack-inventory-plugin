@@ -61,6 +61,7 @@
           "decompile-models": "Decompiling weapon models",
           "rename-models": "Mapping models to catalog keys",
           "case-assets": "Extracting weapon cases & opening sounds",
+          "weather-assets": "Extracting weather textures",
           "vanity-scenes": "Trial: exporting inspect scenes",
           "model-textures": "Compressing model textures",
           "composite-inputs": "Extracting composite inputs",

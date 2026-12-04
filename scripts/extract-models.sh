@@ -458,7 +458,7 @@ export PROGRESS_FILE
 # previous step, which reads as a hang. (model-textures was added in v9 and did
 # exactly that for one run: several minutes of texture compression with the UI
 # still showing "Mapping models to catalog keys" as the last thing that moved.)
-STEPS=(decompile-models rename-models pet-models case-assets vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
+STEPS=(decompile-models rename-models pet-models case-assets weather-assets vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
 
 # Read-modify-write via python: the file is shared with the embedded python
 # steps, and hand-rolling JSON in shell got the quoting wrong the first time.
@@ -1782,6 +1782,49 @@ PYEOF
 
 fi
 
+# ---- 3a1d. LCrew fork: the weather textures CS2's weapon shader reads --------
+if step_if "weather-assets"; then
+# csgo_weapon.vfx has rain and frost in it (g_flRainExposureToSkyWetness /
+# g_flRainExposureLocalTimer, g_vFrostState / g_vFrostHeatPosOsAndAmount —
+# SteamTracking/GameTracking-CS2 game/csgo/shaders_vulkan_dir/shaders/vfx/
+# csgo_weapon.slang). The textures those passes sample are engine-global, bound
+# per view rather than by any material, so no other step ever decodes them:
+# materials/dev/water_droplets, frost, snow_sparkle, rain_ripples. Small, and
+# kept lossless (they are data — normals, phases, masks — not colour), so they
+# go to models/weather/, where model-textures doesn't convert anything.
+echo ""
+echo "--- Extracting the weather textures…"
+CLI="$CLI" VPK="$VPK" DEST="$DEST" WEATHER_RAW="$WORK/raw_weather" python3 - <<'PYEOF'
+import glob, json, os, shutil, subprocess
+CLI, VPK, DEST, RAW = (os.environ[k] for k in ("CLI", "VPK", "DEST", "WEATHER_RAW"))
+NAMES = ["water_droplets", "frost", "snow_sparkle", "rain_ripples"]
+out_dir = os.path.join(DEST, "weather")
+os.makedirs(out_dir, exist_ok=True)
+shutil.rmtree(RAW, ignore_errors=True)
+os.makedirs(RAW)
+subprocess.run([CLI, "-i", VPK, "-o", RAW, "-d", "-f", ",".join(f"materials/dev/{n}.vtex_c" for n in NAMES)],
+               capture_output=True)
+manifest = {}
+for n in NAMES:
+    stem = os.path.join(RAW, "materials", "dev", n)
+    hit = next(iter(sorted(glob.glob(glob.escape(stem) + ".*"))), None)
+    if hit is None:
+        print(f"!! weather texture {n} did not decode")
+        continue
+    name = n + os.path.splitext(hit)[1].lower()
+    shutil.move(hit, os.path.join(out_dir, name))
+    manifest[n] = "models/weather/" + name
+    # Its own description too (format, size, flags) — what a port needs to read it right.
+    info = subprocess.run([CLI, "-i", VPK, "-f", f"materials/dev/{n}.vtex_c", "-b", "DATA"],
+                          capture_output=True, text=True, errors="replace").stdout
+    manifest[n + "_info"] = info[:4000]
+json.dump(manifest, open(os.path.join(DEST, "weather.json"), "w"), indent=1)
+shutil.rmtree(RAW, ignore_errors=True)
+print(f"--- Weather textures: {sum(1 for k in manifest if not k.endswith('_info'))}/{len(NAMES)} -> {out_dir}")
+PYEOF
+
+fi
+
 # ---- 3a1c. LCrew fork: TRIAL — a CS2 inspect scene ("vanity" map) as 3D ---------
 if step_if "vanity-scenes"; then
 # THE SCENERY behind an inspected item and an opening case: small maps of their
@@ -1802,7 +1845,15 @@ else
 echo ""
 echo "--- TRIAL: exporting inspect scenes…"
 CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
-  VANITY_MAPS="${VANITY_MAPS:-de_nuke_vanity}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
+  VANITY_MAPS="${VANITY_MAPS:-de_ancient_night_vanity,warehouse_vanity}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
+# WHICH MAPS. de_ancient_night_vanity: "Ancient (Night)" (VanityMapName_
+# de_ancient_night), the viewer's test place for CS2's rain on weapons.
+# warehouse_vanity: the scene behind an opening CASE for most players — CS2
+# draws the case in whatever ui_inspect_bkgnd_map names (+ "_vanity"), and
+# that defaults to "warehouse" (DumpSource2/convars.txt); _InitCaseScene has no
+# map of its own. A scene no longer listed is removed, with the textures no
+# other model on the mount uses (the Nuke trial's went this way).
+#
 # MEMORY-CAPPED. The first run exported the whole map with its textures in one
 # CLI process and the box ran out of memory (exit 137, 2026-12-04). So: the
 # cheap facts first and the report written after every phase, then the world
@@ -1812,7 +1863,7 @@ CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
 import collections, glob, json, os, re, shutil, struct, subprocess, threading, time
 
 CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SCENE_RAW"))
-MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_nuke_vanity").split(",") if m.strip()]
+MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_ancient_night_vanity,warehouse_vanity").split(",") if m.strip()]
 SCENES = os.path.join(DEST, "scenes")
 os.makedirs(SCENES, exist_ok=True)
 
@@ -1866,6 +1917,56 @@ def glb_json(path):
     clen, ctype = struct.unpack_from("<II", data, 12)
     return json.loads(data[20: 20 + clen]) if ctype == 0x4E4F534A else None
 
+def glb_images(path):
+    try:
+        doc = glb_json(path) or {}
+    except Exception:
+        return set()
+    return {os.path.basename(i.get("uri") or "") for i in doc.get("images", []) or [] if i.get("uri")}
+
+stale = [f for f in glob.glob(os.path.join(SCENES, "*.json"))
+         if os.path.basename(f)[: -len(".json")] not in MAPS]
+if stale:
+    # Only textures the scene's own run COPIED are candidates: a texture that
+    # was on the mount already may be read by name by something that is not a
+    # GLB. Runs list them (copiedTextures); a report from before that (the
+    # Nuke trial) is judged by the files' age — written within that run.
+    gone_imgs = set()
+    for f in stale:
+        stem = f[: -len(".json")]
+        try:
+            old = json.load(open(f))
+        except Exception:
+            old = {}
+        listed = set(old.get("copiedTextures") or [])
+        when = os.path.getmtime(f)
+        for glb in (stem + ".glb", stem + ".shape.glb"):
+            if os.path.exists(glb):
+                if not listed:
+                    for img in glb_images(glb):
+                        for cand in (img, img[:-4] + ".webp" if img.endswith(".png") else None):
+                            pth = os.path.join(DEST, cand) if cand else None
+                            if pth and os.path.exists(pth) and when - 900 <= os.path.getmtime(pth) <= when + 3600:
+                                listed.add(img)
+                os.remove(glb)
+        gone_imgs |= listed
+        os.remove(f)
+        print(f"--- removed the {os.path.basename(stem)} scene ({len(listed)} textures it had added)")
+    # A texture goes only if no other model on the mount still names it: the
+    # scenes share textures with props and pets (Nuke's chickens are the pets').
+    still = set()
+    for root, _dirs, files in os.walk(DEST):
+        for fn in files:
+            if fn.endswith(".glb"):
+                still |= glb_images(os.path.join(root, fn))
+    removed = 0
+    for img in gone_imgs - still:
+        for cand in (img, img[:-4] + ".webp" if img.endswith(".png") else None):
+            if cand and os.path.exists(os.path.join(DEST, cand)):
+                os.remove(os.path.join(DEST, cand))
+                removed += 1
+    print(f"---   {removed} textures only those scenes used removed, {len(gone_imgs & still)} shared ones kept")
+
 for name in MAPS:
     report = {"map": name, "trial": True, "memAvailableMB": mem_available_mb()}
     # This box is the PANEL's box (game servers, the live plugin): a third of
@@ -1896,17 +1997,16 @@ for name in MAPS:
     shutil.rmtree(raw, ignore_errors=True)
     os.makedirs(raw)
 
-    # 2. The entity lump as text (cheap): cameras, the item's spot, the lights.
-    ents = [p for p in paths if p.endswith(".vents_c")]
-    if ents:
-        meta = os.path.join(raw, "_ents")
-        report["entitiesRun"] = run(["-i", vpk, "-o", meta, "-d", "-f", ",".join(ents)], budget, 600)
-        texts = {}
-        for f in glob.glob(os.path.join(meta, "**", "*"), recursive=True):
-            if os.path.isfile(f) and os.path.getsize(f) < 4_000_000:
-                texts[os.path.relpath(f, meta)] = open(f, encoding="utf8", errors="replace").read()
-        report["entities"] = texts
-        save()
+    # 2. The entity lumps as text (cheap): cameras (cam_case*, cam_*inspect*),
+    # the item's spot, the lights. `-b DATA` prints a resource's data block as
+    # KV3 on stdout — the way the pet step reads a model; `-d` into a folder
+    # wrote nothing for a lump on the first trial.
+    texts = {}
+    for lump in [p for p in paths if p.endswith(".vents_c")][:40]:
+        r = subprocess.run([CLI, "-i", vpk, "-f", lump, "-b", "DATA"], capture_output=True, text=True, errors="replace")
+        texts[lump] = (r.stdout or r.stderr or "")[:3_000_000]
+    report["entities"] = texts
+    save()
 
     # 3. The world: shape only, then with materials, each under the watchdog.
     world = next((p for p in paths if p.endswith("world.vwrld_c")), None)
@@ -1915,9 +2015,11 @@ for name in MAPS:
         report["export"] = {"error": "no world.vwrld_c in the package"}
         save()
         continue
-    passes = [("shape", ["--gltf_export_format", "glb"]),
-              ("textured", ["--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt"])]
+    passes = [("textured", ["--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt"]),
+              ("shape", ["--gltf_export_format", "glb"])]
     for label, flags in passes:
+        if label == "shape" and "textured" in report.get("glb", {}):
+            break  # the full export worked: no need for the fallback
         out_dir = os.path.join(raw, label)
         os.makedirs(out_dir, exist_ok=True)
         r = run(["-i", vpk, "-o", out_dir, "-d", "-f", world, *flags], budget, 3600)
@@ -1928,7 +2030,7 @@ for name in MAPS:
         print(f"---   {name} [{label}]: exit {r['exitCode']}, {r['seconds']}s, peak {r['peakMB']} MB"
               + (f" — {r['stopped']}" if r["stopped"] else "") + (f", GLB {glbs[0] and os.path.getsize(glbs[0]) / 1e6:.1f}MB" if glbs else ", no GLB"))
         if not glbs or r["stopped"]:
-            break
+            continue
         src = glbs[0]
         doc = glb_json(src) or {}
         out = os.path.join(SCENES, f"{name}{'' if label == 'textured' else '.' + label}.glb")
@@ -1938,6 +2040,7 @@ for name in MAPS:
                 "materials": len(doc.get("materials", [])), "images": len(doc.get("images", []))}
         if label == "textured":
             tex_bytes, copied, missing = 0, 0, 0
+            copied_names = []
             for img in doc.get("images", []) or []:
                 uri = img.get("uri") or ""
                 if not uri or uri.startswith("data:"):
@@ -1949,8 +2052,12 @@ for name in MAPS:
                     if not os.path.exists(tgt) and not os.path.exists(tgt[:-4] + ".webp"):
                         shutil.copyfile(found, tgt)
                         copied += 1
+                        copied_names.append(os.path.basename(uri))
                 else:
                     missing += 1
+            # What this scene ADDED to the mount: the only textures removing
+            # it may take away again.
+            report["copiedTextures"] = copied_names
             info.update(textureBytes=tex_bytes, texturesCopied=copied, texturesMissing=missing,
                         materialNames=sorted({m.get("name", "") for m in doc.get("materials", [])})[:150])
         report.setdefault("glb", {})[label] = info
