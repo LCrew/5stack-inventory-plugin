@@ -15242,6 +15242,21 @@ async function buildViewer(
     return c;
   };
   /**
+   * THE PASSES TOO. EffectComposer.dispose() frees its own two targets and its
+   * copy pass and nothing else: the passes that were added to it are left to
+   * their owner. UnrealBloomPass is where the memory is — the bright target and
+   * five mip levels each way, eleven half-float targets — so disposing only the
+   * composer left all eleven with the GPU until the collector happened to get
+   * to them, once per viewer that ever drew a frame.
+   */
+  const disposeComposer = () => {
+    if (!composer) return;
+    for (const pass of composer.passes) pass.dispose();
+    composer.dispose();
+    composer = null;
+    bloomPass = null;
+  };
+  /**
    * Whether this viewer composites, resolved ONCE and then only by setBloom.
    *
    * `opts.bloom` is the caller's answer and the live switch never gets to
@@ -15270,9 +15285,7 @@ async function buildViewer(
     if (opts?.still || opts?.bloom !== undefined || on === bloomOn) return;
     bloomOn = on;
     if (on) return;
-    composer?.dispose();
-    composer = null;
-    bloomPass = null;
+    disposeComposer();
   }
   /**
    * The largest 16:9 box that fits the pane, centred — the letterbox.
@@ -16484,9 +16497,7 @@ async function buildViewer(
       contextLostSubscribers.delete(onContextLost);
       // Five mip levels of float render targets per viewer — not something to
       // leave to the GC, and the reason the composer is built lazily at all.
-      composer?.dispose();
-      composer = null;
-      bloomPass = null;
+      disposeComposer();
       hostListeners.abort();
       if (!opts?.still) {
         el.removeEventListener("pointermove", onPointerMove);
