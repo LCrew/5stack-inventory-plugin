@@ -413,6 +413,23 @@ export const NUMBERS: DevNumber[] = [
     dflt: 1.5, min: 0, max: 6, step: 0.1,
     group: "3D viewer", audience: "developer",
   },
+  // CS2's weapon frost (src/weaponWeather.ts), on presets that frost. Also
+  // developer dials, for the same reason: g_vFrostState is set from C++. A
+  // map whose entities carry a frost amount uses that until one is set here.
+  {
+    name: "frostamount",
+    label: "Frost amount",
+    hint: "How far the frost has grown — the shader's g_vFrostState.x (frostCur), held steady. Below about 1 it clings to edges, print and the upper faces; about 2.2 covers the weapon. 0 is no frost.",
+    dflt: 1.6, min: 0, max: 3, step: 0.05,
+    group: "3D viewer", audience: "developer",
+  },
+  {
+    name: "frostglaze",
+    label: "Frost glaze",
+    hint: "0 is crystalline frost; 1 is glazed ice — smoother and glossier, and much less of it on smooth paint (the shader's g_vFrostState.w).",
+    dflt: 0, min: 0, max: 1, step: 0.05,
+    group: "3D viewer", audience: "developer",
+  },
   {
     name: "scenesway",
     label: "Scene sway",
@@ -524,6 +541,22 @@ export const CHOICES: DevChoice[] = [
     group: "3D viewer",
     audience: "user",
   },
+  {
+    name: "weather",
+    label: "Weather",
+    hint: "What CS2 weather the weapon wears. Preset: whatever the lighting preset has (rain on Ancient (night), frost on Cobblestone). The rest force it on any preset — for judging the rain or the frost under other light, or both at once.",
+    dflt: "preset",
+    options: [
+      { value: "preset", label: "Preset" },
+      { value: "clear", label: "Clear" },
+      { value: "rain", label: "Rain" },
+      { value: "frost", label: "Frost" },
+      { value: "both", label: "Rain and frost" },
+    ],
+    remount: false,
+    group: "3D viewer",
+    audience: "developer",
+  },
 ];
 
 /** Bumped on every choice write, so the HUD re-renders and the viewer re-reads. */
@@ -597,6 +630,15 @@ export function numberValue(name: string): number {
     return Number.isFinite(v) ? v : dflt;
   } catch {
     return dflt;
+  }
+}
+
+/** Whether a number has been set (stored), rather than sitting at its default. */
+export function numberIsSet(name: string): boolean {
+  try {
+    return localStorage.getItem(key(name)) !== null;
+  } catch {
+    return false;
   }
 }
 

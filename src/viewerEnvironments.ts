@@ -92,8 +92,12 @@ export interface ViewerEnvironment {
    * screenshot, the white print came out hue 332 where the game's is neutral.
    * With this set the item is lit by a procedural overcast sky instead, and a
    * matching haze is drawn behind it in live viewers (never on a card bake).
+   *
+   * `"winter"`: the same, cold — an overcast winter sky over snow, and a
+   * blue-grey haze. What a vanity preset with no photograph (Cobblestone)
+   * stands in until its 3D scene is up, or for good on a mount without one.
    */
-  daylight?: boolean;
+  daylight?: boolean | "winter";
   /**
    * A PHOTOGRAPH of a CS2 scene to stand the item in — a screenshot taken in
    * game, shipped with the bundle (src/assets/backdrops). It is drawn behind the
@@ -109,7 +113,8 @@ export interface ViewerEnvironment {
    * item through a perspective camera that follows the orbit, with the item
    * at the scene's own item marker. Its reflections light the item. The
    * `backdrop` photograph stands in until the scene has loaded, and stays if
-   * this mount has no viewer scene for the map.
+   * this mount has no viewer scene for the map. A preset with no photograph
+   * stands a generated haze in instead (`daylight`, see cs2Scene).
    *
    * `map` is the vanity package's name, or an fnmatch-style pattern
    * (`*cbble*vanity`) resolved against models/scenes/index.json — for a map
@@ -227,24 +232,44 @@ const CS2_LIGHT = {
  * radius 7 at 1600px): a mip bias strong enough to match the game's blur reads
  * as blocky, so the shader only adds a touch on top. The lamps start as the CS2 rig's; `tune`
  * overrides them per scene, closed against in-game inspects in that scene.
+ *
+ * THE PHOTOGRAPH IS OPTIONAL FOR A 3D SCENE (`image` null, `vanity` set):
+ * there is none for every map, and a broken image is worse than none. Such a
+ * preset stands a generated haze in for it — `tune.haze`, the CS2 daylight
+ * or its winter variant (ViewerEnvironment.daylight) — which lights the item
+ * and stands behind it until the scene is up, and is what the pane shows
+ * before the canvas paints.
  */
-const cs2Scene = (
+type SceneTuneOpts = Partial<Pick<ViewerEnvironment, "exposure" | "colors">> & {
+  lighting?: Partial<ViewerEnvironment["lighting"]>;
+};
+function cs2Scene(key: string, label: string, hint: string, image: string, tune?: SceneTuneOpts & { vanity?: ViewerEnvironment["vanity"] }): ViewerEnvironment;
+function cs2Scene(
   key: string,
   label: string,
   hint: string,
-  image: string,
-  tune: Partial<Pick<ViewerEnvironment, "exposure" | "colors" | "vanity">> & { lighting?: Partial<ViewerEnvironment["lighting"]> } = {},
-): ViewerEnvironment => ({
-  key,
-  label,
-  hint,
-  ...CS2_LIGHT,
-  lighting: { ...CS2_LIGHT.lighting, ...tune.lighting },
-  exposure: tune.exposure ?? CS2_LIGHT.exposure,
-  colors: { ...CS2_LIGHT.colors, ...tune.colors },
-  backdrop: { image: bundled(image), blur: 0.8 },
-  ...(tune.vanity ? { vanity: tune.vanity } : {}),
-});
+  image: null,
+  tune: SceneTuneOpts & { vanity: NonNullable<ViewerEnvironment["vanity"]>; haze?: true | "winter" },
+): ViewerEnvironment;
+function cs2Scene(
+  key: string,
+  label: string,
+  hint: string,
+  image: string | null,
+  tune: SceneTuneOpts & { vanity?: ViewerEnvironment["vanity"]; haze?: true | "winter" } = {},
+): ViewerEnvironment {
+  return {
+    key,
+    label,
+    hint,
+    ...CS2_LIGHT,
+    lighting: { ...CS2_LIGHT.lighting, ...tune.lighting },
+    exposure: tune.exposure ?? CS2_LIGHT.exposure,
+    colors: { ...CS2_LIGHT.colors, ...tune.colors },
+    ...(image ? { backdrop: { image: bundled(image), blur: 0.8 } } : { daylight: tune.haze ?? true }),
+    ...(tune.vanity ? { vanity: tune.vanity } : {}),
+  };
+}
 
 export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   {
@@ -271,6 +296,25 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
       exposure: 1.2,
       colors: { key: 0xc9d8ff, rim: 0xb8c8ff, spot: 0xdbe4ff },
       vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6 },
+    },
+  ),
+  cs2Scene(
+    "cs2-cobblestone",
+    "Cobblestone",
+    "CS2's own Cobblestone inspect scene in winter, in 3D — snow, grey stone and a frosted weapon.",
+    // No photograph of it ships: the winter haze stands in (see cs2Scene).
+    null,
+    // Winter daylight: the lamps go cold-white, the fill a little up for the
+    // snow's bounce. The weapon wears CS2's frost (src/weaponWeather.ts).
+    // The scene's own reflections are a daylit snowfield's, brighter than
+    // Ancient's night: its `env` sits under Ancient's. Unverified until the
+    // vanity-scenes step has exported the scene.
+    {
+      lighting: { env: 2.2, ambient: 0.3 },
+      exposure: 1.25,
+      colors: { key: 0xeef3ff, rim: 0xd6e2ff, spot: 0xf4f7ff },
+      haze: "winter",
+      vanity: { map: "*cbble*vanity", frost: true, env: 1.3 },
     },
   ),
   cs2Scene(

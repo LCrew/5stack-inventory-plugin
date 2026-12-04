@@ -37,17 +37,55 @@
  * normalScale. And the per-view constants the game sets from C++ (_m13 rain
  * intensity, _m14 wetness scale) are unknown, so they are knobs here.
  *
- * FROST lives next to rain in the same shader (g_vFrostState, materials/dev/
- * frost) and is meant to slot in here the same way: its uniforms beside
- * RainUniforms, its GLSL as a FROST block after the rain one (it reads the
- * refracted UV and the rain's roughness), switched by its own uniform. Not
- * ported yet.
+ * FROST is the other half of the same `main()` (csgo_weapon.slang 1336-1491,
+ * its light 1555 and 2236-2246), ported the same way and run after the rain,
+ * on what the rain left (the refracted UV, the wet roughness, the normal with
+ * the droplet in it), the order the game runs them in:
+ *
+ *   1. Two samples of the engine's frost sheet (materials/dev/frost: .xy a
+ *      crystal normal, .z height/density, .w a second density for rough
+ *      surfaces), tiled about once per 4 inches whatever the UV density —
+ *      a whole power of two of UV0 — one of them at 1/8 that rate (.z only),
+ *      the other turned 37° and pushed by a hundredth of an inch of parallax.
+ *   2. COVERAGE: frost grows first where the normal map is busy and the
+ *      surface faces up in the model, never in occluded crevices (AO^16), and
+ *      on rough surfaces sooner than on smooth ones, then spreads with
+ *      g_vFrostState.x (`frostCur`) — near-full at about 2.2 — through the
+ *      sheet's density, so it advances as crystals rather than a fade.
+ *   3. CONTRAST: more frost where the paint itself is busy — the colour map's
+ *      luminance against a blurred read of it (two mip levels up, at least a
+ *      64-texel level), so it settles on edges, print and scratches.
+ *   4. THE LOOK: the diffuse goes to rgb(0.8, 0.86, 0.92) under the frost, the
+ *      F0 toward 0.02, the roughness toward 0.4 (0.12 glazed), the normal tilts
+ *      to the crystals, and the frost's height bumps the normal (the surface
+ *      gradient of a 0.01-0.05 inch layer).
+ *   5. LIGHT THROUGH IT, for the sun only (here: the directional lamps): a
+ *      wrap past the terminator tinted (0.5, 0.75, 1), shaped by a
+ *      Henyey-Greenstein lobe with g = 0.6 so a backlit frost glows, and the
+ *      ambient in its crevices pulled toward blue.
+ *
+ * The steady state of an inspected weapon: frostCur = frostMax (no melt,
+ * so none of the receding, melt-water or heat-source machinery runs),
+ * g_vFrostState.w — the glaze — a knob. See FROST_DEFAULTS.
+ *
+ * WHAT FROST APPROXIMATES — besides the rain's own (the tangent frame): CS2
+ * bumps with dFdxFine/dFdyFine, WebGL2 only has dFdx/dFdy (coarse on some
+ * GPUs: the bump steps in 2×2 blocks there); three's BRDF has no separate
+ * "ambient" for the crevice tint, so it is applied to three's indirect diffuse
+ * (env + ambient + hemisphere) after AO, divided out of the frosted albedo;
+ * "the sun" is every directional light, since three does not know which lamp
+ * is the sun; the IBL's metallic F0 is three's (material.diffuseColor), moved
+ * toward 0.02 the same way. And the frost sheet itself is a procedural
+ * stand-in until the extraction step decodes the game's (proceduralFrost).
  *
  * Wet twins, not patched originals: a weapon's materials can be shared with
  * the parsed-GLB cache (an unpainted weapon) and with every other viewer of
  * it, and their compiled programs are what every other preset draws with. So
- * rain swaps each mesh to a private clone that compiles to its own program, and
- * dry swaps it back — the dry weapon is never recompiled and never changes.
+ * weather swaps each mesh to a private clone that compiles to its own program,
+ * and clear weather swaps it back — the dry weapon is never recompiled and
+ * never changes. One twin carries both: rain and frost are each switched by
+ * their own uniform (uRainWet, uFrostAmount), so either, both or neither run
+ * in one program and a preset switch recompiles nothing.
  */
 import type * as ThreeNS from "three";
 import { getAssetOrigin, withAssetVersion } from "./api";
@@ -92,6 +130,31 @@ export interface RainUniforms {
  * far; a loaded scene supplies its own.
  */
 export const RAIN_DEFAULTS = { wet: 1, scale: 1, speed: 0.19, glint: 1.5 };
+
+/** The frost's state, as uniforms — beside RainUniforms, same sharing. */
+export interface FrostUniforms {
+  [name: string]: { value: unknown };
+  /** g_vFrostState.x = .y (frostCur = frostMax: the steady state). 0 = no frost. */
+  uFrostAmount: { value: number };
+  /** g_vFrostState.w: 0 crystalline, 1 glazed (smoother, less of it on smooth paint). */
+  uFrostGlaze: { value: number };
+  /** materials/dev/frost, linear. */
+  uFrostTex: { value: ThreeNS.Texture | null };
+}
+
+export type WeatherUniforms = RainUniforms & FrostUniforms;
+
+/**
+ * Defaults for a frosted weapon. `amount` is frostCur in the game's own units
+ * (set from C++; the range is not known): coverage is near-full at about
+ * FROST_FULL, and below it frost holds to edges, print and the upper faces —
+ * 1.6 shows both, the paint still readable through it. `glaze` 0 is
+ * crystalline frost, not ice.
+ */
+export const FROST_DEFAULTS = { amount: 1.6, glaze: 0 };
+/** frostCur at which the shader's coverage is near-full (see the spec). A map
+ *  parameter in 0..1 is read as a fraction of this (vanityScene readFrost). */
+export const FROST_FULL = 2.2;
 
 export function createRainUniforms(THREE: Three): RainUniforms {
   return {
@@ -197,12 +260,257 @@ export function proceduralDroplets(THREE: Three): ThreeNS.Texture {
   return t;
 }
 
+// ---- The frost sheet -------------------------------------------------------------
+
+let frostTex: Promise<ThreeNS.Texture> | null = null;
+
+/** What the weather-assets step says about the frost sheet (models/weather.json). */
+interface FrostEntry {
+  /** Mount-relative path, e.g. models/weather/frost.png — or .exr, whatever the CLI wrote. */
+  path: string | null;
+  /** The step tried and the CLI could not decode it (`frost_error`). */
+  failed: boolean;
+  /** The game's own mip count (`NumMipLevels` in `frost_info`), when known. */
+  mips: number | null;
+}
+
+async function frostEntry(): Promise<FrostEntry> {
+  try {
+    const r = await fetch(withAssetVersion(`${getAssetOrigin()}/models/weather.json`));
+    if (!r.ok) return { path: null, failed: false, mips: null };
+    const j = (await r.json()) as Record<string, unknown>;
+    const info = typeof j.frost_info === "string" ? j.frost_info : "";
+    const mips = /NumMipLevels\s*=\s*(\d+)/.exec(info);
+    return {
+      path: typeof j.frost === "string" ? j.frost : null,
+      failed: typeof j.frost_error === "string",
+      mips: mips ? Number(mips[1]) : null,
+    };
+  } catch {
+    return { path: null, failed: false, mips: null };
+  }
+}
+
+/**
+ * An EXR (the CLI writes one for a float-format texture) as RGBA8: the sheet
+ * is normals and densities, well inside 8 bits, and an 8-bit texture can
+ * build its mips on every WebGL2 (a half-float one needs a renderable-float
+ * extension WebKit does not promise). A signed sheet (normals below 0 in .xy)
+ * is re-packed ×0.5+0.5, the layout the shader decodes. Rows as EXRLoader
+ * hands them: the same way up as a PNG with flipY off (see paintComposite's
+ * loadExr for that measurement).
+ */
+async function loadExrAsRgba8(THREE: Three, url: string): Promise<ThreeNS.Texture | null> {
+  const { EXRLoader } = await import("three/examples/jsm/loaders/EXRLoader.js");
+  const src = await new EXRLoader().setDataType(THREE.FloatType).loadAsync(url);
+  const img = src.image as { width: number; height: number; data: Float32Array };
+  src.dispose();
+  const { width: w, height: h, data } = img;
+  if (!w || !h || !data) return null;
+  const ch = data.length / (w * h);
+  let signed = false;
+  for (let i = 0; i < w * h && !signed; i++) signed = data[i * ch] < -0.02 || (ch > 1 && data[i * ch + 1] < -0.02);
+  const out = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    for (let c = 0; c < 4; c++) {
+      let v = c < ch ? data[i * ch + c] : 1;
+      if (signed && c < 2) v = v * 0.5 + 0.5;
+      out[i * 4 + c] = Math.round(Math.min(1, Math.max(0, v)) * 255);
+    }
+  }
+  return new THREE.DataTexture(out, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+}
+
+/**
+ * materials/dev/frost, where the weather-assets step put it: weather.json's
+ * `frost` (any format the CLI chose — PNG, or EXR for a float texture), else
+ * models/weather/frost.png. DATA, linear and repeating. Mipmapped and
+ * anisotropic like the game's sampler (g_sAniso, read with explicit
+ * gradients), unless the game's own texture has a single level
+ * (`NumMipLevels = 1` in `frost_info`), which is then kept, as the droplets'
+ * is. A mount whose step could not decode it (`frost_error`), or has not run,
+ * gets the procedural stand-in — frost now, the real sheet once it is there.
+ */
+export function loadFrostTexture(THREE: Three): Promise<ThreeNS.Texture> {
+  return (frostTex ??= (async () => {
+    const entry = await frostEntry();
+    let t: ThreeNS.Texture | null = null;
+    // A failure the step recorded is not worth a 404 on every page.
+    if (entry.path || !entry.failed) {
+      const path = (entry.path ?? "models/weather/frost.png").replace(/^\/+/, "");
+      const url = withAssetVersion(`${getAssetOrigin()}/${path}`);
+      try {
+        if (/\.exr$/i.test(path)) t = await loadExrAsRgba8(THREE, url);
+        else t = (await loadRawPngTexture(THREE, url)) ?? (await new THREE.TextureLoader().loadAsync(url));
+      } catch {
+        t = null;
+      }
+    }
+    const real = !!t;
+    if (!t) {
+      console.info("[weather] no decoded materials/dev/frost on this mount — using the procedural stand-in");
+      t = proceduralFrost(THREE);
+    }
+    t.colorSpace = THREE.NoColorSpace;
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.flipY = false;
+    t.magFilter = THREE.LinearFilter;
+    const oneLevel = real && entry.mips === 1;
+    t.minFilter = oneLevel ? THREE.LinearFilter : THREE.LinearMipmapLinearFilter;
+    t.generateMipmaps = !oneLevel;
+    // three clamps it to what the GPU offers.
+    t.anisotropy = 8;
+    t.needsUpdate = true;
+    return t;
+  })());
+}
+
+/**
+ * A STAND-IN for materials/dev/frost, until the extraction step decodes the
+ * game's. The channel layout the shader reads, so swapping in the real sheet
+ * changes nothing else: .xy a crystal normal (×0.5+0.5, in the sheet's own
+ * frame — the shader turns it 37°), .z height/density, .w a second density.
+ * It tiles. What is in it is guessed, not the game's: fern-like needles (a
+ * spine with branches at ±60°, as hoar frost grows) over flat plate
+ * crystals with a random tilt each, on a cloudy density so the frost
+ * advances in patches.
+ */
+export function proceduralFrost(THREE: Three): ThreeNS.Texture {
+  const N = 256;
+  const wrap = (v: number) => ((v % N) + N) % N;
+  let s = 0x6a09e667;
+  const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+
+  // Tiling value noise, `cells` lattice cells across the sheet.
+  const lattice = (cells: number) => {
+    const g = new Float32Array(cells * cells);
+    for (let i = 0; i < g.length; i++) g[i] = rnd();
+    return (x: number, y: number) => {
+      const fx = (x / N) * cells;
+      const fy = (y / N) * cells;
+      const x0 = Math.floor(fx);
+      const y0 = Math.floor(fy);
+      const tx = fx - x0;
+      const ty = fy - y0;
+      const sx = tx * tx * (3 - 2 * tx);
+      const sy = ty * ty * (3 - 2 * ty);
+      const at = (i: number, j: number) => g[(((j % cells) + cells) % cells) * cells + (((i % cells) + cells) % cells)];
+      const a = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * sx;
+      const b = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * sx;
+      return a + (b - a) * sy;
+    };
+  };
+  const octaves = [lattice(4), lattice(8), lattice(16), lattice(32)];
+  const fbm = (x: number, y: number) => (octaves[0](x, y) * 8 + octaves[1](x, y) * 4 + octaves[2](x, y) * 2 + octaves[3](x, y)) / 15;
+  const grainA = lattice(64);
+  const grainB = lattice(128);
+
+  // Plate crystals: small facets (a jittered 64x64 grid, so a sixteenth of
+  // an inch at the shader's ~4-inch tile), each tilted its own way — grain
+  // that glints, not a mosaic.
+  const G = 64;
+  const CELL = N / G;
+  const cells = Array.from({ length: G * G }, (_, i) => {
+    const a = rnd() * Math.PI * 2;
+    const m = 0.08 + rnd() * 0.3;
+    return { x: ((i % G) + 0.15 + rnd() * 0.7) * CELL, y: (Math.floor(i / G) + 0.15 + rnd() * 0.7) * CELL, nx: Math.cos(a) * m, ny: Math.sin(a) * m, d: rnd() };
+  });
+
+  // Needles, drawn into a height field (finite differences give their normal).
+  const H = new Float32Array(N * N);
+  const needle = (x0: number, y0: number, ang: number, len: number, w: number, amp: number) => {
+    const dx = Math.cos(ang);
+    const dy = Math.sin(ang);
+    const x1 = x0 + dx * len;
+    const y1 = y0 + dy * len;
+    const lo = [Math.floor(Math.min(x0, x1) - w - 1), Math.floor(Math.min(y0, y1) - w - 1)];
+    const hi = [Math.ceil(Math.max(x0, x1) + w + 1), Math.ceil(Math.max(y0, y1) + w + 1)];
+    for (let y = lo[1]; y <= hi[1]; y++) {
+      for (let x = lo[0]; x <= hi[0]; x++) {
+        const px = x + 0.5 - x0;
+        const py = y + 0.5 - y0;
+        const t = Math.max(0, Math.min(len, px * dx + py * dy));
+        const d = Math.hypot(px - dx * t, py - dy * t);
+        if (d >= w) continue;
+        // A ridge, thinning toward the tip.
+        const taper = 1 - (t / len) * 0.6;
+        const h = amp * taper * (1 - d / w) ** 1.5;
+        const o = wrap(y) * N + wrap(x);
+        if (h > H[o]) H[o] = h;
+      }
+    }
+  };
+  for (let k = 0; k < 150; k++) {
+    const x0 = rnd() * N;
+    const y0 = rnd() * N;
+    const ang = rnd() * Math.PI * 2;
+    const len = 8 + rnd() * 26;
+    const w = 0.9 + rnd() * 0.5;
+    needle(x0, y0, ang, len, w, 0.6 + rnd() * 0.4);
+    // Branches off the spine, both sides, shorter toward the tip.
+    for (let t = 3 + rnd() * 2; t < len - 2; t += 3 + rnd() * 2) {
+      const bx = x0 + Math.cos(ang) * t;
+      const by = y0 + Math.sin(ang) * t;
+      const bl = (len - t) * (0.25 + rnd() * 0.2);
+      for (const side of [-1, 1]) if (rnd() < 0.8) needle(bx, by, ang + side * (Math.PI / 3), bl, w * 0.8, 0.5);
+    }
+  }
+
+  const data = new Uint8Array(N * N * 4);
+  const pack = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 255);
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      // Nearest facet: its own grid cell and the eight round it, wrapped.
+      let best = Infinity;
+      let cell = cells[0];
+      const gx0 = Math.floor(x / CELL);
+      const gy0 = Math.floor(y / CELL);
+      for (let j = -1; j <= 1; j++) {
+        for (let i = -1; i <= 1; i++) {
+          const c = cells[(((gy0 + j) % G) + G) % G * G + ((((gx0 + i) % G) + G) % G)];
+          const ddx = Math.abs(x + 0.5 - c.x);
+          const ddy = Math.abs(y + 0.5 - c.y);
+          const d = Math.min(ddx, N - ddx) ** 2 + Math.min(ddy, N - ddy) ** 2;
+          if (d < best) {
+            best = d;
+            cell = c;
+          }
+        }
+      }
+      const o = y * N + x;
+      const h = H[o];
+      // The needles' slope (Sobel-ish, wrapped), their normal over the plate's.
+      const gx = (H[y * N + wrap(x + 1)] - H[y * N + wrap(x - 1)]) * 0.5;
+      const gy = (H[wrap(y + 1) * N + x] - H[wrap(y - 1) * N + x]) * 0.5;
+      let nx = cell.nx * (1 - h) - gx * 1.6;
+      let ny = cell.ny * (1 - h) - gy * 1.6;
+      const len = Math.hypot(nx, ny);
+      if (len > 0.9) {
+        nx *= 0.9 / len;
+        ny *= 0.9 / len;
+      }
+      const cloud = fbm(x, y);
+      const grain = grainA(x, y) * 0.6 + grainB(x, y) * 0.4;
+      data[o * 4] = pack(nx * 0.5 + 0.5);
+      data[o * 4 + 1] = pack(ny * 0.5 + 0.5);
+      // Height/density: the cloud, raised along the needles.
+      data[o * 4 + 2] = pack(0.15 + cloud * 0.6 + h * 0.4);
+      // The second density (rough surfaces): granular — the plates and the grain.
+      data[o * 4 + 3] = pack(0.2 + cell.d * 0.35 + grain * 0.35 + h * 0.3);
+    }
+  }
+  const t = new THREE.DataTexture(data, N, N, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.needsUpdate = true;
+  return t;
+}
+
 // ---- The shader patch ----------------------------------------------------------
 
 const RAIN_VERTEX_PARS = /* glsl */ `
 varying vec3 vRainWP;
 varying vec2 vRainUv;
 varying float vRainObjX;
+varying vec3 vFrostObjN;
 `;
 
 const RAIN_VERTEX = /* glsl */ `
@@ -221,6 +529,9 @@ const RAIN_VERTEX = /* glsl */ `
   // game's inch-valued, Z-up vertex data under a root node that carries the
   // metre/axis conversion (scripts/glb-source-space.mjs), so this IS it.
   vRainObjX = position.x;
+  // input_1: the object-space normal, raw (the frost favours faces whose
+  // Source Z points up in the model).
+  vFrostObjN = normal;
 }
 `;
 
@@ -243,6 +554,22 @@ float rainPhase;
 // The specular normal (_17115) and the droplet wrap (_13694).
 vec3 rainSpecN;
 float rainDropWrap;
+
+uniform sampler2D uFrostTex;
+uniform float uFrostAmount, uFrostGlaze;
+varying vec3 vFrostObjN;
+// Set in main(), read by the lighting: the frost amount (_13876), its light
+// through it (_10451), the raw AO it was built with, and whether the lamp
+// being added is a sun (only the sun scatters through the frost).
+float frostAmt;
+float frostSss;
+float frostAo;
+float frostSun;
+
+// The sheet's 37° frame (csgo_weapon.slang 1405-1406): UVs go in turned one
+// way (GLSL's v * M), the crystal normal comes out turned back (M * n).
+vec2 frostRot( vec2 v ) { return vec2( 0.798636 * v.x - 0.601815 * v.y, 0.601815 * v.x + 0.798636 * v.y ); }
+vec2 frostRotBack( vec2 n ) { return vec2( 0.798636 * n.x + 0.601815 * n.y, - 0.601815 * n.x + 0.798636 * n.y ); }
 
 /** A +u/+v tangent frame from screen derivatives (see the module header). */
 mat3 rainFrame( vec3 eyePos, vec3 N, vec2 uv ) {
@@ -302,7 +629,22 @@ void RE_Direct_Rain( const in IncidentLight directLight, const in vec3 geometryP
         * saturate( mix( dot( geometryNormal + 10.0 * ( rainSpecN - geometryNormal ), L ), 1.0, w ) ),
       w );
   }
-  reflectedLight.directDiffuse += diffNL * directLight.color * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - F );
+  vec3 diffTerm = vec3( diffNL );
+  // THE FROST'S LIGHT (csgo_weapon.slang 2236-2241), the sun only: a wrap
+  // 0.2 past the terminator, the part beyond plain N.L tinted (0.5, 0.75, 1),
+  // shaped 30% by a Henyey-Greenstein lobe (g = 0.6, so 0.64 / (1.36 +
+  // 1.2 V.L)^1.5 — strongest with the sun behind the frost) times the game's
+  // cubic in N.L; it stands in for N.L by the frost's scattering amount.
+  if ( frostSun > 0.5 && frostSss > 0.0 ) {
+    float sNL = dot( geometryNormal, L );
+    float nl = saturate( sNL );
+    float wrapNL = saturate( ( sNL + 0.2 ) * 0.8333333 ) * 0.8333333;
+    float phase = 0.64 * pow( 1.36 + 1.2 * dot( geometryViewDir, L ), -1.5 )
+      * ( 1.3268 + nl * ( 2.138 + nl * ( 1.6777 + nl * ( -0.3617 ) ) ) );
+    vec3 through = ( vec3( min( wrapNL, nl ) ) + vec3( 0.5, 0.75, 1.0 ) * max( wrapNL - nl, 0.0 ) ) * mix( 1.0, phase, 0.3 );
+    diffTerm += frostSss * ( through - vec3( nl ) );
+  }
+  reflectedLight.directDiffuse += diffTerm * directLight.color * BRDF_Lambert( material.diffuseContribution ) * ( 1.0 - F );
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Rain
@@ -391,6 +733,131 @@ if ( uRainWet > 0.0 ) {
 }
 `;
 
+/**
+ * After the rain's material: THE FROST (csgo_weapon.slang 1336-1491), the
+ * steady state — frostCur = frostMax = uFrostAmount, no melt water, no heat
+ * source — so the receding branch, the wet film and the heat ring are all
+ * zero and left out. Every reference to a material texture's UV in here is
+ * refracted by REFRACTED_UVS like the rest of main(): `vMapUv` below IS the
+ * droplet-refracted UV the game reads the colour map at (_23261).
+ */
+const FROST_MATERIAL = /* glsl */ `
+frostAmt = 0.0;
+frostSss = 0.0;
+frostAo = 1.0;
+frostSun = 0.0;
+// A uniform branch, so the derivatives below stay defined.
+if ( uFrostAmount > 0.0 ) {
+  #ifdef USE_AOMAP
+    frostAo = texture2D( aoMap, vAoMapUv ).r;
+  #endif
+  // UV0 through the droplet (_23261), and the position in Source inches —
+  // only its derivatives are read, so view space serves (_9737).
+  vec2 fUv = vRainUv + rainOfs;
+  vec3 fP = - vViewPosition * 39.37007874;
+  vec3 fPdx = dFdx( fP );
+  vec3 fPdy = dFdy( fP );
+  vec2 fUdx = dFdx( fUv );
+  vec2 fUdy = dFdy( fUv );
+  vec3 fV = isOrthographic ? vec3( 0.0, 0.0, 1.0 ) : normalize( vViewPosition );
+  vec3 Nv = nonPerturbedNormal;
+  // The normal so far: the map's, with the rain's droplet in it (_14786).
+  vec3 Nm = normal;
+  float rough2 = roughnessFactor;
+  float rh = saturate( max( ( rough2 - 0.75 ) * 4.0, 0.0 ) );
+  // UVs per inch, and the sheet's scale: a whole power of two of UV0 that
+  // puts one tile on about 4 inches (_12353, _12407).
+  float uvPerUnit = sqrt( abs( fUdx.x * fUdy.y - fUdx.y * fUdy.x ) / max( length( cross( fPdx, fPdy ) ), 1e-8 ) );
+  float fScale = exp2( floor( log2( 0.25 / max( uvPerUnit, 1e-6 ) ) + 0.5 ) );
+  float k8 = fScale * 0.125;
+  float lo = textureGrad( uFrostTex, fUv * k8 + vec2( 0.37 ), fUdx * k8, fUdy * k8 ).z;
+  float cur = uFrostAmount;
+  float fmax = uFrostAmount;
+  float glaze = uFrostGlaze;
+  float gradK = fScale * exp2( -0.25 );
+  mat3 ftbn = rainFrame( - vViewPosition, Nv, vRainUv );
+  // A hundredth of an inch of parallax, in UV.
+  vec2 par = vec2( dot( fV, ftbn[ 0 ] ), dot( fV, ftbn[ 1 ] ) ) / max( dot( fV, Nv ), 0.25 ) * ( -0.01 * uvPerUnit );
+  vec4 f = textureGrad( uFrostTex, frostRot( ( fUv + par ) * fScale ), frostRot( fUdx * gradK ), frostRot( fUdy * gradK ) );
+  vec2 fN = frostRotBack( f.xy * 2.0 - 1.0 );
+  // Where frost takes (_10634 .. _12274).
+  float ao = frostAo;
+  float dev = saturate( length( Nm - Nv ) );
+  float aoFlat = ao * ao * ( 1.0 - dev );
+  float base = saturate( mix( 1.0, dev, 0.4 ) * pow( ao, 16.0 ) * mix( 1.0, saturate( normalize( vFrostObjN ).z ), 0.2 ) + 0.2 );
+  float s = mix( saturate( mix( base, base * f.z, 0.6 ) + ( lo - 0.5 ) * 0.3 ),
+                 saturate( base * mix( 1.0, lo, 0.2 ) * mix( 0.7, 1.0, aoFlat ) ), rh ) - 1.0;
+  float tNow = s + cur * 0.46;
+  float tMax = s + fmax * 0.46;
+  float cov = saturate( tNow * mix( 8.0, 2.5, rh ) );
+  cov = mix( cov, max( cov, saturate( tMax * 2.5 ) ), rh );
+  float solid = saturate( tNow * 2.5 );
+  // CONTRAST (_6721): the colour map's luminance here against a blur of it —
+  // two mips up, and no sharper than the 64-texel level.
+  float contrast = mix( 0.8, 1.0, metalnessFactor ) * 0.5;
+  #ifdef USE_MAP
+  {
+    vec2 cSize = vec2( textureSize( map, 0 ) );
+    vec2 mUdx = dFdx( vMapUv );
+    vec2 mUdy = dFdy( vMapUv );
+    float cLod = log2( max( max( length( mUdx * cSize ), length( mUdy * cSize ) ), 1e-6 ) );
+    const vec3 LUM = vec3( 0.2125, 0.7154, 0.0721 );
+    float lumBlur = dot( textureLod( map, vMapUv, max( log2( max( cSize.x, cSize.y ) * 0.015625 ), cLod + 2.0 ) ).rgb, LUM );
+    float lumHere = dot( textureLod( map, vMapUv, cLod ).rgb, LUM );
+    contrast += 1.8 * saturate( abs( lumBlur - lumHere ) / max( lumBlur, 0.001 ) * 2.0 );
+  }
+  #endif
+  float dense = cov * contrast;
+  // How much frost (_13876); melt = 0 in the steady state.
+  float frost = saturate( cov
+    * mix( mix( 0.02, 0.0, rh ), 1.0, max( solid * solid, mix( saturate( length( fN ) * 3.0 ), f.w, rh ) ) )
+    * mix( 0.3, 2.7 * mix( 0.5, 1.0, aoFlat ), rh )
+    * ( 0.75 + pow( 1.0 - saturate( dot( Nm, fV ) ), 3.0 ) )
+    * mix( 1.0, saturate( f.w * 0.5 + 0.5 ), rh )
+    * contrast
+    * mix( 1.0, 0.35, glaze * ( 1.0 - rh ) ) );
+  // Its thickness, in inches, bumps the normal (the surface gradient, _24600).
+  float fh = frost * mix( 0.01, 0.05, rh );
+  vec3 fR2 = cross( fPdy, Nm );
+  float fDet = dot( fPdx, fR2 );
+  vec3 Nb = normalize( Nm * abs( fDet ) - ( fR2 * dFdx( fh ) + cross( Nm, fPdx ) * dFdy( fh ) ) * sign( fDet ) );
+  // The crystals tilt it, as far as the frost is dense (_17117).
+  vec3 ft = normalize( vec3( fN, 1.0 ) );
+  normal = normalize( mix( Nb, normalize( ftbn[ 0 ] * ft.x + ftbn[ 1 ] * ft.y + Nb * ft.z ), dense * ( 1.0 - rh * 0.9 ) ) );
+  roughnessFactor = mix( rough2, mix( 0.4, 0.12, glaze ), dense * mix( 0.5, 1.0, solid ) );
+  frostAmt = frost;
+  frostSss = max( 0.0, frost * solid * 0.5 );
+  // The specular normal is the frosted one, unless the rain set its own
+  // (_17892: the rain's wins).
+  if ( uRainWet <= 0.0 ) rainSpecN = normal;
+}
+`;
+
+/** After the material's colours are split (lights_physical_fragment): the
+ *  frost's albedo and F0 (_16308, _17116). */
+const FROST_SURFACE = /* glsl */ `
+if ( frostAmt > 0.0 ) {
+  material.diffuseContribution = mix( material.diffuseContribution, vec3( 0.8, 0.86, 0.92 ), frostAmt );
+  // F0 toward 0.02: the direct light's, and both halves three's IBL mixes by
+  // metalness (the dielectric F0, and the metal's, which is diffuseColor).
+  float fF0 = frostAmt * 0.6;
+  material.specularColorBlended = mix( material.specularColorBlended, vec3( 0.02 ), fF0 );
+  material.specularColor = mix( material.specularColor, vec3( 0.02 ), fF0 );
+  material.diffuseColor = mix( material.diffuseColor, vec3( 0.02 ), fF0 );
+}
+`;
+
+/** After the AO: the ambient in the frost's crevices goes blue (_9982). The
+ *  game's ambient irradiance is three's indirect diffuse over the albedo. */
+const FROST_AMBIENT = /* glsl */ `
+if ( frostSss > 0.0 ) {
+  vec3 fAlb = max( material.diffuseContribution, vec3( 1e-4 ) );
+  vec3 amb = reflectedLight.indirectDiffuse / fAlb;
+  vec3 cold = mix( pow( max( amb, vec3( 0.0 ) ), vec3( 1.4, 0.6, 0.45 ) ), amb, saturate( frostAo * 0.75 ) );
+  reflectedLight.indirectDiffuse = mix( amb, cold, frostSss ) * fAlb;
+}
+`;
+
 /** Every material texture's UV varying: sampled through the droplet. */
 const REFRACTED_UVS = /\bv(Map|AlphaMap|RoughnessMap|MetalnessMap|NormalMap|AoMap|EmissiveMap)Uv\b/g;
 /** The chunks that read material textures — expanded so their UVs can be
@@ -413,12 +880,12 @@ function expand(THREE: Three, src: string, chunk: string, edit: (s: string) => s
 }
 
 /**
- * Patch a compiled-to-be shader with rain. Called from a wet twin's
- * onBeforeCompile AFTER whatever the original material patches (paint SFX), so
- * the SFX mask is refracted too — in the game it is a channel of the same
- * rough/metal texture.
+ * Patch a compiled-to-be shader with the weather: rain, then frost, each
+ * switched by its own uniform. Called from a weather twin's onBeforeCompile
+ * AFTER whatever the original material patches (paint SFX), so the SFX mask is
+ * refracted too — in the game it is a channel of the same rough/metal texture.
  */
-export function patchRain(THREE: Three, shader: ThreeNS.WebGLProgramParametersWithUniforms, uniforms: RainUniforms) {
+export function patchWeather(THREE: Three, shader: ThreeNS.WebGLProgramParametersWithUniforms, uniforms: WeatherUniforms) {
   Object.assign(shader.uniforms, uniforms);
   shader.vertexShader = shader.vertexShader
     .replace("#include <common>", `#include <common>\n${RAIN_VERTEX_PARS}`)
@@ -429,15 +896,26 @@ export function patchRain(THREE: Three, shader: ThreeNS.WebGLProgramParametersWi
     .replace("#include <lights_physical_pars_fragment>", `#include <lights_physical_pars_fragment>\n${RAIN_LIGHTING}`)
     .replace("#include <map_fragment>", `${RAIN_BEGIN}\n#include <map_fragment>`)
     // After the normal map AND anything a patch added behind it (paint SFX's
-    // flakes), before clearcoat and the albedo effects that follow.
-    .replace("#include <clearcoat_normal_fragment_begin>", `${RAIN_MATERIAL}\n#include <clearcoat_normal_fragment_begin>`)
-    .replace("#include <lights_fragment_end>", `#include <lights_fragment_end>\n${RAIN_GLINT}`);
+    // flakes), before clearcoat and the albedo effects that follow. The frost
+    // reads what the rain left, as in the game.
+    .replace("#include <clearcoat_normal_fragment_begin>", `${RAIN_MATERIAL}\n${FROST_MATERIAL}\n#include <clearcoat_normal_fragment_begin>`)
+    .replace("#include <lights_physical_fragment>", `#include <lights_physical_fragment>\n${FROST_SURFACE}`)
+    .replace("#include <lights_fragment_end>", `#include <lights_fragment_end>\n${RAIN_GLINT}`)
+    // Before the expansion below, so it lands after the AO's own text.
+    .replace("#include <aomap_fragment>", `#include <aomap_fragment>\n${FROST_AMBIENT}`);
   for (const c of TEXTURE_CHUNKS) fs = expand(THREE, fs, c);
   // The environment's BRDF and reflection take the specular normal; its
-  // irradiance keeps the diffuse one (the game's ambient uses N).
-  fs = expand(THREE, fs, "lights_fragment_begin", (s) =>
-    s.replace("float dotNVms = saturate( dot( geometryNormal, geometryViewDir ) );", "float dotNVms = saturate( dot( rainSpecN, geometryViewDir ) );"),
-  );
+  // irradiance keeps the diffuse one (the game's ambient uses N). The sun
+  // lamps (three's directional ones, and sun lights where it has them) are
+  // marked for the frost's light through it.
+  const SUN = "#if ( NUM_SUN_LIGHTS > 0 ) && defined( RE_Direct )";
+  const DIR = "#if ( NUM_DIR_LIGHTS > 0 ) && defined( RE_Direct )";
+  const RECT = "#if ( NUM_RECT_AREA_LIGHTS > 0 ) && defined( RE_Direct_RectArea )";
+  fs = expand(THREE, fs, "lights_fragment_begin", (s) => {
+    s = s.replace("float dotNVms = saturate( dot( geometryNormal, geometryViewDir ) );", "float dotNVms = saturate( dot( rainSpecN, geometryViewDir ) );");
+    const first = s.includes(SUN) && (!s.includes(DIR) || s.indexOf(SUN) < s.indexOf(DIR)) ? SUN : DIR;
+    return s.replace(first, `frostSun = 1.0;\n${first}`).replace(RECT, `frostSun = 0.0;\n${RECT}`);
+  });
   fs = expand(THREE, fs, "lights_fragment_maps", (s) =>
     s.replace("getIBLRadiance( geometryViewDir, geometryNormal, material.roughness )", "getIBLRadiance( geometryViewDir, rainSpecN, material.roughness )"),
   );
@@ -452,10 +930,11 @@ export function patchRain(THREE: Three, shader: ThreeNS.WebGLProgramParametersWi
 type Mat = ThreeNS.MeshStandardMaterial;
 
 export interface WeaponWeather {
-  readonly uniforms: RainUniforms;
-  /** Wet twins on (rain) or the originals back (dry). */
-  setRain(on: boolean): void;
-  readonly raining: boolean;
+  readonly uniforms: WeatherUniforms;
+  /** Weather twins on (rain, frost or both — their uniforms say which) or the
+   *  originals back (clear weather). */
+  setActive(on: boolean): void;
+  readonly active: boolean;
   /** Re-copy every twin from its original, after the original changed (a
    *  re-composite re-points its maps, paint SFX re-patches it). */
   sync(): void;
@@ -465,16 +944,21 @@ export interface WeaponWeather {
 }
 
 /**
- * Rain for one viewer's weapon. `meshes` is asked every time rain turns on or
- * the twins are re-synced, so it can follow a material swap.
+ * Weather for one viewer's weapon. `meshes` is asked every time the weather
+ * turns on or the twins are re-synced, so it can follow a material swap.
  */
 export function createWeaponWeather(THREE: Three, meshes: () => ThreeNS.Mesh[]): WeaponWeather {
-  const uniforms = createRainUniforms(THREE);
-  /** original -> its wet twin. */
+  const uniforms: WeatherUniforms = {
+    ...createRainUniforms(THREE),
+    uFrostAmount: { value: 0 },
+    uFrostGlaze: { value: FROST_DEFAULTS.glaze },
+    uFrostTex: { value: null },
+  };
+  /** original -> its weather twin. */
   const twins = new Map<Mat, Mat>();
   /** Every twin, so one is never twinned again. */
   const isTwin = new WeakSet<ThreeNS.Material>();
-  let raining = false;
+  let active = false;
 
   const isRainable = (m: ThreeNS.Material | null | undefined): m is Mat =>
     !!m && (m as Mat).isMeshStandardMaterial === true && !isTwin.has(m);
@@ -495,13 +979,13 @@ export function createWeaponWeather(THREE: Three, meshes: () => ThreeNS.Mesh[]):
     twin.userData = ud;
     twin.name = orig.name;
     // The original's own patch first (paint SFX reads its uniforms off its own
-    // closure), then the rain over it. Read at compile time, so a re-patched
-    // original is picked up by the next compile.
+    // closure), then the weather over it. Read at compile time, so a
+    // re-patched original is picked up by the next compile.
     twin.onBeforeCompile = (shader, renderer) => {
       orig.onBeforeCompile.call(twin, shader, renderer);
-      patchRain(THREE, shader, uniforms);
+      patchWeather(THREE, shader, uniforms);
     };
-    twin.customProgramCacheKey = () => `${orig.customProgramCacheKey()}|rain1`;
+    twin.customProgramCacheKey = () => `${orig.customProgramCacheKey()}|weather2`;
     twin.needsUpdate = true;
   };
 
@@ -532,12 +1016,12 @@ export function createWeaponWeather(THREE: Three, meshes: () => ThreeNS.Mesh[]):
 
   return {
     uniforms,
-    get raining() {
-      return raining;
+    get active() {
+      return active;
     },
-    setRain(on) {
-      if (on === raining) return;
-      raining = on;
+    setActive(on) {
+      if (on === active) return;
+      active = on;
       if (on) remap((m) => (isRainable(m) ? twinOf(m) : m));
       else remap(originalOf);
     },
@@ -545,7 +1029,7 @@ export function createWeaponWeather(THREE: Three, meshes: () => ThreeNS.Mesh[]):
       for (const [o, t] of twins) copyInto(t, o);
       // A mesh that has been handed a NEW original since (a material swap)
       // gets a twin of that one.
-      if (raining) remap((m) => (isRainable(m) ? twinOf(m) : m));
+      if (active) remap((m) => (isRainable(m) ? twinOf(m) : m));
     },
     tick(dt, rate) {
       // Wrapped well inside float precision: fract() of a timer that has run
@@ -554,8 +1038,8 @@ export function createWeaponWeather(THREE: Three, meshes: () => ThreeNS.Mesh[]):
       uniforms.uRainTimer.value = (uniforms.uRainTimer.value + dt * rate) % 1000;
     },
     dispose() {
-      if (raining) remap(originalOf);
-      raining = false;
+      if (active) remap(originalOf);
+      active = false;
       for (const t of twins.values()) t.dispose();
       twins.clear();
     },

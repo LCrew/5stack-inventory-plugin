@@ -200,9 +200,13 @@ const sceneryIs3d = computed(() => {
   void choicesVersion.value;
   return !!viewerEnvironment(choiceValue("env")).vanity;
 });
+const WINTER_HAZE = "linear-gradient(180deg, #6f7c88 0%, #9ba6af 42%, #9fa6ac 60%, #777e85 100%)";
 const backdropStyle = computed(() => {
   void choicesVersion.value;
   const env = viewerEnvironment(choiceValue("env"));
+  // The winter haze (Cobblestone with no scene yet): the cold plate's own
+  // stops, so the pane does not jump from the warm haze when the canvas paints.
+  if (env.daylight === "winter") return { background: WINTER_HAZE };
   if (env.daylight) return { background: DAYLIGHT_HAZE };
   if (env.backdrop) return { background: `center / cover no-repeat url("${env.backdrop.image}")` };
   return null;
