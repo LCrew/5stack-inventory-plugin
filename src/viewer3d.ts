@@ -391,8 +391,8 @@ interface SharedGL {
   env?: Promise<import("three").Texture>;
   /** The same, once it has resolved: a live rig switch applies it synchronously. */
   envReady?: import("three").Texture;
-  /** The daylight rig's sky and backdrop — built on first use, see getDaylight. */
-  daylight?: { env: import("three").Texture; plate: import("three").Texture };
+  /** The daylight rigs' skies and backdrops, by tone — built on first use, see getDaylight. */
+  daylight?: Partial<Record<DaylightTone, { env: import("three").Texture; plate: import("three").Texture }>>;
   /** Reflections built from a backdrop photograph, by its URL — see getBackdropEnv. */
   backdropEnvs?: Map<string, import("three").Texture>;
 }
@@ -413,9 +413,12 @@ const BASE_EXPOSURE = 0.75;
  * gradient with a soft bright patch where an overcast sun would be, prefiltered
  * once per context like the HDRI.
  */
-function getDaylight(THREE: ThreeBundle["THREE"], renderer: import("three").WebGLRenderer) {
+type DaylightTone = "day" | "winter";
+const daylightTone = (d: ViewerEnvironment["daylight"]): DaylightTone => (d === "winter" ? "winter" : "day");
+function getDaylight(THREE: ThreeBundle["THREE"], renderer: import("three").WebGLRenderer, tone: DaylightTone = "day") {
   const gl = sharedGL;
-  if (gl?.daylight && gl.renderer === renderer) return gl.daylight;
+  const have = gl && gl.renderer === renderer ? gl.daylight?.[tone] : undefined;
+  if (have) return have;
   const paint = (w: number, h: number, stops: [number, string][], glow?: { x: number; y: number; r: number; a: number }) => {
     const c = document.createElement("canvas");
     c.width = w;
@@ -437,17 +440,32 @@ function getDaylight(THREE: ThreeBundle["THREE"], renderer: import("three").WebG
     return t;
   };
   // Equirect: top row is the zenith, the middle row the horizon.
+  //
+  // WINTER (LCrew fork, the Cobblestone preset's stand-in): the same overcast
+  // sky gone cold — a paler, bluer dome, a white horizon, and snow below
+  // instead of warm ground, so metal mirrors a snowfield; the sun a dimmer
+  // patch behind thicker cloud. The haze behind it is the same shape in cool
+  // greys. Authored the same ~12% under, for the same 1.25 exposure.
+  const winter = tone === "winter";
   const sky = paint(
     512,
     256,
-    [
-      [0, "#97a8b9"],
-      [0.32, "#bcc7d0"],
-      [0.49, "#e6e8e7"],
-      [0.52, "#b3ada2"],
-      [1, "#6a655d"],
-    ],
-    { x: 0.62, y: 0.3, r: 0.16, a: 0.85 },
+    winter
+      ? [
+          [0, "#9aabbf"],
+          [0.32, "#c2ccd7"],
+          [0.49, "#e9eef2"],
+          [0.52, "#cdd3d9"],
+          [1, "#8c949c"],
+        ]
+      : [
+          [0, "#97a8b9"],
+          [0.32, "#bcc7d0"],
+          [0.49, "#e6e8e7"],
+          [0.52, "#b3ada2"],
+          [1, "#6a655d"],
+        ],
+    winter ? { x: 0.62, y: 0.32, r: 0.2, a: 0.5 } : { x: 0.62, y: 0.3, r: 0.16, a: 0.85 },
   );
   sky.mapping = THREE.EquirectangularReflectionMapping;
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -459,14 +477,25 @@ function getDaylight(THREE: ThreeBundle["THREE"], renderer: import("three").WebG
   // ground below.
   // Authored ~12% under the target: it is drawn through the daylight rig's
   // 1.25 exposure, and measured on screen it then lands on the game's haze.
-  const plate = paint(1024, 576, [
-    [0, "#70797f"],
-    [0.42, "#959ca0"],
-    [0.6, "#929390"],
-    [1, "#6f6b64"],
-  ]);
+  const plate = paint(
+    1024,
+    576,
+    winter
+      ? [
+          [0, "#6c7883"],
+          [0.42, "#97a2ab"],
+          [0.6, "#9ba2a8"],
+          [1, "#737a81"],
+        ]
+      : [
+          [0, "#70797f"],
+          [0.42, "#959ca0"],
+          [0.6, "#929390"],
+          [1, "#6f6b64"],
+        ],
+  );
   const daylight = { env, plate };
-  if (gl && gl.renderer === renderer) gl.daylight = daylight;
+  if (gl && gl.renderer === renderer) (gl.daylight ??= {})[tone] = daylight;
   return daylight;
 }
 
@@ -4262,7 +4291,7 @@ async function buildViewer(
   // The daylight rig lights by its own painted sky (getDaylight), and sets its
   // own exposure — read by drawFrame, since the renderer is shared and every
   // other viewer on the page has a say in it too.
-  if (rig.daylight) scene.environment = getDaylight(THREE, renderer).env;
+  if (rig.daylight) scene.environment = getDaylight(THREE, renderer, daylightTone(rig.daylight)).env;
   // A photographed scene is AWAITED here, before anything draws: otherwise the
   // first frames reflect the studio sunset and swap to the scene a beat later,
   // and a card baked under such a rig could catch the wrong one. One small image
@@ -14749,7 +14778,7 @@ async function buildViewer(
   }
   // The daylight haze stands behind live viewers only — a card is transparent
   // over the grid's own background, whatever lit it.
-  if (rig.daylight && !opts?.still) setBackdrop(getDaylight(THREE, renderer).plate, true);
+  if (rig.daylight && !opts?.still) setBackdrop(getDaylight(THREE, renderer, daylightTone(rig.daylight)).plate, true);
   /**
    * A PHOTOGRAPHED scene: fetched (it ships with the bundle, so it is one cached
    * request), then made both the reflections and — live only — the backdrop.
@@ -15008,7 +15037,7 @@ async function buildViewer(
       setBackdrop(null, false);
       applyPhotoBackdrop(next);
     } else if (next.daylight) {
-      const day = getDaylight(THREE, renderer);
+      const day = getDaylight(THREE, renderer, daylightTone(next.daylight));
       scene.environment = day.env;
       setBackdrop(day.plate, true);
     } else {

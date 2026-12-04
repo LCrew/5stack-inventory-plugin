@@ -217,14 +217,15 @@ async function loadVanity(
   // The fog colour is LIT by nothing in our renderer, while the game's is lit
   // by the night: scaled to sit where the moonlit haze does in the game's own
   // backdrop (src/assets/backdrops/ancient-night.jpg).
-  const fogColor = fogBase.clone().multiplyScalar(SCENE_TUNE.fog);
+  const tune = sceneTune(map);
+  const fogColor = fogBase.clone().multiplyScalar(tune.fog);
   const scene = new THREE.Scene();
   scene.fog = new THREE.Fog(fogColor, num(fogE ?? ({} as Entity), "fogstart", 1) * INCH, num(fogE ?? ({} as Entity), "fogend", 500) * INCH);
   const fogMax = fogE ? num(fogE, "fogmaxopacity", 1) : 1;
   const fogExp = fogE ? num(fogE, "fogfalloffexponent", 1) : 1;
   // Where there is no geometry: the sky, which the export does not carry
   // (env_sky's sky_rain_night_01 is a cube this toolchain cannot decode).
-  const sky = fogBase.clone().multiplyScalar(SCENE_TUNE.sky);
+  const sky = fogBase.clone().multiplyScalar(tune.sky);
 
   // ---- Lights, from the entity lump -----------------------------------------------
   // The export carries the sun only (KHR_lights_punctual, which scene-lite
@@ -239,13 +240,13 @@ async function loadVanity(
   const sun = ents.find((e) => e.classname === "light_environment");
   if (sun) {
     const dir = forwardOf(THREE, sun.angles);
-    const l = new THREE.DirectionalLight(srgb(vec(sun, "color")), num(sun, "brightness", 1) * SCENE_TUNE.sun);
+    const l = new THREE.DirectionalLight(srgb(vec(sun, "color")), num(sun, "brightness", 1) * tune.sun);
     l.position.copy(marker).addScaledVector(dir, -40);
     l.target.position.copy(marker);
     lights.add(l, l.target);
   }
-  // The night sky's own colour from above, dark wet ground below.
-  lights.add(new THREE.HemisphereLight(fogBase.clone(), new THREE.Color(0.03, 0.03, 0.035), SCENE_TUNE.hemi));
+  // The sky's own colour from above (Ancient: the night's), the ground's below.
+  lights.add(new THREE.HemisphereLight(fogBase.clone(), new THREE.Color(...tune.ground), tune.hemi));
   // The game's item lights (`[PR#]light_item*`) are swapped per preview slot;
   // only the weapon slot's own pair is the weapon's. Everything else within
   // reach of the view, nearest first, capped — three pays per light per pixel.
@@ -255,18 +256,18 @@ async function loadVanity(
     .map((e) => ({ e, at: fromSource(THREE, vec(e, "origin")!) }))
     .filter(({ at }) => at.distanceTo(marker) < 30)
     .sort((a, b) => a.at.distanceTo(marker) - b.at.distanceTo(marker))
-    .slice(0, SCENE_TUNE.maxLamps);
+    .slice(0, tune.maxLamps);
   for (const { e, at } of lamps) {
     const lumens = num(e, "brightness_lumens", 300);
     const range = num(e, "range", 512) * INCH;
     const colour = srgb(vec(e, "color"));
     if (e.classname === "light_omni2") {
-      const l = new THREE.PointLight(colour, (lumens / (4 * Math.PI)) * SCENE_TUNE.lamp, range, 2);
+      const l = new THREE.PointLight(colour, (lumens / (4 * Math.PI)) * tune.lamp, range, 2);
       l.position.copy(at);
       lights.add(l);
     } else {
       // A rect or barn light faces its forward axis: a wide spot.
-      const l = new THREE.SpotLight(colour, (lumens / Math.PI) * SCENE_TUNE.lamp, range, Math.PI / 2.6, 0.7, 2);
+      const l = new THREE.SpotLight(colour, (lumens / Math.PI) * tune.lamp, range, Math.PI / 2.6, 0.7, 2);
       l.position.copy(at);
       l.target.position.copy(at).add(forwardOf(THREE, e.angles));
       lights.add(l, l.target);
@@ -292,7 +293,7 @@ async function loadVanity(
           t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
         }
       }
-      if (mat.emissiveMap) mat.emissiveIntensity = SCENE_TUNE.emissive;
+      if (mat.emissiveMap) mat.emissiveIntensity = tune.emissive;
       // CS2's fog: a falloff exponent and a ceiling (fogmaxopacity) on
       // three's linear ramp.
       mat.onBeforeCompile = (shader) => {
@@ -337,7 +338,7 @@ async function loadVanity(
   // The scene's own wet stone reflects the same probe (captured before it
   // had one, so it reflects the scene once — enough for a sheen).
   scene.environment = env;
-  scene.environmentIntensity = SCENE_TUNE.envSelf;
+  scene.environmentIntensity = tune.envSelf;
   // ...which is a new set of programs: compiled now, not on the first frame.
   await renderer.compileAsync(scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
 
@@ -424,6 +425,9 @@ function readFrost(ents: Entity[]): SceneFrost | null {
  * (src/assets/backdrops/ancient-night.jpg) under the preset's exposure. The
  * game's lightmaps (bounce, the lamps' baked contribution) are not in the
  * export, so these stand in for them; they are not the entities' raw numbers.
+ *
+ * Ancient (night)'s — and every map's that has no entry in MAP_TUNES, so a
+ * scene that is not dialled in yet (the Warehouse) looks as it always did.
  */
 export const SCENE_TUNE = {
   /** The fog colour as lit. */
@@ -434,6 +438,8 @@ export const SCENE_TUNE = {
   sun: 1.6,
   /** Hemisphere fill in the sky's colour (the baked bounce). */
   hemi: 6,
+  /** The hemisphere's ground colour, linear: dark wet stone. */
+  ground: [0.03, 0.03, 0.035] as [number, number, number],
   /** Lumens → candela, scaled. */
   lamp: 0.25,
   emissive: 2.5,
@@ -445,6 +451,31 @@ export const SCENE_TUNE = {
    *  the `sceneblur` knob scales it. */
   blur: 0.01,
 };
+
+export type SceneTune = typeof SCENE_TUNE;
+
+/**
+ * Per map, over SCENE_TUNE, where a scene must differ: matched against the
+ * map's resolved name (a pattern preset's, `*cbble*vanity`, is only known once
+ * the mount's index says it). `blur` is per viewer and stays SCENE_TUNE's.
+ */
+const MAP_TUNES: { match: RegExp; tune: Partial<Omit<SceneTune, "blur">> }[] = [
+  {
+    // COBBLESTONE (winter): daylight on snow, not a moonlit night. The fog is
+    // a lit haze and the sky behind it bright, so neither is darkened the way
+    // Ancient's night is; the bounce comes up off snow, so the hemisphere's
+    // ground is pale and its sky fill gentler. A FIRST GUESS — no viewer cut
+    // of the scene exists yet to dial it against.
+    match: /cbble|cobble/i,
+    tune: { fog: 0.9, sky: 1, hemi: 2.5, ground: [0.45, 0.48, 0.52] },
+  },
+];
+
+/** The tuning a map's scene is built with. */
+export function sceneTune(map: string): SceneTune {
+  const extra = MAP_TUNES.find((t) => t.match.test(map))?.tune;
+  return extra ? { ...SCENE_TUNE, ...extra } : SCENE_TUNE;
+}
 
 // ---- Per viewer: the perspective pass and the screen quad --------------------------
 
