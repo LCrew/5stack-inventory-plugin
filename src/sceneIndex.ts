@@ -1,0 +1,50 @@
+// Which 3D scenes this mount has, and the exact name of one asked for by
+// pattern.
+//
+// The vanity-scenes extraction step writes models/scenes/index.json: every
+// scene that has a viewer's cut (scripts/scene-lite.mjs). A preset may name its
+// map by an fnmatch-style pattern (`*cbble*vanity`) because some vanity
+// packages' names are only known on the install that exported them — the
+// Cobblestone scene's is in no file this repo tracks. Plain names pass through
+// untouched, so a mount that predates the index still shows them.
+import { getAssetOrigin, withAssetVersion } from "./api";
+
+export interface SceneIndexEntry {
+  map: string;
+  view: string;
+  bytes: number;
+}
+
+let index: Promise<SceneIndexEntry[]> | null = null;
+
+/** The mount's scene list; empty when the step has not written one. */
+export function sceneIndex(): Promise<SceneIndexEntry[]> {
+  index ??= fetch(withAssetVersion(`${getAssetOrigin()}/models/scenes/index.json`))
+    .then((r) => (r.ok ? r.json() : { scenes: [] }))
+    .then((j: { scenes?: SceneIndexEntry[] }) => (Array.isArray(j?.scenes) ? j.scenes : []))
+    .catch(() => {
+      index = null; // a network blip is not "no scenes": ask again next time
+      return [];
+    });
+  return index;
+}
+
+/** fnmatch's `*` and `?` (no classes — the presets do not use them). */
+export function isScenePattern(name: string): boolean {
+  return /[*?]/.test(name);
+}
+
+function patternRe(p: string): RegExp {
+  return new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i");
+}
+
+/**
+ * The map a preset's `vanity.map` means on this mount: itself when it is a
+ * plain name, else the first indexed scene that matches (null when none does —
+ * the step has not exported it here yet).
+ */
+export async function resolveSceneMap(name: string): Promise<string | null> {
+  if (!isScenePattern(name)) return name;
+  const re = patternRe(name);
+  return (await sceneIndex()).find((s) => re.test(s.map))?.map ?? null;
+}

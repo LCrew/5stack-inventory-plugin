@@ -409,6 +409,10 @@ export interface VanityBackdrop {
   /** Point at a loaded scene (or none). `viewDir` is the item camera's
    *  opening direction from its target, for lining the game's camera up. */
   setScene(v: VanityScene | null, viewDir: ThreeNS.Vector3): void;
+  /** The camera's offsets from the game's (src/sceneCam.ts): yaw and lift
+   *  move the room under the item here; pitch and distance are the caller's
+   *  (they ride the eye it passes to update). */
+  setView(view: { yaw: number; lift: number }): void;
   /** The yaw that maps the scene onto the viewer's world — the reflections
    *  must turn by it too (scene.environmentRotation). */
   readonly yaw: number;
@@ -429,6 +433,8 @@ export interface VanityBackdrop {
       zoom?: number;
       shift?: { x: number; y: number };
       blur?: number;
+      /** × the distance at which the scene is to scale with the item. */
+      dist?: number;
     },
     cssW: number,
     cssH: number,
@@ -442,6 +448,16 @@ export interface VanityBackdrop {
 export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   let v: VanityScene | null = null;
   let yaw = 0;
+  /** The pad's turn and lift (setView), on top of the game camera's line-up. */
+  let yawOff = 0;
+  let lift = 0;
+  const place = () => {
+    if (!v) return;
+    frame.position.copy(v.marker);
+    frame.position.y += lift;
+    frame.rotation.set(0, -(yaw + yawOff), 0);
+    dirty = true;
+  };
   let renders = 0;
   const frame = new THREE.Group();
   const persp = new THREE.PerspectiveCamera(35, 1, 0.05, 400);
@@ -548,7 +564,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   return {
     mesh,
     get yaw() {
-      return yaw;
+      return yaw + yawOff;
     },
     get renders() {
       return renders;
@@ -562,9 +578,15 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       // camera opens: p_viewer = Ry(yaw) · (p_scene − marker).
       const heading = (d: ThreeNS.Vector3) => Math.atan2(d.x, d.z);
       yaw = heading(viewDir) - heading(next.toCamera);
-      frame.position.copy(next.marker);
-      frame.rotation.set(0, -yaw, 0);
+      place();
       persp.fov = next.fov;
+    },
+    setView(view) {
+      const y = (view.yaw * Math.PI) / 180;
+      if (y === yawOff && view.lift === lift) return;
+      yawOff = y;
+      lift = view.lift;
+      place();
     },
     update(renderer, cam, cssW, cssH, itemRadius) {
       if (!v || !mesh.visible) return;
@@ -579,7 +601,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       // orthographic one frames.
       const o = cam.ortho;
       const halfH = (o.top - o.bottom) / (2 * (cam.zoom ?? o.zoom));
-      const d = halfH / Math.tan(((v.fov * Math.PI) / 180) / 2);
+      const d = (halfH / Math.tan(((v.fov * Math.PI) / 180) / 2)) * (cam.dist ?? 1);
       persp.quaternion.copy(cam.quaternion);
       persp.position.copy(cam.position).sub(cam.target).normalize().multiplyScalar(d).add(cam.target);
       persp.aspect = (o.right - o.left) / (o.top - o.bottom);

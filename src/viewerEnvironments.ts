@@ -2,6 +2,20 @@ import ancientNight from "./assets/backdrops/ancient-night.jpg?url";
 import italyAlley from "./assets/backdrops/italy-alley.jpg?url";
 import italyStreet from "./assets/backdrops/italy-street.jpg?url";
 
+/**
+ * A 3D scene's camera, relative to the game's own camera on the item: turned
+ * `yaw` degrees round the item (+ = to the right), tilted `pitch` degrees
+ * (+ = looking down from higher), `dist` × as far away, and the room `lift`
+ * metres lower under the item (+ = the item floats higher in it).
+ */
+export interface SceneView {
+  yaw: number;
+  pitch: number;
+  dist: number;
+  lift: number;
+}
+export const SCENE_VIEW_ZERO: SceneView = { yaw: 0, pitch: 0, dist: 1, lift: 0 };
+
 // Named lighting rigs for the 3D viewer.
 //
 // A skin does not look like one thing. A fade reads differently in a bright
@@ -97,12 +111,20 @@ export interface ViewerEnvironment {
    * `backdrop` photograph stands in until the scene has loaded, and stays if
    * this mount has no viewer scene for the map.
    *
+   * `map` is the vanity package's name, or an fnmatch-style pattern
+   * (`*cbble*vanity`) resolved against models/scenes/index.json — for a map
+   * whose exact name is only known on the install that exported it
+   * (src/sceneIndex.ts).
+   *
    * `rain`: the item is wet — CS2's weapon rain (src/weaponWeather.ts).
+   * `frost`: the item is frosted — CS2's weapon frost (same module).
    * `env`: the environment intensity under the scene's own reflections (they
    * are HDR, unlike a photograph's, so the photograph's number does not
    * carry over).
+   * `view`: the scene camera's default offsets from the game's own camera —
+   * what the Scenery picker's "Adjust camera" pad edits (src/sceneCam.ts).
    */
-  vanity?: { map: string; rain?: boolean; env: number };
+  vanity?: { map: string; rain?: boolean; frost?: boolean; env: number; view?: Partial<SceneView> };
 }
 
 /** A bundled backdrop's URL, made absolute against this bundle — a bare
