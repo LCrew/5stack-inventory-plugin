@@ -51,6 +51,7 @@ import {
   verifyStoredComposite,
   type CompositeIdentity,
 } from "./compositeStore";
+import { inputBudget, textureBytes, TextureLru } from "./textureBudget";
 
 type THREE = typeof import("three");
 
@@ -1801,16 +1802,22 @@ registerCompositeShader(VERT, FRAG + VALVE_RUNTIME_REV + INPUT_DECODE_REV);
 // ---- Texture loading ------------------------------------------------------------
 // One shared cache across composites; colorSpace flags follow the shader's
 // SrgbRead() declarations so the GPU linearizes exactly what the game does.
-const texCache = new Map<string, Promise<import("three").Texture | null>>();
+//
+// Budgeted (textureBudget.ts): these are read while a composite renders and
+// not again until the same weapon is recomposited, so the least recently used
+// ones are disposed once more than this is resident besides the inputs of the
+// composite that just ran. It was a session-lifetime Map, and after fifteen
+// different weapons that was over a gigabyte of masks and patterns on the GPU.
+const texCache = new TextureLru(inputBudget(128));
 
 /**
  * Drop cached input textures whose URL `keep` rejects, freeing their GPU copy.
- * For catalog-wide sweeps only: the cache is session-lifetime by design, which
- * is right for a viewer and means a sweep over 2000 finishes would otherwise
- * hold every pattern it ever touched. Weapon inputs are what a sweep reuses.
+ * For catalog-wide sweeps only: the budget above is sized for a viewer, and a
+ * sweep over 2000 finishes wants every pattern gone the moment it is done with
+ * it. Weapon inputs are what a sweep reuses.
  */
 export async function evictPaintTextures(keep: (url: string) => boolean) {
-  for (const [key, p] of [...texCache]) {
+  for (const [key, p] of texCache.list()) {
     if (keep(key.split("|")[0])) continue;
     texCache.delete(key);
     (await p)?.dispose();
@@ -1996,6 +2003,12 @@ const compositeCaches = new WeakMap<import("three").WebGLRenderer, RendererCache
 // desktop — real, but the alternative is re-decoding two 2k textures per switch.
 // Coarse-pointer devices cap composites at 1k, which quarters it to ~90MB.
 const COMPOSITE_CACHE_MAX = COARSE_POINTER ? 4 : 8;
+// ...and that sizing assumed 2k pairs. A projected finish composites at 4096
+// on a desktop, where a pair is ~170MB with its mips, so eight of THOSE was
+// 1.4GB. The count stays; this caps what the idle pairs may hold at what eight
+// 2k pairs do. A pair somebody still wears is never evicted, whatever it weighs.
+const COMPOSITE_CACHE_BYTES = 384 * 1024 * 1024;
+const entryBytes = (e: CacheEntry) => textureBytes(e.result.albedo) + textureBytes(e.result.rm);
 
 function cacheFor(renderer: import("three").WebGLRenderer): RendererCache {
   let cache = compositeCaches.get(renderer);
@@ -2007,7 +2020,13 @@ function cacheFor(renderer: import("three").WebGLRenderer): RendererCache {
 }
 
 function evictIfNeeded(cache: RendererCache) {
-  while (cache.size > COMPOSITE_CACHE_MAX) {
+  const over = () => {
+    if (cache.size > COMPOSITE_CACHE_MAX) return true;
+    let idle = 0;
+    for (const v of cache.values()) if (v.refs <= 0) idle += entryBytes(v);
+    return idle > COMPOSITE_CACHE_BYTES;
+  };
+  while (over()) {
     let victim: string | null = null;
     for (const [k, v] of cache) {
       if (v.refs <= 0) {
@@ -2083,7 +2102,18 @@ export function weaponInputsAt(weapon: WeaponInputs | null | undefined, sizeCap:
   return weapon?.at2048 && sizeCap <= 2048 ? { ...weapon, ...weapon.at2048 } : weapon;
 }
 
-export async function compositePaint(
+export async function compositePaint(...args: Parameters<typeof compositePaintNow>): Promise<CompositeResult | null> {
+  // The input cache keeps whatever this composite reads, and gives back the
+  // least recently used of the rest when it is done — see texCache.
+  const use = texCache.begin();
+  try {
+    return await compositePaintNow(...args);
+  } finally {
+    texCache.trim(use);
+  }
+}
+
+async function compositePaintNow(
   three: THREE,
   renderer: import("three").WebGLRenderer,
   def: PaintDef,

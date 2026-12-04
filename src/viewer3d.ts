@@ -47,6 +47,7 @@ import { compositeGloveModern, gloveSeedMoves, loadGloveModernDef } from "./glov
 import { isQuadModel } from "./viewerModel";
 import { hasModel, modelUrlFor } from "./modelAvailability";
 import { gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
+import { releaseInputTextures, trimInputTextures } from "./textureBudget";
 import { INCOMPLETE } from "./viewerSentinel";
 // The one media query the viewer answers to. Everything else about layout is a
 // component's business, but "should this move on its own" is the renderer's.
@@ -2537,6 +2538,9 @@ function flushIdleWaiters() {
 }
 function releaseViewer() {
   if (--liveViewers > 0) return;
+  // The inputs of the last composite were being kept for a wear or pattern
+  // drag; with no viewer left there is nothing to drag. Back to the budget.
+  trimInputTextures();
   if (!COARSE_POINTER) return flushIdleWaiters();
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
@@ -2548,6 +2552,13 @@ function releaseViewer() {
     // holding render-target pairs for on a desktop and is not worth an OOM on
     // a phone — the next mount recomposites from cache-warm inputs anyway.
     if (sharedGL) dropCompositeCache(sharedGL.renderer);
+    // And the compositors' input textures, which only the next composite
+    // reads, and the paints' 4096 normal maps (85MB each with their mips).
+    releaseInputTextures();
+    for (const [url, p] of [...paintNormals]) {
+      paintNormals.delete(url);
+      void p.then((t) => t?.dispose());
+    }
     flushIdleWaiters();
   }, IDLE_SETTLE_MS);
 }

@@ -20,7 +20,8 @@ const compiled = await build({
   // loadTex tries rawPng's exact decoder first (Safari) and falls back to the
   // browser's loader when it answers null, which is what Chrome always gets.
   // prefetchedUrl answers the URL itself when nothing was prefetched.
-  stdin: { contents: 'const failedUrls = new Set<string>();\nconst loadRawPngTexture = async (_THREE: unknown, _url: string) => null;\nconst prefetchedUrl = async (url: string) => url;\n' + loaders + '\nexport {loadTex,loadExr,failedUrls};', loader: 'ts', resolveDir: process.cwd() },
+  // The cache (textureBudget) is the real module.
+  stdin: { contents: 'import { inputBudget, TextureLru } from "./src/textureBudget";\nconst failedUrls = new Set<string>();\nconst loadRawPngTexture = async (_THREE: unknown, _url: string) => null;\nconst prefetchedUrl = async (url: string) => url;\n' + loaders + '\nexport {loadTex,loadExr,failedUrls};', loader: 'ts', resolveDir: process.cwd() },
   bundle: true, write: false, format: 'esm', platform: 'node',
   plugins: [{ name: 'recording-exr-loader', setup(b) {
     b.onResolve({ filter: /^three\/examples\/jsm\/loaders\/EXRLoader\.js$/ }, () => ({ path: 'exr', namespace: 'fixture' }));

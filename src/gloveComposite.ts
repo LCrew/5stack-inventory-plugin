@@ -74,6 +74,7 @@
  */
 import type * as ThreeNS from "three";
 import { paintFetch, paintTextureUrl, texXform } from "./paintComposite";
+import { inputBudget, TextureLru } from "./textureBudget";
 import { gloveRolled, gloveRolls, passMaterial, type GloveRoll } from "./gloveCompositeModern";
 
 type Three = typeof ThreeNS;
@@ -698,7 +699,9 @@ export interface GloveComposite {
   dispose: () => void;
 }
 
-const texCache = new Map<string, Promise<ThreeNS.Texture | null>>();
+// Budgeted, not session-lifetime: a glove's inputs are read while it composites
+// and not again until the same finish is recomposited — see textureBudget.ts.
+const texCache = new TextureLru(inputBudget(128));
 /**
  * Which inputs the shader sRGB-DECODES on read.
  *
@@ -734,7 +737,17 @@ function loadTex(THREE: Three, path: string, srgb = false): Promise<ThreeNS.Text
  * Seven passes: four resolves collapsing the per-layer texture families, then
  * three shading passes (one per output). See the header for why it is not one.
  */
-export async function compositeGlove(
+export async function compositeGlove(...args: Parameters<typeof compositeGloveNow>): Promise<GloveComposite | null> {
+  // Keeps what this composite reads; gives back the rest past the budget.
+  const use = texCache.begin();
+  try {
+    return await compositeGloveNow(...args);
+  } finally {
+    texCache.trim(use);
+  }
+}
+
+async function compositeGloveNow(
   THREE: Three,
   renderer: ThreeNS.WebGLRenderer,
   def: GlovePaintDef,
