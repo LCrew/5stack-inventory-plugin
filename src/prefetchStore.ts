@@ -179,6 +179,11 @@ export const gltfUseKey = (glbUrl: string, variant: { legacy: boolean; painted: 
 export function notePrefetchUse(url: string) {
   lastUse.set(url, { at: ++useSeq, nth: ++classSeq[classOf(url)] });
 }
+/** Forget that a loader asked for `url`: it no longer holds what it loaded (the
+ *  glTF cache freed that parse), so the next hover should warm it again. */
+export function forgetPrefetchUse(url: string) {
+  lastUse.delete(url);
+}
 /** Did a loader ask for `url` within its class's last `within` uses? */
 export function usedRecently(url: string, within = Infinity): boolean {
   const u = lastUse.get(url);
