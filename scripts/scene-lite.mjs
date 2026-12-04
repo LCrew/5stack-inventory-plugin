@@ -150,7 +150,13 @@ const ENTITY_KEYS = {
   env_gradient_fog: ["fogcolor", "fogstart", "fogend", "fogmaxopacity", "fogstrength", "heightfog", "fogstartheight", "fogendheight", "fogfalloffexponent"],
   env_sky: ["skyname", "brightnessscale", "tint_color"],
   post_processing_volume: ["minexposure", "maxexposure", "enableexposure"],
-  info_map_parameters: ["envrainstrength", "envwetnesscoverage", "envwetnessdryingamount", "raintracetoskyenabled", "envpuddleripplestrength"],
+  // Every key: the weather (rain, wetness — and on a winter map whatever
+  // drives the frost) is read off this entity, and which keys a new map sets
+  // is not known in advance.
+  info_map_parameters: "*",
+  env_cubemap_fog: ["origin", "fogcolor", "fogstart", "fogend", "fogmaxopacity", "fogfalloffexponent", "heightfog", "fogheightstart", "fogheightend", "fogheightexponent", "cubemapsourcetype", "lodbias"],
+  env_wind: "*",
+  env_volumetric_fog_controller: "*",
 };
 
 // ---- What to keep -------------------------------------------------------------------
@@ -413,12 +419,69 @@ function liteMesh(meshIndex) {
   return out.meshes.length - 1;
 }
 
+// ONLY WHAT A CAMERA CAN SEE FROM NEAR ITS MARKERS. A vanity map is a whole
+// level (warehouse_vanity's hall runs ~140 m) of which the game shows the few
+// metres round its item spots and cameras. A node is kept if its bounds come
+// within SCENE_KEEP_M metres of any csgo_item_previewmodel or
+// point_camera_vertical_fov; beyond that the game's own fog or walls hide it.
+// 0 keeps everything.
+const KEEP_M = Number(process.env.SCENE_KEEP_M ?? 25);
+const INCH_M = 0.0254;
+const anchors = [];
+for (const text of Object.values(report.entities ?? {})) {
+  for (const e of parseEntities(String(text))) {
+    if (e.classname !== "csgo_item_previewmodel" && e.classname !== "point_camera_vertical_fov") continue;
+    const o = String(e.origin ?? "").match(/-?[\d.]+(?:e-?\d+)?/g)?.map(Number);
+    // Source (x, y, z) inches -> the export's (y, z, x) metres.
+    if (o?.length === 3) anchors.push([o[1] * INCH_M, o[2] * INCH_M, o[0] * INCH_M]);
+  }
+}
+/** A root node's local matrix (column-major), from `matrix` or TRS. */
+function nodeMatrix(n) {
+  if (n.matrix) return n.matrix;
+  const [tx, ty, tz] = n.translation ?? [0, 0, 0];
+  const [qx, qy, qz, qw] = n.rotation ?? [0, 0, 0, 1];
+  const [sx, sy, sz] = n.scale ?? [1, 1, 1];
+  const xx = qx * qx, yy = qy * qy, zz = qz * qz, xy = qx * qy, xz = qx * qz, yz = qy * qz, wx = qw * qx, wy = qw * qy, wz = qw * qz;
+  return [
+    (1 - 2 * (yy + zz)) * sx, 2 * (xy + wz) * sx, 2 * (xz - wy) * sx, 0,
+    2 * (xy - wz) * sy, (1 - 2 * (xx + zz)) * sy, 2 * (yz + wx) * sy, 0,
+    2 * (xz + wy) * sz, 2 * (yz - wx) * sz, (1 - 2 * (xx + yy)) * sz, 0,
+    tx, ty, tz, 1,
+  ];
+}
+/** Is any of the node's mesh within KEEP_M of an anchor? Unknown bounds: yes. */
+function nearAnAnchor(n) {
+  if (!KEEP_M || !anchors.length) return true;
+  const m = nodeMatrix(n);
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (const p of doc.meshes[n.mesh].primitives) {
+    const a = doc.accessors[p.attributes.POSITION];
+    if (!a?.min || !a?.max) return true;
+    for (let c = 0; c < 8; c++) {
+      const v = [c & 1 ? a.max[0] : a.min[0], c & 2 ? a.max[1] : a.min[1], c & 4 ? a.max[2] : a.min[2]];
+      for (let r = 0; r < 3; r++) {
+        const w = m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r];
+        lo[r] = Math.min(lo[r], w);
+        hi[r] = Math.max(hi[r], w);
+      }
+    }
+  }
+  return anchors.some((q) => Math.hypot(...[0, 1, 2].map((r) => Math.max(lo[r] - q[r], 0, q[r] - hi[r]))) <= KEEP_M);
+}
+
 const meshMap = new Map();
 let dropped = 0;
+let culled = 0;
 for (const ni of doc.scenes[0].nodes) {
   const n = doc.nodes[ni];
   if (!keepNode(n)) {
     dropped++;
+    continue;
+  }
+  if (!nearAnAnchor(n)) {
+    culled++;
     continue;
   }
   let mi = meshMap.get(n.mesh);
@@ -444,7 +507,8 @@ for (const text of lumps) {
     const keys = ENTITY_KEYS[e.classname];
     if (!keys) continue;
     const kept = { classname: e.classname };
-    for (const k of keys) if (e[k] !== undefined) kept[k] = e[k];
+    if (keys === "*") Object.assign(kept, e);
+    else for (const k of keys) if (e[k] !== undefined) kept[k] = e[k];
     entities.push(kept);
   }
 }
@@ -462,6 +526,8 @@ const summary = {
   bytes: fs.statSync(outGlb).size,
   nodes: out.nodes.length,
   dropped,
+  culled,
+  keepMetres: KEEP_M,
   materials: out.materials.length,
   images: writtenImages.length,
   textureBytes: texBytes,

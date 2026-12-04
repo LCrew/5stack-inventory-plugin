@@ -1802,15 +1802,30 @@ out_dir = os.path.join(DEST, "weather")
 os.makedirs(out_dir, exist_ok=True)
 shutil.rmtree(RAW, ignore_errors=True)
 os.makedirs(RAW)
-subprocess.run([CLI, "-i", VPK, "-o", RAW, "-d", "-f", ",".join(f"materials/dev/{n}.vtex_c" for n in NAMES)],
-               capture_output=True)
+first = subprocess.run([CLI, "-i", VPK, "-o", RAW, "-d", "-f", ",".join(f"materials/dev/{n}.vtex_c" for n in NAMES)],
+                       capture_output=True, text=True, errors="replace")
 manifest = {}
-for n in NAMES:
+def decoded(n):
+    # Any name the CLI chose for it: frost.png, frost.exr, frost_0.png, ...
     stem = os.path.join(RAW, "materials", "dev", n)
-    hit = next(iter(sorted(glob.glob(glob.escape(stem) + ".*"))), None)
+    hits = sorted(h for h in glob.glob(glob.escape(stem) + "*") if not h.endswith(".vtex_c"))
+    return hits[0] if hits else None
+for n in NAMES:
+    hit = decoded(n)
     if hit is None:
-        print(f"!! weather texture {n} did not decode")
-        continue
+        # The other route: --vpk_filepath (what reads the entity lumps).
+        retry = subprocess.run([CLI, "-i", VPK, "--vpk_filepath", f"materials/dev/{n}.vtex_c", "-o", RAW, "-d"],
+                               capture_output=True, text=True, errors="replace")
+        hit = decoded(n)
+        if hit is None:
+            seen = sorted(os.path.relpath(p, RAW) for p in glob.glob(os.path.join(RAW, "**", "*"), recursive=True))[:40]
+            manifest[n + "_error"] = ("first: " + (first.stdout + first.stderr)[-1500:] + "\nretry: " + (retry.stdout + retry.stderr)[-1500:]
+                                      + "\nfiles: " + ", ".join(seen))
+            print(f"!! weather texture {n} did not decode: {(retry.stdout + retry.stderr).strip()[-300:]}")
+            info = subprocess.run([CLI, "-i", VPK, "-f", f"materials/dev/{n}.vtex_c", "-b", "DATA"],
+                                  capture_output=True, text=True, errors="replace").stdout
+            manifest[n + "_info"] = info[:4000]
+            continue
     name = n + os.path.splitext(hit)[1].lower()
     shutil.move(hit, os.path.join(out_dir, name))
     manifest[n] = "models/weather/" + name
@@ -1845,8 +1860,11 @@ else
 echo ""
 echo "--- TRIAL: exporting inspect scenes…"
 CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
-  VANITY_MAPS="${VANITY_MAPS:-de_ancient_night_vanity,warehouse_vanity}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
-# WHICH MAPS. de_ancient_night_vanity: "Ancient (Night)" (VanityMapName_
+  VANITY_MAPS="${VANITY_MAPS:-de_ancient_night_vanity,warehouse_vanity,*cbble*vanity,*cobble*vanity}" \
+  VANITY_MAX_MB="${VANITY_MAX_MB:-6144}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
+# WHICH MAPS. Names, or fnmatch patterns matched against the vanity packages
+# this install has (the Cobblestone scene's exact name is not in any file we
+# track; `*cbble*vanity` finds it, and every vanity package here is printed). de_ancient_night_vanity: "Ancient (Night)" (VanityMapName_
 # de_ancient_night), the viewer's test place for CS2's rain on weapons.
 # warehouse_vanity: the scene behind an opening CASE for most players — CS2
 # draws the case in whatever ui_inspect_bkgnd_map names (+ "_vanity"), and
@@ -1857,15 +1875,32 @@ CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
 # MEMORY-CAPPED. The first run exported the whole map with its textures in one
 # CLI process and the box ran out of memory (exit 137, 2026-12-04). So: the
 # cheap facts first and the report written after every phase, then the world
-# without materials (shape only), then with them — each under a watchdog that
-# stops the CLI at a third of what the box has free (at most 4 GB) and records
-# how far it got, instead of letting it take the machine down.
-import collections, glob, json, os, re, shutil, struct, subprocess, threading, time
+# with materials, then without (shape only) as the fallback — each under a
+# watchdog that stops the CLI at a third of what the box has free (at most
+# VANITY_MAX_MB, 6 GB) and records how far it got, instead of letting it take
+# the machine down. The CLI is .NET: it runs with workstation GC, memory
+# conservation and a heap limit under that budget, so it collects instead of
+# growing (warehouse_vanity's textured export hit the old 4 GB cap at 8.5 s).
+import collections, fnmatch, glob, json, os, re, shutil, struct, subprocess, threading, time
 
 CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SCENE_RAW"))
 MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_ancient_night_vanity,warehouse_vanity").split(",") if m.strip()]
+MAX_MB = int(os.environ.get("VANITY_MAX_MB", "6144"))
 SCENES = os.path.join(DEST, "scenes")
 os.makedirs(SCENES, exist_ok=True)
+MAPS_DIR = os.path.join(CS2_DIR, "game", "csgo", "maps")
+HERE = sorted({os.path.basename(p)[: -len(".vpk")] for p in glob.glob(os.path.join(MAPS_DIR, "*vanity*.vpk"))
+               if not re.search(r"_(dir|\d{3})\.vpk$", p)})
+print(f"--- vanity packages on this install ({len(HERE)}): {', '.join(HERE)}")
+resolved = []
+for m in MAPS:
+    if any(c in m for c in "*?["):
+        hits = [v for v in HERE if fnmatch.fnmatch(v, m)]
+        print(f"---   {m} -> {', '.join(hits) if hits else 'nothing here'}")
+        resolved += hits
+    else:
+        resolved.append(m)
+MAPS = list(dict.fromkeys(resolved))
 
 def mem_available_mb():
     try:
@@ -1889,7 +1924,13 @@ def run(args, budget_mb=None, timeout=3600, cmd=None):
     """The CLI (or `cmd`, a whole argv), watched: stopped past budget_mb
     resident, or past timeout."""
     t = time.time()
-    p = subprocess.Popen(cmd or [CLI, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    env = dict(os.environ)
+    if not cmd and budget_mb:
+        # .NET: collect rather than grow. The heap limit leaves room for the
+        # native side (texture decode) under the watchdog's budget.
+        env.update(DOTNET_gcServer="0", DOTNET_GCConserveMemory="7",
+                   DOTNET_GCHeapHardLimit=hex(int(budget_mb * 0.7) * 1024 * 1024))
+    p = subprocess.Popen(cmd or [CLI, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
     out = []
     reader = threading.Thread(target=lambda: out.append(p.stdout.read()), daemon=True)
     reader.start()
@@ -1979,7 +2020,7 @@ for name in MAPS:
     report = {"map": name, "trial": True, "memAvailableMB": mem_available_mb()}
     # This box is the PANEL's box (game servers, the live plugin): a third of
     # what is free, never more than 4 GB.
-    budget = min(4096, report["memAvailableMB"] // 3)
+    budget = min(MAX_MB, report["memAvailableMB"] // 3)
     report["budgetMB"] = budget
     out_json = os.path.join(SCENES, name + ".json")
     save = lambda: json.dump(report, open(out_json, "w"), indent=1)
@@ -2113,6 +2154,15 @@ for name in MAPS:
           + (f", viewer cut {report['view']['bytes'] / 1e6:.1f}MB + {report['view']['textureBytes'] / 1e6:.1f}MB textures" if "bytes" in report.get("view", {}) else "")
           + f" -> {out_json}")
 shutil.rmtree(RAW, ignore_errors=True)
+# What the viewer can show: every scene with a viewer's cut, by map — the
+# viewer finds a map by pattern here (Cobblestone's name is only known on the
+# install that exported it).
+index = []
+for f in sorted(glob.glob(os.path.join(SCENES, "*.view.glb"))):
+    name = os.path.basename(f)[: -len(".view.glb")]
+    index.append({"map": name, "view": f"models/scenes/{name}.view.glb", "bytes": os.path.getsize(f)})
+json.dump({"scenes": index}, open(os.path.join(SCENES, "index.json"), "w"), indent=1)
+print(f"--- scenes with a viewer's cut: {', '.join(s['map'] for s in index) or 'none'}")
 PYEOF
 fi
 
