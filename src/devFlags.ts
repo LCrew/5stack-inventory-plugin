@@ -390,6 +390,22 @@ export const NUMBERS: DevNumber[] = [
     dflt: 6, min: 0, max: 30, step: 1,
     group: "3D viewer", audience: "user",
   },
+  // CS2's weapon rain (src/weaponWeather.ts), on presets that rain. Developer
+  // dials: the game sets both from C++, and these are what to tune them by.
+  {
+    name: "rainwet",
+    label: "Rain wetness",
+    hint: "How wet the weapon is — the shader's g_flRainExposureToSkyWetness × the map's wetness scale. 1 is a weapon that has been out in the rain long enough to soak (the game ramps to it while the weapon is under open sky); 0 is dry. Above 1 more droplets stand at once.",
+    dflt: 1, min: 0, max: 1.5, step: 0.05,
+    group: "3D viewer", audience: "developer",
+  },
+  {
+    name: "rainspeed",
+    label: "Rain timer speed",
+    hint: "How fast the droplets' life cycle runs: seconds of the shader's rain timer per real second. 0 freezes them. At 1 a droplet lives about a minute on Ancient (night), whose light rain cycles slowly; raise it to watch them come and go.",
+    dflt: 1, min: 0, max: 20, step: 0.5,
+    group: "3D viewer", audience: "developer",
+  },
 ];
 
 const key = (name: string) => `viewer3d.${name}`;

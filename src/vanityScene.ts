@@ -1,0 +1,625 @@
+/**
+ * CS2's OWN INSPECT SCENE, in 3D, behind the item.
+ *
+ * Every CS2 map ships a `<map>_vanity` scene — the diorama the game shows
+ * behind an inspected item — and the vanity-scenes extraction step exports it
+ * (scripts/extract-models.sh), then cuts it down for the browser
+ * (scripts/scene-lite.mjs → models/scenes/<map>.view.glb: geometry, small
+ * colour/normal maps, and the entity lump parsed into scene extras).
+ *
+ * HOW IT IS SHOWN. The item viewer is ORTHOGRAPHIC; a room drawn through a
+ * parallel projection reads as a flat painting. So the scene gets its own
+ * PERSPECTIVE camera, rendered into a texture that a screen quad draws behind
+ * the item — the same slot the photographed backdrops use (setBackdrop in
+ * viewer3d.ts), so bloom and tone mapping treat it like any other backdrop.
+ * That camera follows the item camera's orbit, about the scene's own item
+ * marker (`csgo_item_previewmodel`), at the distance where its field of view
+ * frames exactly what the orthographic frustum frames at the item: the weapon
+ * and the room are to scale at the focal plane, and zoom dollies in.
+ *
+ * Everything between the camera and the item is clipped (the near plane sits
+ * just in front of the item): the item is drawn over the scene regardless, and
+ * an orbit that puts a wall behind the camera must not put the wall in front
+ * of the weapon.
+ *
+ * DEPTH OF FIELD is the game camera's own (dof_far_crisp / dof_far_blurry, in
+ * inches, measured from the camera) — re-based on the focus distance so it
+ * holds when zoom moves the camera.
+ *
+ * CHEAP WHEN STILL: the scene is re-rendered only when the camera, the pane or
+ * the scene changes; an idle frame draws one textured quad. The inspect turn
+ * (applyInspect) rotates camera, lamps and reflections together about the
+ * weapon, so the room holds still in the frame while it plays — the scene is
+ * rendered from the UN-turned camera and is not redrawn for it.
+ *
+ * UNITS: the export is metres, Y-up, with Source's axes rotated — a Source
+ * point (x, y, z) inches is three (y, z, x) × 0.0254 (see
+ * scripts/extract-map-envs.mjs for how that was measured).
+ *
+ * ONE COPY for every viewer: the parsed scene and its reflection probe are
+ * cached by map and refcounted (acquireVanity/releaseVanity), and given back
+ * to the GPU when the last viewer lets go of it — switching to another preset
+ * is a release.
+ */
+import type * as ThreeNS from "three";
+import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { getAssetOrigin, withAssetVersion } from "./api";
+
+type Three = typeof ThreeNS;
+
+const INCH = 0.0254;
+
+/** A Source position (inches, Z-up) in the export's metres. */
+const fromSource = (THREE: Three, p: number[]) => new THREE.Vector3(p[1] * INCH, p[2] * INCH, p[0] * INCH);
+
+/** A Source entity's forward vector (pitch, yaw in degrees), in the export's axes. */
+function forwardOf(THREE: Three, angles: number[] | undefined) {
+  const p = ((angles?.[0] ?? 0) * Math.PI) / 180;
+  const y = ((angles?.[1] ?? 0) * Math.PI) / 180;
+  const f = [Math.cos(p) * Math.cos(y), Math.cos(p) * Math.sin(y), -Math.sin(p)];
+  return new THREE.Vector3(f[1], f[2], f[0]).normalize();
+}
+
+type Entity = Record<string, unknown> & { classname: string; targetname?: string; origin?: number[]; angles?: number[] };
+const num = (e: Entity, k: string, d: number) => (typeof e[k] === "number" ? (e[k] as number) : d);
+const vec = (e: Entity, k: string) => (Array.isArray(e[k]) ? (e[k] as number[]) : undefined);
+
+/** What a viewer needs from a loaded scene. */
+export interface VanityScene {
+  map: string;
+  /** The scene, lit and fogged. Shared: render it, never re-parent it. */
+  scene: ThreeNS.Scene;
+  /** Where the game displays an item, in scene metres. */
+  marker: ThreeNS.Vector3;
+  /** From the marker toward the game's item camera, normalised. */
+  toCamera: ThreeNS.Vector3;
+  /** The game camera's vertical field of view, degrees. */
+  fov: number;
+  /** The game camera's distance to the marker, metres. */
+  camDistance: number;
+  /** Depth of field, metres from the camera (the game's, see header). */
+  dof: { farCrisp: number; farBlurry: number };
+  /** Linear clear colour: the fog's, where there is no geometry. */
+  sky: ThreeNS.Color;
+  /** The map's rain parameters (info_map_parameters), when it has any. */
+  rain: { strength: number; coverage: number; drying: number } | null;
+  /** Reflections at the marker, prefiltered — for the item's own lighting. */
+  env: ThreeNS.Texture;
+  /** The GLB's bytes (its textures come on top). */
+  bytes: number;
+}
+
+interface Entry {
+  promise: Promise<VanityScene | null>;
+  refs: number;
+  value: VanityScene | null;
+  dispose: () => void;
+  /** A pending linger-release (releaseVanity). */
+  timer?: ReturnType<typeof setTimeout>;
+}
+const cache = new Map<string, Entry>();
+
+/** The scene for `map`, loading it on first ask. Pair every call with
+ *  releaseVanity. Null when the map's viewer scene is not on this mount. */
+export function acquireVanity(
+  bundle: { THREE: Three; GLTFLoader: typeof GLTFLoaderT },
+  renderer: ThreeNS.WebGLRenderer,
+  map: string,
+): Promise<VanityScene | null> {
+  let e = cache.get(map);
+  if (!e) {
+    const holder: Entry = { promise: Promise.resolve(null), refs: 0, value: null, dispose: () => {} };
+    holder.promise = loadVanity(bundle, renderer, map, holder).catch((err) => {
+      console.warn(`[vanity] ${map}: ${(err as Error).message} — keeping the photographed backdrop`);
+      cache.delete(map);
+      return null;
+    });
+    cache.set(map, holder);
+    e = holder;
+  }
+  e.refs++;
+  clearTimeout(e.timer);
+  return e.promise;
+}
+
+/**
+ * Let go of a scene. The last release gives its GPU memory back — at once
+ * when the user switched to another preset (`linger` 0), or after `linger` ms
+ * when a viewer simply closed: under this preset the next weapon opened is
+ * seconds away, and re-parsing 30 MB, re-uploading it and re-capturing the
+ * probe for it would be paid on every open.
+ */
+export function releaseVanity(map: string, linger = 0) {
+  const e = cache.get(map);
+  if (!e) return;
+  e.refs = Math.max(0, e.refs - 1);
+  if (e.refs > 0) return;
+  clearTimeout(e.timer);
+  const drop = () => {
+    if (e.refs > 0 || cache.get(map) !== e) return;
+    cache.delete(map);
+    // A load still in flight is disposed when it lands.
+    void e.promise.then(() => e.dispose());
+  };
+  if (linger > 0) e.timer = setTimeout(drop, linger);
+  else drop();
+}
+
+/** The shared context died: every texture and program in it is gone. */
+export function dropVanityCache() {
+  for (const e of cache.values()) {
+    clearTimeout(e.timer);
+    void e.promise.then(() => e.dispose());
+  }
+  cache.clear();
+}
+
+async function loadVanity(
+  { THREE, GLTFLoader }: { THREE: Three; GLTFLoader: typeof GLTFLoaderT },
+  renderer: ThreeNS.WebGLRenderer,
+  map: string,
+  holder: Entry,
+): Promise<VanityScene | null> {
+  const base = `${getAssetOrigin()}/models/`;
+  const res = await fetch(withAssetVersion(`${base}scenes/${map}.view.glb`));
+  if (!res.ok) throw new Error(`no viewer scene (HTTP ${res.status}) — run the vanity-scenes extraction step`);
+  const buf = await res.arrayBuffer();
+  const bytes = buf.byteLength;
+  // A loader-local manager (see loadGltf): the textures carry the extraction
+  // stamp like every other model's.
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withAssetVersion(url)));
+  const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
+  const root = gltf.scene;
+  const ents = ((root.userData?.vanity as { entities?: Entity[] } | undefined)?.entities ?? []) as Entity[];
+
+  // ---- The item marker and the game's camera on it ------------------------------
+  const items = ents.filter((e) => e.classname === "csgo_item_previewmodel" && vec(e, "origin"));
+  // `[PR#]item` is the weapon slot (the others hold the pets, cases and the
+  // inventory's display shelf). Failing that, any inspect slot, then any.
+  const item =
+    items.find((e) => e.targetname === "[PR#]item") ??
+    items.find((e) => e.weapon_state === "inspect" && !String(e.model ?? "")) ??
+    items[0];
+  if (!item) throw new Error("no csgo_item_previewmodel in the scene");
+  const marker = fromSource(THREE, vec(item, "origin")!);
+  // The camera that looks at it most squarely, from within a few metres.
+  let best: { e: Entity; score: number; dist: number } | null = null;
+  for (const c of ents) {
+    if (c.classname !== "point_camera_vertical_fov" || !vec(c, "origin")) continue;
+    const at = fromSource(THREE, vec(c, "origin")!);
+    const to = marker.clone().sub(at);
+    const dist = to.length();
+    if (dist > 4 || dist < 0.1) continue;
+    const off = Math.acos(Math.min(1, Math.max(-1, to.normalize().dot(forwardOf(THREE, c.angles)))));
+    const score = off * 4 + dist * 0.05 - (/cam_weapon_/.test(String(c.targetname)) ? 0.02 : 0);
+    if (!best || score < best.score) best = { e: c, score, dist };
+  }
+  const cam = best?.e;
+  const toCamera = cam
+    ? fromSource(THREE, vec(cam, "origin")!).sub(marker).setY(0).normalize()
+    : new THREE.Vector3(0, 0, 1);
+  const fov = cam ? num(cam, "VerticalFOV", 35) : 35;
+  const camDistance = best?.dist ?? 1;
+  const dof = {
+    farCrisp: (cam ? num(cam, "dof_far_crisp", 150) : 150) * INCH,
+    farBlurry: (cam ? num(cam, "dof_far_blurry", 200) : 200) * INCH,
+  };
+
+  // ---- Fog, and the sky it stands in for ----------------------------------------
+  const fogE = ents.find((e) => e.classname === "env_gradient_fog");
+  const fogBase = new THREE.Color();
+  const fc = fogE ? vec(fogE, "fogcolor") : undefined;
+  if (fc) fogBase.setRGB(fc[0] / 255, fc[1] / 255, fc[2] / 255, THREE.SRGBColorSpace);
+  else fogBase.setRGB(0.3, 0.35, 0.45, THREE.SRGBColorSpace);
+  // The fog colour is LIT by nothing in our renderer, while the game's is lit
+  // by the night: scaled to sit where the moonlit haze does in the game's own
+  // backdrop (src/assets/backdrops/ancient-night.jpg).
+  const fogColor = fogBase.clone().multiplyScalar(SCENE_TUNE.fog);
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(fogColor, num(fogE ?? ({} as Entity), "fogstart", 1) * INCH, num(fogE ?? ({} as Entity), "fogend", 500) * INCH);
+  const fogMax = fogE ? num(fogE, "fogmaxopacity", 1) : 1;
+  const fogExp = fogE ? num(fogE, "fogfalloffexponent", 1) : 1;
+  // Where there is no geometry: the sky, which the export does not carry
+  // (env_sky's sky_rain_night_01 is a cube this toolchain cannot decode).
+  const sky = fogBase.clone().multiplyScalar(SCENE_TUNE.sky);
+
+  // ---- Lights, from the entity lump -----------------------------------------------
+  // The export carries the sun only (KHR_lights_punctual, which scene-lite
+  // drops); the game's lamps are entities. Its bounce and shadows are baked
+  // into lightmaps the export does not have, so these are direct light only —
+  // a hemisphere stands in for the bounce.
+  const lights = new THREE.Group();
+  const srgb = (c: number[] | undefined, fallback = [255, 255, 255]) => {
+    const v = c ?? fallback;
+    return new THREE.Color().setRGB(v[0] / 255, v[1] / 255, v[2] / 255, THREE.SRGBColorSpace);
+  };
+  const sun = ents.find((e) => e.classname === "light_environment");
+  if (sun) {
+    const dir = forwardOf(THREE, sun.angles);
+    const l = new THREE.DirectionalLight(srgb(vec(sun, "color")), num(sun, "brightness", 1) * SCENE_TUNE.sun);
+    l.position.copy(marker).addScaledVector(dir, -40);
+    l.target.position.copy(marker);
+    lights.add(l, l.target);
+  }
+  // The night sky's own colour from above, dark wet ground below.
+  lights.add(new THREE.HemisphereLight(fogBase.clone(), new THREE.Color(0.03, 0.03, 0.035), SCENE_TUNE.hemi));
+  // The game's item lights (`[PR#]light_item*`) are swapped per preview slot;
+  // only the weapon slot's own pair is the weapon's. Everything else within
+  // reach of the view, nearest first, capped — three pays per light per pixel.
+  const lamps = ents
+    .filter((e) => /^light_(omni2|barn|rect|spot)$/.test(e.classname) && vec(e, "origin") && e.enabled !== "false")
+    .filter((e) => !/light_item/.test(String(e.targetname)) || e.targetname === "[PR#]light_item")
+    .map((e) => ({ e, at: fromSource(THREE, vec(e, "origin")!) }))
+    .filter(({ at }) => at.distanceTo(marker) < 30)
+    .sort((a, b) => a.at.distanceTo(marker) - b.at.distanceTo(marker))
+    .slice(0, SCENE_TUNE.maxLamps);
+  for (const { e, at } of lamps) {
+    const lumens = num(e, "brightness_lumens", 300);
+    const range = num(e, "range", 512) * INCH;
+    const colour = srgb(vec(e, "color"));
+    if (e.classname === "light_omni2") {
+      const l = new THREE.PointLight(colour, (lumens / (4 * Math.PI)) * SCENE_TUNE.lamp, range, 2);
+      l.position.copy(at);
+      lights.add(l);
+    } else {
+      // A rect or barn light faces its forward axis: a wide spot.
+      const l = new THREE.SpotLight(colour, (lumens / Math.PI) * SCENE_TUNE.lamp, range, Math.PI / 2.6, 0.7, 2);
+      l.position.copy(at);
+      l.target.position.copy(at).add(forwardOf(THREE, e.angles));
+      lights.add(l, l.target);
+    }
+  }
+  scene.add(lights);
+
+  // ---- Materials --------------------------------------------------------------------
+  const fogUniforms = { uFogMax: { value: fogMax }, uFogExp: { value: fogExp } };
+  const textures = new Set<ThreeNS.Texture>();
+  root.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    if (!m.isMesh) return;
+    // One mesh per material, spread across the map: their bounding spheres
+    // are huge, so culling buys little — but it is still right for the far
+    // side of the scene behind the camera.
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    for (const mat of mats as ThreeNS.MeshStandardMaterial[]) {
+      for (const k of ["map", "normalMap", "emissiveMap"] as const) {
+        const t = mat[k];
+        if (t) {
+          textures.add(t);
+          t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+        }
+      }
+      if (mat.emissiveMap) mat.emissiveIntensity = SCENE_TUNE.emissive;
+      // CS2's fog: a falloff exponent and a ceiling (fogmaxopacity) on
+      // three's linear ramp.
+      mat.onBeforeCompile = (shader) => {
+        Object.assign(shader.uniforms, fogUniforms);
+        shader.fragmentShader = shader.fragmentShader
+          .replace("#include <fog_pars_fragment>", "#include <fog_pars_fragment>\nuniform float uFogMax, uFogExp;")
+          .replace(
+            "#include <fog_fragment>",
+            `#ifdef USE_FOG
+               float vfog = pow( saturate( ( vFogDepth - fogNear ) / max( fogFar - fogNear, 1e-3 ) ), uFogExp ) * uFogMax;
+               gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, vfog );
+             #endif`,
+          );
+      };
+      mat.customProgramCacheKey = () => "vanityfog1";
+    }
+  });
+  scene.add(root);
+  scene.updateMatrixWorld(true);
+
+  // ---- Reflections at the marker ----------------------------------------------------
+  // Shaders compiled before anything is shown, off the frame that first draws
+  // them where the browser can (KHR_parallel_shader_compile).
+  await renderer.compileAsync(scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
+  // The renderer is shared and other viewers draw between awaits: its state
+  // is read and put back within this one synchronous stretch.
+  const prevTarget = renderer.getRenderTarget();
+  const prevClear = renderer.getClearColor(new THREE.Color());
+  const prevAlpha = renderer.getClearAlpha();
+  const cubeRT = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
+  const cube = new THREE.CubeCamera(0.05, 400, cubeRT);
+  cube.position.copy(marker);
+  renderer.setClearColor(sky, 1);
+  cube.update(renderer, scene);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const env = pmrem.fromCubemap(cubeRT.texture).texture;
+  pmrem.dispose();
+  cubeRT.dispose();
+  renderer.setRenderTarget(prevTarget);
+  renderer.setClearColor(prevClear, prevAlpha);
+
+  // The scene's own wet stone reflects the same probe (captured before it
+  // had one, so it reflects the scene once — enough for a sheen).
+  scene.environment = env;
+  scene.environmentIntensity = SCENE_TUNE.envSelf;
+  // ...which is a new set of programs: compiled now, not on the first frame.
+  await renderer.compileAsync(scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
+
+  const rainE = ents.find((e) => e.classname === "info_map_parameters");
+  const value: VanityScene = {
+    map,
+    scene,
+    marker,
+    toCamera,
+    fov,
+    camDistance,
+    dof,
+    sky,
+    rain: rainE
+      ? {
+          strength: num(rainE, "envrainstrength", 0),
+          coverage: num(rainE, "envwetnesscoverage", 0),
+          drying: num(rainE, "envwetnessdryingamount", 0),
+        }
+      : null,
+    env,
+    bytes,
+  };
+  holder.value = value;
+  holder.dispose = () => {
+    env.dispose();
+    scene.traverse((o) => {
+      const m = o as ThreeNS.Mesh;
+      if (!m.isMesh) return;
+      m.geometry.dispose();
+      for (const mat of Array.isArray(m.material) ? m.material : [m.material]) mat.dispose();
+    });
+    for (const t of textures) t.dispose();
+    holder.value = null;
+  };
+  return value;
+}
+
+/**
+ * Light levels, dialled against the game's own picture of this scene
+ * (src/assets/backdrops/ancient-night.jpg) under the preset's exposure. The
+ * game's lightmaps (bounce, the lamps' baked contribution) are not in the
+ * export, so these stand in for them; they are not the entities' raw numbers.
+ */
+export const SCENE_TUNE = {
+  /** The fog colour as lit. */
+  fog: 0.3,
+  /** The sky (no geometry), against the raw fog colour. */
+  sky: 0.35,
+  /** light_environment brightness → three directional intensity. */
+  sun: 1.6,
+  /** Hemisphere fill in the sky's colour (the baked bounce). */
+  hemi: 6,
+  /** Lumens → candela, scaled. */
+  lamp: 0.25,
+  emissive: 2.5,
+  /** The scene's own reflections of its probe. */
+  envSelf: 0.5,
+  maxLamps: 10,
+  /** Depth of field at its widest, as a fraction of the pane's height. */
+  blur: 0.02,
+};
+
+// ---- Per viewer: the perspective pass and the screen quad --------------------------
+
+export interface VanityBackdrop {
+  /** The quad to add to the item's scene. Hidden until a scene is shown. */
+  readonly mesh: ThreeNS.Mesh;
+  /** Point at a loaded scene (or none). `viewDir` is the item camera's
+   *  opening direction from its target, for lining the game's camera up. */
+  setScene(v: VanityScene | null, viewDir: ThreeNS.Vector3): void;
+  /** The yaw that maps the scene onto the viewer's world — the reflections
+   *  must turn by it too (scene.environmentRotation). */
+  readonly yaw: number;
+  /** Render the scene for this frame's camera, if anything changed. */
+  update(
+    renderer: ThreeNS.WebGLRenderer,
+    cam: { position: ThreeNS.Vector3; quaternion: ThreeNS.Quaternion; target: ThreeNS.Vector3; ortho: ThreeNS.OrthographicCamera },
+    cssW: number,
+    cssH: number,
+    itemRadius: number,
+  ): void;
+  /** Frames the scene was actually re-rendered in, for the perf numbers. */
+  readonly renders: number;
+  dispose(): void;
+}
+
+export function createVanityBackdrop(THREE: Three): VanityBackdrop {
+  let v: VanityScene | null = null;
+  let yaw = 0;
+  let renders = 0;
+  const frame = new THREE.Group();
+  const persp = new THREE.PerspectiveCamera(35, 1, 0.05, 400);
+  frame.add(persp);
+  let rtScene: ThreeNS.WebGLRenderTarget | null = null;
+  let rtBlur: ThreeNS.WebGLRenderTarget | null = null;
+  // The last camera a frame was rendered for: a new frame renders only when
+  // this changes.
+  const lastWorld = new Float64Array(16);
+  const lastProj = new Float64Array(16);
+  let dirty = true;
+  const clear = new THREE.Color();
+
+  const dofMat = new THREE.ShaderMaterial({
+    depthTest: false,
+    depthWrite: false,
+    uniforms: {
+      tColor: { value: null },
+      tDepth: { value: null },
+      uNear: { value: 0.05 },
+      uFar: { value: 400 },
+      uCrisp: { value: 4 },
+      uBlurry: { value: 5 },
+      uMaxR: { value: SCENE_TUNE.blur },
+      uAspect: { value: 1 },
+      uTexelY: { value: 1 / 512 },
+    },
+    vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
+    fragmentShader: /* glsl */ `
+      #include <packing>
+      varying vec2 vUv;
+      uniform sampler2D tColor;
+      uniform sampler2D tDepth;
+      uniform float uNear, uFar, uCrisp, uBlurry, uMaxR, uAspect, uTexelY;
+      float coc( vec2 uv ) {
+        float z = - perspectiveDepthToViewZ( texture2D( tDepth, uv ).x, uNear, uFar );
+        return smoothstep( uCrisp, uBlurry, z );
+      }
+      void main() {
+        float c0 = coc( vUv );
+        float r = c0 * uMaxR;
+        vec4 base = texture2D( tColor, vUv );
+        if ( r < uTexelY ) { gl_FragColor = base; return; }
+        // A disc of taps on the golden angle, from a mip level that makes
+        // neighbouring taps overlap — a smooth bokeh from sixteen reads.
+        float lod = clamp( log2( r / uTexelY / 3.0 ), 0.0, 5.0 );
+        vec3 acc = vec3( 0.0 );
+        float wsum = 0.0;
+        for ( int i = 0; i < 16; i ++ ) {
+          float fi = float( i );
+          float a = fi * 2.39996323;
+          float rr = sqrt( ( fi + 0.5 ) / 16.0 ) * r;
+          vec2 uv = vUv + vec2( cos( a ) / uAspect, sin( a ) ) * rr;
+          // A sharper (nearer) sample does not bleed into a blurred one.
+          float w = smoothstep( 0.0, 0.5, coc( uv ) / max( c0, 1e-3 ) );
+          acc += textureLod( tColor, uv, lod ).rgb * w;
+          wsum += w;
+        }
+        gl_FragColor = vec4( wsum > 0.0 ? acc / wsum : base.rgb, 1.0 );
+      }`,
+  });
+  const dofScene = new THREE.Scene();
+  const dofQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), dofMat);
+  dofQuad.frustumCulled = false;
+  dofScene.add(dofQuad);
+  const dofCam = new THREE.Camera();
+
+  const quadMat = new THREE.ShaderMaterial({
+    depthTest: false,
+    depthWrite: false,
+    uniforms: { tScene: { value: null } },
+    vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 1.0, 1.0); }",
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      uniform sampler2D tScene;
+      void main() {
+        gl_FragColor = vec4( texture2D( tScene, vUv ).rgb, 1.0 );
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), quadMat);
+  mesh.frustumCulled = false;
+  // Behind everything, including the item's own transparent passes.
+  mesh.renderOrder = -1000;
+  mesh.visible = false;
+
+  const ensureTargets = (w: number, h: number) => {
+    if (rtScene && rtScene.width === w && rtScene.height === h) return;
+    rtScene?.dispose();
+    rtBlur?.dispose();
+    rtScene = new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.HalfFloatType,
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      depthTexture: new THREE.DepthTexture(w, h),
+    });
+    rtBlur = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false });
+    quadMat.uniforms.tScene.value = rtBlur.texture;
+    dirty = true;
+  };
+
+  return {
+    mesh,
+    get yaw() {
+      return yaw;
+    },
+    get renders() {
+      return renders;
+    },
+    setScene(next, viewDir) {
+      v = next;
+      dirty = true;
+      mesh.visible = !!next;
+      if (!next) return;
+      // Turn the scene so the game's own item camera is where this viewer's
+      // camera opens: p_viewer = Ry(yaw) · (p_scene − marker).
+      const heading = (d: ThreeNS.Vector3) => Math.atan2(d.x, d.z);
+      yaw = heading(viewDir) - heading(next.toCamera);
+      frame.position.copy(next.marker);
+      frame.rotation.set(0, -yaw, 0);
+      persp.fov = next.fov;
+    },
+    update(renderer, cam, cssW, cssH, itemRadius) {
+      if (!v || !mesh.visible) return;
+      const dpr = renderer.getPixelRatio();
+      // Half the drawing buffer, at most ~1000 rows: it is mostly out of
+      // focus, and the in-focus part is a backdrop, not the subject.
+      const s = Math.min(0.5, 1000 / Math.max(1, cssH * dpr));
+      const w = Math.max(16, Math.round(cssW * dpr * s));
+      const h = Math.max(16, Math.round(cssH * dpr * s));
+      ensureTargets(w, h);
+      // The perspective camera that frames, at the item, what the
+      // orthographic one frames.
+      const o = cam.ortho;
+      const halfH = (o.top - o.bottom) / (2 * o.zoom);
+      const d = halfH / Math.tan(((v.fov * Math.PI) / 180) / 2);
+      persp.quaternion.copy(cam.quaternion);
+      persp.position.copy(cam.position).sub(cam.target).normalize().multiplyScalar(d).add(cam.target);
+      persp.aspect = (o.right - o.left) / (o.top - o.bottom);
+      persp.near = Math.max(0.03, d - itemRadius * 0.6);
+      persp.far = 400;
+      if (o.view?.enabled) persp.setViewOffset(o.view.fullWidth, o.view.fullHeight, o.view.offsetX, o.view.offsetY, o.view.width, o.view.height);
+      else persp.clearViewOffset();
+      persp.updateProjectionMatrix();
+      frame.updateMatrixWorld(true);
+      const wm = persp.matrixWorld.elements;
+      const pm = persp.projectionMatrix.elements;
+      let same = !dirty;
+      for (let i = 0; i < 16 && same; i++) same = wm[i] === lastWorld[i] && pm[i] === lastProj[i];
+      if (same) return;
+      for (let i = 0; i < 16; i++) {
+        lastWorld[i] = wm[i];
+        lastProj[i] = pm[i];
+      }
+      dirty = false;
+      renders++;
+      const prevTarget = renderer.getRenderTarget();
+      renderer.getClearColor(clear);
+      const prevAlpha = renderer.getClearAlpha();
+      const prevAuto = renderer.autoClear;
+      renderer.autoClear = true;
+      renderer.setClearColor(v.sky, 1);
+      renderer.setRenderTarget(rtScene);
+      renderer.render(v.scene, persp);
+      // Depth of field, re-based on the focus distance: the game's numbers
+      // are from ITS camera, which stands camDistance from the item.
+      const u = dofMat.uniforms;
+      u.tColor.value = rtScene!.texture;
+      u.tDepth.value = rtScene!.depthTexture;
+      u.uNear.value = persp.near;
+      u.uFar.value = persp.far;
+      u.uCrisp.value = d + Math.max(0.5, v.dof.farCrisp - v.camDistance);
+      u.uBlurry.value = d + Math.max(1, v.dof.farBlurry - v.camDistance);
+      u.uAspect.value = w / h;
+      u.uTexelY.value = 1 / h;
+      u.uMaxR.value = SCENE_TUNE.blur;
+      renderer.setRenderTarget(rtBlur);
+      renderer.render(dofScene, dofCam);
+      renderer.setRenderTarget(prevTarget);
+      renderer.setClearColor(clear, prevAlpha);
+      renderer.autoClear = prevAuto;
+    },
+    dispose() {
+      rtScene?.depthTexture?.dispose();
+      rtScene?.dispose();
+      rtBlur?.dispose();
+      rtScene = rtBlur = null;
+      dofMat.dispose();
+      dofQuad.geometry.dispose();
+      quadMat.dispose();
+      mesh.geometry.dispose();
+      mesh.removeFromParent();
+      v = null;
+    },
+  };
+}
