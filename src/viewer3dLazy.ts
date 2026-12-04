@@ -69,6 +69,9 @@ export const mountViewer: typeof Viewer3d.mountViewer = (...args) => viewer3d().
 
 export const snapshotModel: typeof Viewer3d.snapshotModel = (...args) => viewer3d().then((m) => m.snapshotModel(...args));
 
+/** LCrew fork: a weapon case model for the case opening — see viewer3d's loadCaseModel. */
+export const loadCaseModel: typeof Viewer3d.loadCaseModel = (...args) => viewer3d().then((m) => m.loadCaseModel(...args));
+
 /** Forces the load, which is free in practice: both callers bake immediately
  *  after, and a bake needs the module regardless. */
 export const viewersIdle: typeof Viewer3d.viewersIdle = () => viewer3d().then((m) => m.viewersIdle());

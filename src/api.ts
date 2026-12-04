@@ -829,6 +829,61 @@ export const fetchCollection = (key: string) =>
     skins: r.skins ?? [],
   }));
 
+// ---- LCrew fork: weapon case openings ----------------------------------------
+// Served by backend/src/cases.ts. A backend without it answers 404, which reads
+// as an empty shelf here rather than an error: the Cases screen says so.
+
+/** One case on the shelf. */
+export interface CaseSummary {
+  id: number;
+  /** Definition index: the key the extraction's case manifest (cases.json) uses. */
+  def: number | null;
+  name: string;
+  image: string | null;
+  rarity: string;
+  /** Finishes it holds, not counting the rare special pool. */
+  count: number;
+  /** Has a ★ Rare Special Item. */
+  special: boolean;
+  key: { id: number; name: string; image: string | null } | null;
+}
+
+/** cs2-lib rarity names: "rare" is Mil-Spec, "mythical" Restricted, "legendary"
+ *  Classified, "ancient" Covert; "special" is the ★ knife/gloves pool. */
+export interface CaseTier {
+  rarity: string;
+  /** Chance of this tier, 0..1. */
+  chance: number;
+  items: Skin[];
+}
+
+export interface CaseDetail extends CaseSummary {
+  /** Highest tier first, the rare special pool last. */
+  tiers: CaseTier[];
+  statTrakChance: number;
+}
+
+export interface CaseRoll {
+  itemId: number;
+  rarity: string;
+  special: boolean;
+  wear: number | null;
+  seed: number | null;
+  statTrak: boolean;
+}
+
+export const fetchCases = () =>
+  request<CaseSummary[]>("/cases")
+    .then((r) => (Array.isArray(r) ? r : []))
+    .catch(() => [] as CaseSummary[]);
+
+export const fetchCase = (id: number) =>
+  request<CaseDetail>(`/cases/${id}`).then((r) => ({ ...r, tiers: r.tiers ?? [] }));
+
+/** Opens one: the server rolls it and stores the result in the inventory. */
+export const openCase = (id: number) =>
+  request<{ item: InventoryItem; roll: CaseRoll }>(`/cases/${id}/open`, { method: "POST" });
+
 export const fetchLoadout = () => request<LoadoutEntry[]>("/loadout");
 
 // ---- Inventory (owned instances) ----

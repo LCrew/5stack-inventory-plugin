@@ -281,7 +281,7 @@ const collectionFacet = (i: (typeof items)[number]) => {
  * `legacyPaint` are constant on gloves (0 of 104 carry either) and so cost that
  * catalog nothing but a field it can ignore.
  */
-function paintedListing(i: (typeof items)[number]): CatalogSkin {
+export function paintedListing(i: (typeof items)[number]): CatalogSkin {
   return {
     id: i.id,
     name: i.name,

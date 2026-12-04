@@ -267,8 +267,13 @@ function toSourceSpace(buf) {
     throw new Error("secondary skeletons from animation-graph clips: export with --gltf_animation_list");
   }
 
-  const dropped = (doc.animations ?? []).filter((an) => (an.name ?? "").includes("/")).length;
-  doc.animations = (doc.animations ?? []).filter((an) => !(an.name ?? "").includes("/"));
+  // GLB_KEEP_GRAPH_CLIPS=1 keeps them (LCrew fork, the case-assets step): a
+  // weapon case opens its lid from its animation graph, and until a real export
+  // shows which name that clip has, dropping every graph clip could drop it.
+  const keepGraph = process.env.GLB_KEEP_GRAPH_CLIPS === "1";
+  const isGraphClip = (an) => !keepGraph && (an.name ?? "").includes("/");
+  const dropped = (doc.animations ?? []).filter(isGraphClip).length;
+  doc.animations = (doc.animations ?? []).filter((an) => !isGraphClip(an));
   if (!doc.animations.length) {
     delete doc.animations;
   }

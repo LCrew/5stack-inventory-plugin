@@ -145,6 +145,7 @@ import {
   highlightIndex,
   highlightIdByName,
 } from "./catalog.ts";
+import { getCase, listCases, rollCase } from "./cases.ts";
 
 // Per-request in/out logging drowns out everything the app actually says
 // (two lines per request, and the SPA polls). Errors and explicit app.log.*
@@ -2627,6 +2628,47 @@ app.post<{ Body: Partial<ItemRow> }>("/api/inventory/craft", async (request, rep
     ],
   );
   return instanceResponse(identity.steamId, rows[0]);
+});
+
+// ---- LCrew fork: weapon case openings ----------------------------------------
+// The shelf and one case's contents are catalog data (no sign-in needed); an
+// opening is a craft the SERVER rolls — see cases.ts for the odds. The roll is
+// stored as an ordinary crafted item, so everything that handles a crafted skin
+// (cards, 3D, equipping, the game-server feed) handles an unboxed one unchanged.
+app.get("/api/cases", async () => listCases());
+app.get<{ Params: { id: string } }>("/api/cases/:id", async (request, reply) => {
+  const c = getCase(Number(request.params.id));
+  return c ?? reply.status(404).send({ error: "unknown case" });
+});
+app.post<{ Params: { id: string } }>("/api/cases/:id/open", async (request, reply) => {
+  const identity = await getIdentity(request);
+  if (!identity) {
+    return reply.status(401).send({ error: "unauthorized" });
+  }
+  const roll = rollCase(Number(request.params.id));
+  if (!roll) {
+    return reply.status(404).send({ error: "unknown case" });
+  }
+  if (!isOwnable(roll.itemId)) {
+    return reply.status(400).send({ error: "That item can't be owned." });
+  }
+  // Same checks a craft goes through: cs2-lib rolled these inside the finish's
+  // own ranges, so a failure here is a library disagreement worth surfacing.
+  const checked = validateCraftAttrs(roll.itemId, {
+    wear: roll.wear ?? undefined,
+    seed: roll.seed ?? undefined,
+    stattrak: roll.statTrak,
+  });
+  if ("error" in checked) {
+    return reply.status(500).send({ error: checked.error });
+  }
+  const { rows } = await pool.query<ItemRow>(
+    `INSERT INTO inventory.owned_items (steam_id, item_id, wear, seed, stattrak)
+     VALUES ($1,$2,$3,$4,$5)
+     RETURNING id, item_id, wear, seed, stattrak, stattrak_count, souvenir, highlight, nametag, style, upgrade_level, stickers, charm_id, charm_offset, patches, sticker_group`,
+    [identity.steamId, roll.itemId, checked.clean.wear ?? null, checked.clean.seed ?? null, checked.clean.stattrak ?? false],
+  );
+  return { item: await instanceResponse(identity.steamId, rows[0]), roll };
 });
 
 // Update a crafted instance (StatTrak / wear / pattern / nametag). Reflects

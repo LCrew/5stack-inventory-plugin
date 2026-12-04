@@ -521,6 +521,8 @@ const STEP_LABELS: Record<string, string> = {
   // label that only mentions weapons reads as a hang rather than as progress.
   "decompile-models": "Decompiling weapons, agents & gloves",
   "rename-models": "Mapping models to catalog keys",
+  // LCrew fork: the case opening's models, clips and sounds.
+  "case-assets": "Extracting weapon cases & opening sounds",
   "model-textures": "Compressing model textures",
   "composite-inputs": "Extracting composite inputs",
   "inputs-2048": "Making 2048 composite inputs",

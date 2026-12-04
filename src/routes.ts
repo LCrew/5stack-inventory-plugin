@@ -28,6 +28,8 @@ export type Route =
   | { name: "armory" }
   /** The sticker board: lay stickers out on a measuring mat and group them. */
   | { name: "stickerCrafts" }
+  /** LCrew fork: the weapon case shelf; `caseId` is the case being opened. */
+  | { name: "cases"; caseId: number | null }
   | { name: "item"; id: string; modal: ItemModal }
   | { name: "draft"; skinId: number }
   | { name: "admin"; section: string };
@@ -57,6 +59,9 @@ export function parsePath(path: string): Route {
   // Checked before the draft pattern so the two can share the segment.
   if (path === "/craft" || path === "/craft/") return { name: "armory" };
   if (path === "/sticker-crafts") return { name: "stickerCrafts" };
+  if (path === "/cases" || path === "/cases/") return { name: "cases", caseId: null };
+  const caseOpen = path.match(/^\/cases\/(\d+)$/);
+  if (caseOpen) return { name: "cases", caseId: Number(caseOpen[1]) };
   const draft = path.match(/^\/craft\/(\d+)$/);
   if (draft) return { name: "draft", skinId: Number(draft[1]) };
 
@@ -85,6 +90,8 @@ export function buildPath(route: Route): string {
       return "/craft";
     case "stickerCrafts":
       return "/sticker-crafts";
+    case "cases":
+      return route.caseId == null ? "/cases" : `/cases/${route.caseId}`;
     case "item":
       return route.modal === "detail"
         ? `/items/${encodeURIComponent(route.id)}`
@@ -97,7 +104,7 @@ export function buildPath(route: Route): string {
 }
 
 /** Which top-level screen renders behind whatever modal is open. */
-export function screenFor(route: Route): "grid" | "focus" | "inventory" | "armory" | "stickers" | "admin" {
+export function screenFor(route: Route): "grid" | "focus" | "inventory" | "armory" | "stickers" | "cases" | "admin" {
   switch (route.name) {
     case "focus":
       return "focus";
@@ -107,6 +114,8 @@ export function screenFor(route: Route): "grid" | "focus" | "inventory" | "armor
       return "armory";
     case "stickerCrafts":
       return "stickers";
+    case "cases":
+      return "cases";
     case "admin":
       return "admin";
     // An item modal is layered over the inventory; a draft over wherever you
