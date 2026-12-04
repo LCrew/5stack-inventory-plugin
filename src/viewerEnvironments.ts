@@ -432,7 +432,9 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     ancientNight,
     {
       ...ANCIENT_NIGHT_LIGHT,
-      vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6, view: ANCIENT_NIGHT_VIEW },
+      // env 3.2: the scene is as dark as the game's now (its own lighting,
+      // src/vanityLight.ts), and its reflections on the item with it.
+      vanity: { map: "de_ancient_night_vanity", rain: true, env: 3.2, view: ANCIENT_NIGHT_VIEW },
     },
   ),
   cs2Scene(

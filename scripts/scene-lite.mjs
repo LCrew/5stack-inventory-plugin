@@ -1,37 +1,63 @@
 // A CS2 vanity scene, cut down to what the 3D viewer draws behind an item.
 //
 // The vanity-scenes step exports a scene's world as the CLI writes it: every
-// vertex stream the engine has (tangents, three lightmap/blend UV sets, the
-// foliage's wind weights in COLOR_0), every material's colour, normal and
-// packed rough/metal/AO maps at full size. For de_ancient_night_vanity that is
-// a 102 MB GLB and 566 MB of textures (lossless WebP) — fine for a bake, and
-// far too much to send a browser for a backdrop that is drawn at a fraction of
-// the pane's resolution and mostly out of focus.
+// vertex stream the engine has (tangents, lightmap/blend UV sets, vertex paint),
+// every material's colour, normal and packed rough/metal/AO maps at full size.
+// For de_ancient_night_vanity that is a 102 MB GLB and 566 MB of textures
+// (lossless WebP) — fine for a bake, and far too much to send a browser for a
+// backdrop.
 //
 // This writes <map>.view.glb beside it, with:
 //   - the scenery only: the preview models the game places with entities
 //     (skinned: the pets, the eggs, their basket), the additive light shafts,
-//     decals, the black unlit shells and the baking helpers are dropped;
+//     decals, the black unlit shells, the baking helpers and a prop's coarser
+//     levels of detail are dropped; the sheets laid on walls (signs, ivy
+//     stems: csgo_static_overlay) are kept, lifted a few millimetres off them;
 //   - POSITION, NORMAL (8-bit, KHR_mesh_quantization), TEXCOORD_0 and 16-bit
-//     indices where they fit — no tangents, no lightmap/blend UVs, no COLOR_0
-//     (on this export it is wind animation weights, not colour);
-//   - colour, normal and self-illum maps only, re-encoded as lossy WebP at
-//     most MAX_TEX on a side (normals half that), under scenes/<map>/
-//     (rough/metal/AO dropped: a constant per shader family stands in — see
-//     roughnessFor);
-//   - the entity lump, parsed — markers, cameras, lights, fog, the map's
+//     indices where they fit — no tangents;
+//   - ITS LIGHTING (scene-light.mjs): CS2's own baked lightmaps where the step
+//     decoded them (SCENE_LIGHT) — the lightmap UV as TEXCOORD_1, the lightmaps
+//     under scenes/<map>/ — and, for everything they do not cover (all of it,
+//     when there are none), a light computed here per vertex from rays cast
+//     against the scene (`_LIGHT`); the sun and the lamps in the extras;
+//   - the vertex stream CS2's blend shaders mix their layers by, where a
+//     primitive uses it: `_BLEND` (how much of the material's second layer —
+//     moss over stone, brick under plaster);
+//   - colour, normal, packed occlusion/roughness/metalness and self-illum maps,
+//     re-encoded as lossy WebP AT THE SIZE THE VIEW NEEDS: a texture is as big
+//     as the nearest surface wearing it is drawn (texSizes), up to
+//     SCENE_MAX_TEX, all of them within SCENE_TEX_MEM_MB of GPU memory;
+//   - the layers the export does not tie to a material — a blend's second
+//     colour, a window's frame, mask and room (csgo_simple_3layer_parallax), a
+//     pane's dust and tint (csgo_glass) — as textures named in the material's
+//     extras (the viewer's shaders read them; a glTF viewer ignores them);
+//   - the entity lump, parsed — markers, cameras, lights, fog, sky, the map's
 //     rain parameters — in scenes[0].extras.vanity, which three hands the
 //     viewer as gltf.scene.userData. The viewer decides which of them to use.
+//
+// The file stays a plain glTF any viewer draws (and the viewer before this one
+// still reads): everything new is a custom attribute, an extra, or a file of
+// its own.
 //
 //   node scripts/scene-lite.mjs <map>.glb <map>.json <models root> <out .view.glb> <out texture dir> <uri prefix>
 //
 // <models root> is where the export's textures were copied (flat, .png or the
-// lossless .webp model-textures turns them into). Needs `cwebp`.
+// lossless .webp model-textures turns them into). SCENE_EXTRA_TEX names a
+// folder of the extra layers' textures (flat, by the .vtex's base name) and
+// SCENE_LIGHT the scene's decoded lighting. Needs `cwebp`.
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { loadSceneLight } from "./scene-light.mjs";
 
-const MAX_TEX = Number(process.env.SCENE_MAX_TEX ?? 512);
+/** The largest a texture is sent at, on its longer side. */
+const MAX_TEX = Number(process.env.SCENE_MAX_TEX ?? 2048);
+/** The rows the viewer draws a scene at (vanityScene.ts), which is what a
+ *  texture's size is measured against. */
+const SCREEN_H = Number(process.env.SCENE_SCREEN_H ?? 1200);
+/** GPU memory the cut's textures may take, mip chains included. */
+const TEX_MEM_MB = Number(process.env.SCENE_TEX_MEM_MB ?? 256);
+const EXTRA_TEX = process.env.SCENE_EXTRA_TEX ?? "";
 
 const [srcGlb, reportPath, texRoot, outGlb, outTexDir, uriPrefix] = process.argv.slice(2);
 if (!uriPrefix) {
@@ -162,7 +188,7 @@ const ENTITY_KEYS = {
 // ---- What to keep -------------------------------------------------------------------
 
 /** Shader families that are not scenery a backdrop wants. */
-const DROP_SHADERS = /^(csgo_effects|csgo_static_overlay|csgo_black_unlit|csgo_character|csgo_decal|csgo_sprite)/;
+const DROP_SHADERS = /^(csgo_effects|csgo_black_unlit|csgo_character|csgo_decal|csgo_sprite)/;
 /** Baking helpers and tool geometry, by node or material name. */
 const DROP_NAMES = /blocklight|steam_backdrop|_physics|toolsskybox|tools\/|clip/i;
 
@@ -170,9 +196,27 @@ const shaderOf = (m) => m?.extras?.vmat?.ShaderName ?? "";
 const intParams = (m) => m?.extras?.vmat?.IntParams ?? {};
 
 /**
- * Roughness for a material whose rough/metal map is not sent. The scene is
- * mostly wet stone (F_WETNESS) and leaves; a wet surface's sheen is what makes
- * a night street read as one, so it gets the glossiest number.
+ * AN OVERLAY (csgo_static_overlay): a sheet laid on a wall — a shop's sign, the
+ * ivy's stems, the streaks under a sill. Kept when it is one a glTF material
+ * can say: blended by its alpha (F_BLEND_MODE 1) or cut out by it (2). The
+ * others multiply into what is behind them. Returns the alphaMode, or null.
+ */
+function overlayMode(m) {
+  if (!/^csgo_static_overlay/.test(shaderOf(m))) return null;
+  return { 1: "BLEND", 2: "MASK" }[intParams(m).F_BLEND_MODE] ?? null;
+}
+/** Is this primitive's material scenery the cut draws? */
+function drawn(m) {
+  if (DROP_SHADERS.test(shaderOf(m)) || DROP_NAMES.test(m?.name ?? "")) return false;
+  return !/^csgo_static_overlay/.test(shaderOf(m)) || overlayMode(m) !== null;
+}
+/** How far an overlay is lifted off its wall, metres: it is coplanar with it. */
+const OVERLAY_LIFT_M = 0.004;
+
+/**
+ * Roughness for a material the export gave no rough/metal map. A wet surface's
+ * sheen is what makes a night street read as one, so it gets the glossiest
+ * number.
  */
 function roughnessFor(m) {
   if (intParams(m).F_WETNESS) return 0.42;
@@ -183,7 +227,10 @@ function roughnessFor(m) {
 // ---- Images --------------------------------------------------------------------------
 
 function imageSize(file) {
-  const b = fs.readFileSync(file);
+  const fd = fs.openSync(file, "r");
+  const b = Buffer.alloc(64);
+  fs.readSync(fd, b, 0, 64, 0);
+  fs.closeSync(fd);
   if (b.toString("ascii", 1, 4) === "PNG") return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
   if (b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP") {
     const kind = b.toString("ascii", 12, 16);
@@ -197,12 +244,16 @@ function imageSize(file) {
   return null;
 }
 
+/** A texture's file: an export image's uri, or a material's .vtex path (the
+ *  CLI names a decoded texture by the .vtex's base name). */
 function findSource(uri) {
   const base = path.basename(decodeURIComponent(uri));
   const stem = base.replace(/\.[a-z0-9]+$/i, "");
-  for (const cand of [base, `${stem}.webp`, `${stem}.png`]) {
-    const p = path.join(texRoot, cand);
-    if (fs.existsSync(p)) return p;
+  for (const dir of EXTRA_TEX ? [texRoot, EXTRA_TEX] : [texRoot]) {
+    for (const cand of [base, `${stem}.webp`, `${stem}.png`]) {
+      const p = path.join(dir, cand);
+      if (fs.existsSync(p)) return p;
+    }
   }
   return null;
 }
@@ -225,8 +276,7 @@ const keepNode = (n) => {
   const mesh = doc.meshes[n.mesh];
   return mesh.primitives.some((p) => {
     if (p.attributes.JOINTS_0 !== undefined) return false; // an entity's preview model
-    const m = doc.materials[p.material];
-    return !DROP_SHADERS.test(shaderOf(m)) && !DROP_NAMES.test(m?.name ?? "");
+    return drawn(doc.materials[p.material]);
   });
 };
 
@@ -260,100 +310,270 @@ const pushView = (buf, target) => {
   return out.bufferViews.length - 1;
 };
 
-const matMap = new Map();
-const texMap = new Map();
-const imgMap = new Map();
-let texBytes = 0;
-const writtenImages = [];
+// TEXTURES ARE ASKED FOR FIRST AND ENCODED LAST: how big one is sent depends
+// on how large the nearest surface wearing it is drawn, which is only known
+// once every mesh has been through (texSizes).
+/** role: colour | normal | orm | mask. */
+const wanted = []; // { src, role, need, image }
+const wantedByKey = new Map();
+const texByKey = new Map();
 fs.mkdirSync(outTexDir, { recursive: true });
 
-function liteImage(imgIndex, role) {
-  const key = `${imgIndex}`;
-  if (imgMap.has(key)) return imgMap.get(key);
-  const img = doc.images[imgIndex];
-  const src = img.uri ? findSource(img.uri) : null;
-  if (!src) {
-    imgMap.set(key, -1);
-    return -1;
+function wantTexture(src, role, sampler) {
+  if (!src) return undefined;
+  const key = `${src}|${role}`;
+  let w = wantedByKey.get(key);
+  if (!w) {
+    out.images.push({ name: path.basename(src).replace(/\.[a-z0-9]+$/i, "") });
+    w = { src, role, need: 0, image: out.images.length - 1 };
+    wanted.push(w);
+    wantedByKey.set(key, w);
   }
-  const stem = path.basename(src).replace(/\.[a-z0-9]+$/i, "");
-  const dst = path.join(outTexDir, `${stem}.webp`);
-  const size = imageSize(src) ?? { w: MAX_TEX, h: MAX_TEX };
-  // Normals at half the colour's size: behind depth of field their detail is
-  // the first thing to go, and they are the bulk of the GPU memory.
-  const cap = role === "normal" ? MAX_TEX / 2 : MAX_TEX;
-  const scale = Math.min(1, cap / Math.max(size.w, size.h));
-  const w = Math.max(1, Math.round(size.w * scale));
-  const h = Math.max(1, Math.round(size.h * scale));
-  // Normals keep more bits than colour: a blocky normal reads as a dented
-  // surface, a blocky colour behind depth of field does not read at all.
-  const q = role === "normal" ? "90" : "80";
-  execFileSync("cwebp", ["-quiet", "-q", q, "-alpha_q", "90", "-resize", String(w), String(h), src, "-o", dst]);
-  texBytes += fs.statSync(dst).size;
-  writtenImages.push(path.basename(dst));
-  out.images.push({ name: img.name, uri: `${uriPrefix}${path.basename(dst)}` });
-  const idx = out.images.length - 1;
-  imgMap.set(key, idx);
-  return idx;
+  const tkey = `${w.image}|${sampler ?? "-"}`;
+  let t = texByKey.get(tkey);
+  if (t === undefined) {
+    out.textures.push({ ...(sampler !== undefined ? { sampler } : {}), source: w.image });
+    t = out.textures.length - 1;
+    texByKey.set(tkey, t);
+  }
+  return { index: t, want: w };
 }
 
-function liteTexture(ref, role) {
+/** An export texture reference, as a texture of the cut. */
+function liteTexture(ref, role, wants) {
   if (!ref) return undefined;
   const t = doc.textures[ref.index];
-  const key = `${ref.index}`;
-  let idx = texMap.get(key);
-  if (idx === undefined) {
-    const image = liteImage(t.source, role);
-    if (image < 0) {
-      texMap.set(key, -1);
-      return undefined;
-    }
-    out.textures.push({ ...(t.sampler !== undefined ? { sampler: t.sampler } : {}), source: image });
-    idx = out.textures.length - 1;
-    texMap.set(key, idx);
-  }
-  if (idx < 0) return undefined;
-  return { index: idx, ...(ref.scale !== undefined ? { scale: ref.scale } : {}) };
+  const img = doc.images[t.source];
+  const got = wantTexture(img?.uri ? findSource(img.uri) : null, role, t.sampler);
+  if (!got) return undefined;
+  wants.push(got.want);
+  return { index: got.index, ...(ref.scale !== undefined ? { scale: ref.scale } : {}) };
 }
+
+/** A texture the export left out, by the material's own .vtex path. */
+function extraTexture(vtex, role, wants) {
+  const got = vtex ? wantTexture(findSource(vtex), role, 0) : undefined;
+  if (!got) return undefined;
+  wants.push(got.want);
+  return { index: got.index };
+}
+
+const matMap = new Map();
+/** Per cut material: the textures it wears, and the streams it reads. */
+const matInfo = [];
+const missingLayers = new Set();
 
 function liteMaterial(i) {
   if (matMap.has(i)) return matMap.get(i);
   const m = doc.materials[i];
   const pbr = m.pbrMetallicRoughness ?? {};
   const v = m.extras?.vmat ?? {};
+  const shader = v.ShaderName ?? "";
+  const tp = v.TextureParams ?? {};
+  const fp = v.FloatParams ?? {};
+  const vp = v.VectorParams ?? {};
   const flags = Object.fromEntries(Object.entries(v.IntParams ?? {}).filter(([k]) => k.startsWith("F_")));
+  const wants = [];
+  const info = { wants, blend: false };
+  const overlay = overlayMode(m);
+  const extras = { shader, flags, ...(overlay ? { overlay: true } : {}) };
+
+  let color = liteTexture(pbr.baseColorTexture, "colour", wants);
+  const orm = liteTexture(pbr.metallicRoughnessTexture, "orm", wants);
+  const normal = liteTexture(m.normalTexture, "normal", wants);
+  const emissive = liteTexture(m.emissiveTexture, "colour", wants);
+  const miss = (name) => {
+    if (tp[name]) missingLayers.add(tp[name]);
+    return undefined;
+  };
+
+  if (/_blend/.test(shader) && tp.g_tColor2 && tp.g_tColor2 !== tp.g_tColor1) {
+    // THE SECOND LAYER, by vertex paint (`_BLEND`.x): moss over stone, brick
+    // under plaster. The export ties only the first layer to the material.
+    const color2 = extraTexture(tp.g_tColor2, "colour", wants) ?? miss("g_tColor2");
+    if (color2) {
+      info.blend = true;
+      extras.blend = {
+        color: color2,
+        ...(vp.g_vTextureColorTint2 ? { tint: vp.g_vTextureColorTint2.slice(0, 3) } : {}),
+        ...(vp.g_vTexCoordScale2 ? { scale: vp.g_vTexCoordScale2.slice(0, 2) } : {}),
+        ...(fp.g_flBlendSoftness2 !== undefined ? { softness: fp.g_flBlendSoftness2 } : {}),
+      };
+    }
+  } else if (/3layer_parallax/.test(shader)) {
+    // A WINDOW: a frame and pane (layer 0, where its mask is white) over a
+    // curtain (layer 1, by its alpha) over the room (layer 2), each drawn a
+    // depth behind the surface. The export hands layer 1 over as the base
+    // colour — a lit white curtain across the whole window.
+    const frame = extraTexture(tp.g_tColor, "colour", wants) ?? miss("g_tColor");
+    const mask = extraTexture(tp.g_tLayer0Mask, "mask", wants) ?? miss("g_tLayer0Mask");
+    const layer1 = extraTexture(tp.g_tLayer1Color, "colour", wants) ?? color;
+    const layer2 = extraTexture(tp.g_tLayer2Color, "colour", wants) ?? miss("g_tLayer2Color");
+    extras.window = {
+      ...(mask ? { mask } : {}),
+      ...(layer1 ? { layer1 } : {}),
+      ...(layer2 ? { layer2 } : {}),
+      offset1: fp.g_flLayer1Offset ?? 0,
+      offset2: fp.g_flLayer2Offset ?? 0,
+      emissive1: (vp.g_vLayer1EmissiveTint ?? [1, 1, 1]).slice(0, 3).map((c) => c * (fp.g_flLayer1EmissiveLevel ?? 0)),
+      emissive2: (vp.g_vLayer2EmissiveTint ?? [1, 1, 1]).slice(0, 3).map((c) => c * (fp.g_flLayer2EmissiveLevel ?? 0)),
+    };
+    if (frame) color = frame;
+  } else if (/^csgo_glass/.test(shader)) {
+    // A PANE: dust (its alpha is how opaque) over a tint that colours what is
+    // seen through it.
+    const dust = extraTexture(tp.g_tGlassDust, "colour", wants) ?? miss("g_tGlassDust");
+    const tint = extraTexture(tp.g_tGlassTintColor, "colour", wants) ?? miss("g_tGlassTintColor");
+    extras.glass = { ...(tint ? { tint } : {}), color: (vp.GlassTintColor ?? [1, 1, 1]).slice(0, 3) };
+    if (dust) color = dust;
+  }
+
   const lm = {
     name: m.name,
     pbrMetallicRoughness: {
       ...(pbr.baseColorFactor ? { baseColorFactor: pbr.baseColorFactor } : {}),
-      ...(pbr.baseColorTexture ? { baseColorTexture: liteTexture(pbr.baseColorTexture, "color") } : {}),
-      metallicFactor: 0,
-      roughnessFactor: roughnessFor(m),
+      ...(color ? { baseColorTexture: color } : {}),
+      // With the export's own packed map the factors are the export's (1, 1
+      // unless it says otherwise); without, a constant per shader family.
+      ...(orm
+        ? { metallicRoughnessTexture: orm, metallicFactor: pbr.metallicFactor ?? 1, roughnessFactor: pbr.roughnessFactor ?? 1 }
+        : { metallicFactor: 0, roughnessFactor: roughnessFor(m) }),
     },
-    ...(m.normalTexture ? { normalTexture: liteTexture(m.normalTexture, "normal") } : {}),
-    ...(m.emissiveTexture ? { emissiveTexture: liteTexture(m.emissiveTexture, "color"), emissiveFactor: m.emissiveFactor ?? [1, 1, 1] } : {}),
-    ...(m.alphaMode ? { alphaMode: m.alphaMode } : {}),
+    ...(normal ? { normalTexture: normal } : {}),
+    ...(orm && m.occlusionTexture ? { occlusionTexture: { index: orm.index } } : {}),
+    ...(emissive ? { emissiveTexture: emissive, emissiveFactor: m.emissiveFactor ?? [1, 1, 1] } : {}),
+    ...(overlay ? { alphaMode: overlay } : m.alphaMode ? { alphaMode: m.alphaMode } : {}),
     ...(m.alphaCutoff !== undefined ? { alphaCutoff: m.alphaCutoff } : {}),
     ...(m.doubleSided ? { doubleSided: true } : {}),
-    extras: { shader: v.ShaderName ?? "", flags },
+    extras,
   };
-  for (const k of ["baseColorTexture"]) if (!lm.pbrMetallicRoughness[k]) delete lm.pbrMetallicRoughness[k];
-  for (const k of ["normalTexture", "emissiveTexture"]) if (!lm[k]) delete lm[k];
   out.materials.push(lm);
+  matInfo.push(info);
   matMap.set(i, out.materials.length - 1);
   return out.materials.length - 1;
 }
 
-function liteMesh(meshIndex) {
+/**
+ * How many pixels of the picture one whole repeat of a material's texture
+ * covers, at most, on this primitive: metres per UV unit × the picture's
+ * pixels per metre where the primitive comes nearest a camera. That number IS
+ * the texture size worth sending.
+ */
+function drawnSize(pos, uv, idx, used, matrix) {
+  if (!uv) return 0;
+  let world = 0;
+  let tex = 0;
+  for (let k = 0; k + 2 < idx.length; k += 3) {
+    const a = used[idx[k]] * 3;
+    const b = used[idx[k + 1]] * 3;
+    const c = used[idx[k + 2]] * 3;
+    const e1 = [pos[b] - pos[a], pos[b + 1] - pos[a + 1], pos[b + 2] - pos[a + 2]];
+    const e2 = [pos[c] - pos[a], pos[c + 1] - pos[a + 1], pos[c + 2] - pos[a + 2]];
+    world += Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]);
+    const ua = (a / 3) * 2;
+    const ub = (b / 3) * 2;
+    const uc = (c / 3) * 2;
+    tex += Math.abs((uv[ub] - uv[ua]) * (uv[uc + 1] - uv[ua + 1]) - (uv[uc] - uv[ua]) * (uv[ub + 1] - uv[ua + 1]));
+  }
+  if (!(tex > 1e-9) || !(world > 0)) return 0;
+  const metresPerUv = Math.sqrt(world / tex);
+  let near = Infinity;
+  for (const v of used) {
+    let x = pos[v * 3];
+    let y = pos[v * 3 + 1];
+    let z = pos[v * 3 + 2];
+    if (matrix) [x, y, z] = [matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12], matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13], matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]];
+    for (const e of eyes) {
+      const d = (x - e[0]) ** 2 + (y - e[1]) ** 2 + (z - e[2]) ** 2;
+      if (d < near) near = d;
+    }
+  }
+  const dist = Math.max(EYE_NEAR_M, Math.sqrt(near));
+  return metresPerUv * (SCREEN_H / (2 * dist * Math.tan((eyeFov * Math.PI) / 360)));
+}
+
+/** The export's lightmap UV set on a primitive: its last UV set that is an
+ *  unwrap — inside the unit square, and not a point. (CS2 keeps it after the
+ *  layers' own second UV set; which set a material reads it from is in the
+ *  compiled shader's input signature, which the export does not carry.) */
+function lightmapUv(p, srcIdx) {
+  for (const key of ["TEXCOORD_3", "TEXCOORD_2", "TEXCOORD_1"]) {
+    const ai = p.attributes[key];
+    if (ai === undefined || doc.accessors[ai].type !== "VEC2") continue;
+    const { data } = readAccessor(doc, bin, ai);
+    let lo0 = Infinity, lo1 = Infinity, hi0 = -Infinity, hi1 = -Infinity;
+    for (const v of srcIdx) {
+      const x = data[v * 2];
+      const y = data[v * 2 + 1];
+      if (x < lo0) lo0 = x;
+      if (x > hi0) hi0 = x;
+      if (y < lo1) lo1 = y;
+      if (y > hi1) hi1 = y;
+    }
+    if (lo0 >= -1e-4 && lo1 >= -1e-4 && hi0 <= 1.0001 && hi1 <= 1.0001 && (hi0 - lo0 > 1e-6 || hi1 - lo1 > 1e-6)) return data;
+  }
+  return null;
+}
+
+const stats = { lightmapped: 0, vertexLit: 0, unlit: 0, blended: 0, lodTriangles: 0 };
+
+/**
+ * THE COARSER LEVELS OF DETAIL of a prop, which the export writes beside the
+ * finest: more nodes of the same name, each a mesh of the same material in the
+ * same place with fewer triangles (a scooter at 25k, 13k and 5k). Drawn
+ * together they fight over every pixel. A primitive is one when another of a
+ * node of its name and its material fills the same box with more triangles.
+ * Returns them as `mesh:primitive`.
+ */
+function coarserLods(nodes) {
+  const out = new Set();
+  const byName = new Map();
+  for (const n of nodes) {
+    if (n.mesh === undefined) continue;
+    if (!byName.has(n.name)) byName.set(n.name, []);
+    byName.get(n.name).push(n);
+  }
+  for (const group of byName.values()) {
+    const list = [];
+    const meshes = new Set(group.map((n) => n.mesh));
+    if (group.length < 2 && doc.meshes[group[0].mesh].primitives.length < 2) continue;
+    for (const mi of meshes) {
+      doc.meshes[mi].primitives.forEach((p, i) => {
+        if (p.attributes.JOINTS_0 !== undefined || p.indices === undefined || (p.mode ?? 4) !== 4 || !drawn(doc.materials[p.material])) return;
+        list.push({ key: `${mi}:${i}`, p, b: primBounds(p), n: doc.accessors[p.indices].count });
+      });
+    }
+    for (const a of list) {
+      for (const b of list) {
+        if (a === b || a.p.material !== b.p.material || b.n <= a.n) continue;
+        const diag = Math.hypot(b.b.max[0] - b.b.min[0], b.b.max[1] - b.b.min[1], b.b.max[2] - b.b.min[2]);
+        const tol = 0.04 * diag + 0.02;
+        if ([0, 1, 2].every((c) => Math.abs(a.b.min[c] - b.b.min[c]) <= tol && Math.abs(a.b.max[c] - b.b.max[c]) <= tol)) {
+          out.add(a.key);
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+let lods = new Set();
+
+function liteMesh(meshIndex, matrix) {
   const mesh = doc.meshes[meshIndex];
   const prims = [];
-  for (const p of mesh.primitives) {
+  for (const [primIndex, p] of mesh.primitives.entries()) {
     if (p.attributes.JOINTS_0 !== undefined) continue;
+    if (lods.has(`${meshIndex}:${primIndex}`)) {
+      stats.lodTriangles += doc.accessors[p.indices].count / 3;
+      continue;
+    }
     const m = doc.materials[p.material];
-    if (DROP_SHADERS.test(shaderOf(m)) || DROP_NAMES.test(m?.name ?? "")) continue;
+    if (!drawn(m)) continue;
     if ((p.mode ?? 4) !== 4) continue;
     const pos = readAccessor(doc, bin, p.attributes.POSITION);
     const nrm = p.attributes.NORMAL !== undefined ? readAccessor(doc, bin, p.attributes.NORMAL) : null;
+    const lift = overlayMode(m) && nrm ? OVERLAY_LIFT_M : 0;
     const uv = p.attributes.TEXCOORD_0 !== undefined ? readAccessor(doc, bin, p.attributes.TEXCOORD_0) : null;
     const srcIdx = p.indices !== undefined ? readAccessor(doc, bin, p.indices).data : Float64Array.from({ length: pos.a.count }, (_, k) => k);
     // ONLY THE VERTICES THIS PRIMITIVE DRAWS. The export writes an
@@ -373,6 +593,10 @@ function liteMesh(meshIndex) {
       idx[k] = remap[v];
     }
     const n = used.length;
+    const material = liteMaterial(p.material);
+    const info = matInfo[material];
+    const need = drawnSize(pos.data, uv?.data, idx, used, matrix);
+    for (const w of info.wants) w.need = Math.max(w.need, need || UNMEASURED_PX);
     const attributes = {};
     {
       const buf = Buffer.alloc(n * 12);
@@ -380,7 +604,7 @@ function liteMesh(meshIndex) {
       const hi = [-Infinity, -Infinity, -Infinity];
       for (let k = 0; k < n; k++) {
         for (let c = 0; c < 3; c++) {
-          const x = pos.data[used[k] * 3 + c];
+          const x = pos.data[used[k] * 3 + c] + (lift ? nrm.data[used[k] * 3 + c] * lift : 0);
           buf.writeFloatLE(x, (k * 3 + c) * 4);
           lo[c] = Math.min(lo[c], x);
           hi[c] = Math.max(hi[c], x);
@@ -389,17 +613,24 @@ function liteMesh(meshIndex) {
       out.accessors.push({ bufferView: pushView(buf, 34962), componentType: 5126, count: n, type: "VEC3", min: lo, max: hi });
       attributes.POSITION = out.accessors.length - 1;
     }
-    if (nrm) {
-      // 8-bit, padded to 4 bytes a vertex (the spec's vertex alignment).
+    /** Four bytes a vertex, normalised: a colour-like stream. */
+    const bytes4 = (fill, signed = false) => {
       const buf = Buffer.alloc(n * 4);
-      for (let k = 0; k < n; k++) {
-        const s = used[k] * 3;
-        const l = Math.hypot(nrm.data[s], nrm.data[s + 1], nrm.data[s + 2]) || 1;
-        for (let c = 0; c < 3; c++) buf.writeInt8(Math.round((nrm.data[s + c] / l) * 127), k * 4 + c);
-      }
+      for (let k = 0; k < n; k++) fill(buf, k * 4, used[k]);
       const view = pushView(buf, 34962);
       out.bufferViews[view].byteStride = 4;
-      out.accessors.push({ bufferView: view, componentType: 5120, normalized: true, count: n, type: "VEC3" });
+      return { bufferView: view, componentType: signed ? 5120 : 5121, normalized: true, count: n };
+    };
+    if (nrm) {
+      // 8-bit, padded to 4 bytes a vertex (the spec's vertex alignment).
+      out.accessors.push({
+        ...bytes4((buf, o, v) => {
+          const s = v * 3;
+          const l = Math.hypot(nrm.data[s], nrm.data[s + 1], nrm.data[s + 2]) || 1;
+          for (let c = 0; c < 3; c++) buf.writeInt8(Math.round((nrm.data[s + c] / l) * 127), o + c);
+        }, true),
+        type: "VEC3",
+      });
       attributes.NORMAL = out.accessors.length - 1;
     }
     if (uv) {
@@ -411,6 +642,69 @@ function liteMesh(meshIndex) {
       out.accessors.push({ bufferView: pushView(buf, 34962), componentType: 5126, count: n, type: "VEC2" });
       attributes.TEXCOORD_0 = out.accessors.length - 1;
     }
+    if (light) {
+      // World-space copies for the lighting: what this primitive blocks, and
+      // where its vertices are.
+      const world = new Float32Array(n * 3);
+      const worldN = nrm ? new Float32Array(n * 3) : null;
+      for (let k = 0; k < n; k++) {
+        const s3 = used[k] * 3;
+        const v = [pos.data[s3], pos.data[s3 + 1], pos.data[s3 + 2]];
+        const w = matrix ? [matrix[0] * v[0] + matrix[4] * v[1] + matrix[8] * v[2] + matrix[12], matrix[1] * v[0] + matrix[5] * v[1] + matrix[9] * v[2] + matrix[13], matrix[2] * v[0] + matrix[6] * v[1] + matrix[10] * v[2] + matrix[14]] : v;
+        world.set(w, k * 3);
+        if (worldN) {
+          const q = [nrm.data[s3], nrm.data[s3 + 1], nrm.data[s3 + 2]];
+          worldN.set(matrix ? [matrix[0] * q[0] + matrix[4] * q[1] + matrix[8] * q[2], matrix[1] * q[0] + matrix[5] * q[1] + matrix[9] * q[2], matrix[2] * q[0] + matrix[6] * q[1] + matrix[10] * q[2]] : q, k * 3);
+        }
+      }
+      // Leaves, panes and the sheets on walls let the light by.
+      if (!m?.alphaMode && !overlayMode(m) && !/^csgo_glass/.test(shaderOf(m))) {
+        const tris = new Float32Array(idx.length * 3);
+        for (let k = 0; k < idx.length; k++) tris.set(world.subarray(idx[k] * 3, idx[k] * 3 + 3), k * 3);
+        light.addOccluder(tris);
+      }
+      // CS2's lightmap where the map has one for this surface (TEXCOORD_1),
+      // else a light computed per vertex (`_LIGHT`) — see scene-light.mjs.
+      const lm = light.lightmap ? lightmapUv(p, srcIdx) : null;
+      if (lm) {
+        // 16-bit: a texel of a 4096 lightmap in sixteen steps.
+        const buf = Buffer.alloc(n * 4);
+        for (let k = 0; k < n; k++) {
+          buf.writeUInt16LE(Math.round(Math.min(1, Math.max(0, lm[used[k] * 2] * light.uvScale[0])) * 65535), k * 4);
+          buf.writeUInt16LE(Math.round(Math.min(1, Math.max(0, lm[used[k] * 2 + 1] * light.uvScale[1])) * 65535), k * 4 + 2);
+        }
+        out.accessors.push({ bufferView: pushView(buf, 34962), componentType: 5123, normalized: true, count: n, type: "VEC2" });
+        attributes.TEXCOORD_1 = out.accessors.length - 1;
+        stats.lightmapped += idx.length / 3;
+      } else {
+        // Filled when every mesh is in (the rays need the whole scene).
+        const buf = Buffer.alloc(n * 4, 255);
+        if (light.vertexLight(world, worldN, buf)) {
+          const view = pushView(buf, 34962);
+          out.bufferViews[view].byteStride = 4;
+          out.accessors.push({ bufferView: view, componentType: 5121, normalized: true, count: n, type: "VEC4" });
+          attributes._LIGHT = out.accessors.length - 1;
+          stats.vertexLit += idx.length / 3;
+        } else stats.unlit += idx.length / 3;
+      }
+    }
+    if (info.blend && p.attributes._TEXCOORD_4 !== undefined) {
+      // x: the second layer's share; y: a third layer's; z: wetness; w: how
+      // soft the blend's edge is.
+      const bl = readAccessor(doc, bin, p.attributes._TEXCOORD_4).data;
+      let any = false;
+      for (const v of used) if (bl[v * 4] > 0.02) any = true;
+      if (any) {
+        out.accessors.push({
+          ...bytes4((buf, o, v) => {
+            for (let c = 0; c < 4; c++) buf[o + c] = Math.round(Math.min(1, Math.max(0, bl[v * 4 + c])) * 255);
+          }),
+          type: "VEC4",
+        });
+        attributes._BLEND = out.accessors.length - 1;
+        stats.blended += idx.length / 3;
+      }
+    }
     const small = n <= 65535;
     const ib = Buffer.alloc(idx.length * (small ? 2 : 4));
     for (let k = 0; k < idx.length; k++) {
@@ -418,11 +712,68 @@ function liteMesh(meshIndex) {
       else ib.writeUInt32LE(idx[k], k * 4);
     }
     out.accessors.push({ bufferView: pushView(ib, 34963), componentType: small ? 5123 : 5125, count: idx.length, type: "SCALAR" });
-    prims.push({ attributes, indices: out.accessors.length - 1, material: liteMaterial(p.material) });
+    prims.push({ attributes, indices: out.accessors.length - 1, material });
   }
   if (!prims.length) return -1;
   out.meshes.push({ name: mesh.name, primitives: prims });
   return out.meshes.length - 1;
+}
+
+/**
+ * THE SIZE EACH TEXTURE IS SENT AT. `need` is how many pixels of the picture
+ * one repeat of it covers on the nearest surface wearing it (drawnSize): the
+ * nearest power of two to that, by role — a normal map at half its colour's
+ * (its detail is the first thing depth of field takes, and it is the bulk of
+ * the GPU memory), the packed occlusion/roughness map at half again. Then the
+ * whole set is scaled down together until it fits TEX_MEM_MB.
+ */
+const ROLE = {
+  colour: { scale: 1, min: 128, cap: 1, q: "82" },
+  normal: { scale: 0.5, min: 128, cap: 0.5, q: "90" },
+  orm: { scale: 0.5, min: 64, cap: 0.25, q: "84" },
+  mask: { scale: 0.5, min: 64, cap: 0.5, q: "88" },
+};
+/** A texture no surface gave a measure for (no UVs to measure). */
+const UNMEASURED_PX = 256;
+function texSizes() {
+  for (const w of wanted) w.size = imageSize(w.src) ?? { w: 512, h: 512 };
+  const sized = (k) => {
+    let mem = 0;
+    for (const w of wanted) {
+      const r = ROLE[w.role];
+      const long = Math.max(w.size.w, w.size.h);
+      const want = 2 ** Math.round(Math.log2(Math.max(1, w.need * r.scale * k)));
+      const side = Math.min(long, Math.max(r.min, Math.min(MAX_TEX * r.cap, want)));
+      const s = side / long;
+      w.w = Math.max(1, Math.round(w.size.w * s));
+      w.h = Math.max(1, Math.round(w.size.h * s));
+      mem += w.w * w.h * 4 * (4 / 3);
+    }
+    return mem / 1e6;
+  };
+  let k = 1;
+  let mem = sized(k);
+  for (let i = 0; i < 24 && mem > TEX_MEM_MB; i++) mem = sized((k *= 0.9));
+  return { scale: k, memMB: Math.round(mem) };
+}
+
+let texBytes = 0;
+function encodeTextures() {
+  for (const w of wanted) {
+    const stem = path.basename(w.src).replace(/\.[a-z0-9]+$/i, "");
+    // The size is in the name: two cuts of one scene share this folder, and
+    // each sizes a texture for its own view.
+    const name = `${stem}.${Math.max(w.w, w.h)}.webp`;
+    const dst = path.join(outTexDir, name);
+    if (!fs.existsSync(dst)) {
+      const r = ROLE[w.role];
+      // Data maps keep their channels apart (-sharp_yuv): lossy WebP halves
+      // the chroma, and in a normal or a packed map chroma is the data.
+      execFileSync("cwebp", ["-quiet", "-q", r.q, "-alpha_q", "90", ...(w.role === "colour" ? [] : ["-sharp_yuv"]), "-resize", String(w.w), String(w.h), w.src, "-o", dst]);
+    }
+    texBytes += fs.statSync(dst).size;
+    out.images[w.image].uri = `${uriPrefix}${name}`;
+  }
 }
 
 // ONE CUT PER USE. A vanity map is a whole level (warehouse_vanity's hall runs
@@ -571,9 +922,72 @@ function nearAnAnchor(n) {
   });
 }
 
+// Where a texture's size is measured from (drawnSize): the cut's cameras, or
+// the spot itself. Nothing is taken to be nearer than EYE_NEAR_M — the viewer
+// clips the scene in front of the item.
+const eyes = cutCameras.length ? cutCameras.map((c) => c.at) : cutMarker ? [cutMarker.at] : anchors.length ? anchors : [[0, 0, 0]];
+const eyeFov = Math.max(20, Math.min(...(cutCameras.length ? cutCameras : [{ fov: 35 }]).map((c) => c.fov)));
+const EYE_NEAR_M = Number(process.env.SCENE_EYE_NEAR_M ?? 1.5);
+
+// The entities, parsed once here rather than in every browser.
+const entities = [];
+for (const e of allEnts) {
+  const keys = ENTITY_KEYS[e.classname];
+  if (!keys) continue;
+  const kept = { classname: e.classname };
+  if (keys === "*") Object.assign(kept, e);
+  else for (const k of keys) if (e[k] !== undefined) kept[k] = e[k];
+  entities.push(kept);
+}
+
+// The scene's lighting: CS2's own bake where the step decoded it (SCENE_LIGHT),
+// computed from the scene's geometry where not. SCENE_LIGHT_OFF=1: neither.
+fs.mkdirSync(outTexDir, { recursive: true });
+const light = process.env.SCENE_LIGHT_OFF === "1" ? null : loadSceneLight(process.env.SCENE_LIGHT ?? "", { entities: allEnts, outDir: outTexDir, uriPrefix });
+
+/** How far past the cut's own reach geometry is still kept as an occluder. */
+const OCCLUDER_REACH_M = Number(process.env.SCENE_LIGHT_OCCLUDER_M ?? 10);
+/** A node the cut leaves out still stands in the light's way. */
+function occluderOnly(n) {
+  if (!light?.computes) return;
+  const matrix = nodeMatrix(n);
+  // Only what stands within a ray's reach of the cut (a hall 140 m long is
+  // eighteen million triangles of which a case's corner needs one).
+  const centre = cutMarker?.at;
+  const far = FAR_M + OCCLUDER_REACH_M;
+  for (const p of doc.meshes[n.mesh].primitives) {
+    const m = doc.materials[p.material];
+    if (p.attributes.JOINTS_0 !== undefined || !drawn(m) || m?.alphaMode || overlayMode(m) || /^csgo_glass/.test(shaderOf(m)) || p.indices === undefined) continue;
+    if (centre) {
+      const b = primBounds(p);
+      const d = Math.hypot(...[0, 1, 2].map((r) => Math.max(b.min[r] - centre[r], 0, centre[r] - b.max[r])));
+      if (d > far) continue;
+    }
+    const pos = readAccessor(doc, bin, p.attributes.POSITION).data;
+    const idx = readAccessor(doc, bin, p.indices).data;
+    // Triangle by triangle: an aggregate's fragment is spread over the map.
+    const tris = new Float32Array(idx.length * 3);
+    let o = 0;
+    for (let k = 0; k + 2 < idx.length; k += 3) {
+      let near = !centre;
+      for (let c = 0; c < 3; c++) {
+        const v = idx[k + c] * 3;
+        const x = pos[v], y = pos[v + 1], z = pos[v + 2];
+        const w = [matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12], matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13], matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]];
+        tris.set(w, o + c * 3);
+        if (!near && Math.hypot(w[0] - centre[0], w[1] - centre[1], w[2] - centre[2]) <= far) near = true;
+      }
+      if (near) o += 9;
+    }
+    light.addOccluder(tris.subarray(0, o));
+  }
+}
+
+lods = coarserLods(doc.scenes[0].nodes.map((ni) => doc.nodes[ni]).filter(keepNode));
 const meshMap = new Map();
 let dropped = 0;
 let culled = 0;
+const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 for (const ni of doc.scenes[0].nodes) {
   const n = doc.nodes[ni];
   if (!keepNode(n)) {
@@ -582,11 +996,13 @@ for (const ni of doc.scenes[0].nodes) {
   }
   if (!nearAnAnchor(n)) {
     culled++;
+    occluderOnly(n);
     continue;
   }
   let mi = meshMap.get(n.mesh);
   if (mi === undefined) {
-    mi = liteMesh(n.mesh);
+    const m = nodeMatrix(n);
+    mi = liteMesh(n.mesh, m.every((x, k) => Math.abs(x - IDENTITY[k]) < 1e-6) ? null : m);
     meshMap.set(n.mesh, mi);
   }
   if (mi < 0) {
@@ -599,20 +1015,12 @@ for (const ni of doc.scenes[0].nodes) {
   out.scenes[0].nodes.push(out.nodes.length - 1);
 }
 
-// The entities, parsed once here rather than in every browser.
-const lumps = Object.values(report.entities ?? {});
-const entities = [];
-for (const text of lumps) {
-  for (const e of parseEntities(String(text))) {
-    const keys = ENTITY_KEYS[e.classname];
-    if (!keys) continue;
-    const kept = { classname: e.classname };
-    if (keys === "*") Object.assign(kept, e);
-    else for (const k of keys) if (e[k] !== undefined) kept[k] = e[k];
-    entities.push(kept);
-  }
-}
-out.scenes[0].extras = { vanity: { map: report.map, entities } };
+const sizing = texSizes();
+encodeTextures();
+// What the viewer lights the scene by: the lightmaps (written beside the
+// textures), the sun and the lamps the game still lights in real time, the sky.
+const lighting = light ? light.finish() : null;
+out.scenes[0].extras = { vanity: { map: report.map, entities, ...(lighting ? { light: lighting.extras } : {}) } };
 
 const binAll = Buffer.concat(chunks);
 out.buffers[0].byteLength = binAll.length;
@@ -629,9 +1037,15 @@ const summary = {
   culled,
   cut: cutMarker ? { marker: cutMarker.name, cameras: cutCameras.map((c) => c.name), nearMetres: NEAR_M, farMetres: FAR_M } : { keepMetres: KEEP_M },
   materials: out.materials.length,
-  images: writtenImages.length,
+  images: wanted.length,
   textureBytes: texBytes,
+  textureMemMB: sizing.memMB,
+  textureScale: +sizing.scale.toFixed(2),
+  textureSizes: Object.fromEntries([...new Set(wanted.map((w) => Math.max(w.w, w.h)))].sort((a, b) => b - a).map((s) => [s, wanted.filter((w) => Math.max(w.w, w.h) === s).length])),
   maxTexture: MAX_TEX,
+  ...(missingLayers.size ? { missingLayers: [...missingLayers].sort() } : {}),
+  triangles: stats,
+  ...(lighting ? { light: lighting.summary } : {}),
   entities: entities.length,
 };
 console.log(JSON.stringify(summary));
