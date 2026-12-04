@@ -6400,12 +6400,19 @@ async function buildViewer(
   // Layout is part of the key: bodySpanL below probes the SILHOUETTE, and a
   // dual-wield pair has two of them depending on how they are laid out.
   const metrics = metricsFor(model, `${bodyVariant}${dualSideBySide ? "|dual" : ""}`);
-  const [bodyL0, bodyL1] = (metrics.span ??= bodySpanL());
   // 96 full-mesh raycasts, and the answer depends only on (model, bodyVariant).
-  mt.mark("span");
-  // Inset so slot 0 and slot 4 don't hang off the ends of the body, then space
-  // the five slots evenly across what's left.
+  //
+  // MEASURED ONLY WHEN A SLOT ASKS. It used to run on every first mount of a
+  // model, and its one reader is slotBaseL — where a sticker goes when its
+  // slot has no markup. A model that takes no stickers paid for it anyway, and
+  // on a SKINNED mesh the price is three's per-ray, per-triangle bone
+  // transform: 880ms of frozen main thread opening a pair of gloves (CPU
+  // profile, headless Chrome on an M3 Pro), ~90ms for a pistol's static mesh.
+  // The probe casts at the same meshes, where they stand, whenever it runs —
+  // which the cast that then places the sticker (castAt, below) relies on
+  // already — so asking late changes nothing about the answer.
   const slotBaseL = (slot: number) => {
+    const [bodyL0, bodyL1] = (metrics.span ??= bodySpanL());
     const inset = (bodyL1 - bodyL0) * 0.12;
     const a = bodyL0 + inset;
     const b = bodyL1 - inset;
