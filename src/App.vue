@@ -119,6 +119,7 @@ import MusicPlayer from "./components/MusicPlayer.vue";
 import MusicVolume from "./components/MusicVolume.vue";
 import TileActions from "./components/TileActions.vue";
 import ModelRail from "./components/ModelRail.vue";
+import SceneryPicker from "./components/SceneryPicker.vue";
 import FilterDropdown from "./components/FilterDropdown.vue";
 import InfiniteSentinel from "./components/InfiniteSentinel.vue";
 import SortDirection from "./components/SortDirection.vue";
@@ -10415,6 +10416,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                      order. Focus had no settings cog at all for a while, which
                      meant lighting, bloom and motion were unreachable on the
                      screen you land on to look at a weapon. -->
+                <SceneryPicker v-if="focus3d" />
                 <ViewerSettingsButton v-if="focus3d" v-model:open="devHudOpen" :changed="devFlagCount" />
                 <StageTabs v-if="focus3dAvailable" :is3d="focus3d" list-class="h-8" @update:is3d="setFocus3d" />
                 <!-- The item modal's own row, not a copy of it: Inspect in game,
@@ -11720,6 +11722,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                  item — broadest question first. Both screens carry the same
                  three; only the third differs, because only editing has a form
                  to put its buttons in. -->
+            <SceneryPicker v-if="modal3d" />
             <ViewerSettingsButton v-if="modal3d" v-model:open="devHudOpen" :changed="devFlagCount" />
             <StageTabs v-if="modal3dAvailable" :is3d="modal3d" @update:is3d="(v) => (modal3d = v)" />
             <!-- VIEWING keeps these here; EDITING moves them to the top of the

@@ -26,6 +26,8 @@ import { ACTION_ICON, ACTION_ICON_BOX, ACTION_ICON_VIEWBOX } from "../weaponActi
 import { glowStyle } from "../itemVisuals";
 import { choiceValue, choicesVersion } from "../devFlags";
 import { viewerEnvironment } from "../viewerEnvironments";
+import { sceneCamAdjusting } from "../sceneCam";
+import SceneCamPad from "./SceneCamPad.vue";
 import type { InspectTransport } from "../viewer3d";
 import type { StageKey } from "../composables/useViewerStage";
 
@@ -193,6 +195,11 @@ const REPORT_LINK =
  */
 const DAYLIGHT_HAZE =
   "linear-gradient(180deg, #737e85 0%, #7e898f 10%, #8a939a 20%, #949da3 30%, #a1aaae 42%, #9fa5a6 50%, #9d9e9b 60%, #92928d 70%, #87857f 80%, #7a776f 90%, #706b62 100%)";
+/** Is the scenery up a 3D scene — the only kind the camera pad adjusts. */
+const sceneryIs3d = computed(() => {
+  void choicesVersion.value;
+  return !!viewerEnvironment(choiceValue("env")).vanity;
+});
 const backdropStyle = computed(() => {
   void choicesVersion.value;
   const env = viewerEnvironment(choiceValue("env"));
@@ -262,6 +269,10 @@ const backdropStyle = computed(() => {
 
     <!-- Anything else the caller wants in the pane, in its coordinate space. -->
     <slot name="chrome" />
+
+    <!-- The Scenery picker's "Adjust camera": drags here move a 3D scene's
+         camera instead of the item, until Done (SceneCamPad). -->
+    <SceneCamPad v-if="is3d && !busy && sceneCamAdjusting && sceneryIs3d" :lift="liftBottom" />
 
     <!-- BOTTOM: what you do WITH the picture (report it, save it) in the
          corners, and how you move it in the middle. The control bar recedes to
