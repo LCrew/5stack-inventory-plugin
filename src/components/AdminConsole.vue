@@ -523,6 +523,8 @@ const STEP_LABELS: Record<string, string> = {
   "rename-models": "Mapping models to catalog keys",
   // LCrew fork: the case opening's models, clips and sounds.
   "case-assets": "Extracting weapon cases & opening sounds",
+  // LCrew fork, a trial: runs only when asked for by name.
+  "vanity-scenes": "Trial: exporting inspect scenes",
   "model-textures": "Compressing model textures",
   "composite-inputs": "Extracting composite inputs",
   "inputs-2048": "Making 2048 composite inputs",

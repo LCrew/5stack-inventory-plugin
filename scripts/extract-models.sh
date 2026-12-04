@@ -458,7 +458,7 @@ export PROGRESS_FILE
 # previous step, which reads as a hang. (model-textures was added in v9 and did
 # exactly that for one run: several minutes of texture compression with the UI
 # still showing "Mapping models to catalog keys" as the last thing that moved.)
-STEPS=(decompile-models rename-models pet-models case-assets model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
+STEPS=(decompile-models rename-models pet-models case-assets vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
 
 # Read-modify-write via python: the file is shared with the embedded python
 # steps, and hand-rolling JSON in shell got the quoting wrong the first time.
@@ -1779,6 +1779,142 @@ progress(len(models), len(models), "done")
 print(f"--- Cases: {placed}/{len(models)} models, {len(sounds)}/{len(SOUNDS)} sounds, "
       f"{len(rare_files)}/{len(wanted_imgs)} rare item cards -> {DEST}/cases.json")
 PYEOF
+
+fi
+
+# ---- 3a1c. LCrew fork: TRIAL — a CS2 inspect scene ("vanity" map) as 3D ---------
+if step_if "vanity-scenes"; then
+# THE SCENERY behind an inspected item and an opening case: small maps of their
+# own (inspect.js _GetBackGroundMap: ui_inspect_bkgnd_map + "_vanity" — dust2,
+# mirage, inferno, nuke, ancient, ...), each its own package at
+# game/csgo/maps/<name>.vpk, lit by entities (Nuke by a spotlight, "main_light").
+#
+# A TRIAL, so it runs only when asked for by name and never in a full run:
+#   ./scripts/dev-backend.sh step vanity-scenes,model-textures
+# It exports each map's world to glTF where the CLI can, puts it at
+# models/scenes/<map>.glb (textures flat beside every other model's), and writes
+# models/scenes/<map>.json: how big it is, what is in it, the decompiled
+# entity lump (cameras, the item spot, lights) and the CLI's own output when the
+# export fails. That report is what decides whether scenes are worth doing.
+if [[ ",${ONLY_STEPS:-}," != *",vanity-scenes,"* ]]; then
+  echo "--- [vanity-scenes] trial step, skipped in a full run (run it on its own)"
+else
+echo ""
+echo "--- TRIAL: exporting inspect scenes…"
+CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
+  VANITY_MAPS="${VANITY_MAPS:-de_nuke_vanity}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
+import collections, glob, json, os, re, shutil, struct, subprocess, time
+
+CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SCENE_RAW"))
+MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_nuke_vanity").split(",") if m.strip()]
+SCENES = os.path.join(DEST, "scenes")
+os.makedirs(SCENES, exist_ok=True)
+
+def glb_json(path):
+    with open(path, "rb") as fh:
+        data = fh.read(1 << 26)
+    if data[:4] != b"glTF":
+        return None
+    clen, ctype = struct.unpack_from("<II", data, 12)
+    return json.loads(data[20: 20 + clen]) if ctype == 0x4E4F534A else None
+
+def run(*args, timeout=3600):
+    t = time.time()
+    try:
+        r = subprocess.run([CLI, *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+        out = (r.stdout or "") + (r.stderr or "")
+        return r.returncode, out, time.time() - t
+    except subprocess.TimeoutExpired as e:
+        return -1, f"timed out after {timeout}s", time.time() - t
+
+for name in MAPS:
+    report = {"map": name, "trial": True}
+    vpk = os.path.join(CS2_DIR, "game", "csgo", "maps", name + ".vpk")
+    report["vpk"] = vpk
+    out_json = os.path.join(SCENES, name + ".json")
+    if not os.path.exists(vpk):
+        present = sorted(os.path.basename(p) for p in glob.glob(os.path.join(CS2_DIR, "game", "csgo", "maps", "*vanity*")))
+        report["error"] = "no such map package on this install"
+        report["vanityPackagesHere"] = present
+        json.dump(report, open(out_json, "w"), indent=1)
+        print(f"!! {name}: {vpk} not found; vanity packages here: {present}")
+        continue
+    report["vpkBytes"] = os.path.getsize(vpk)
+
+    # What the package holds.
+    code, listing, _ = run("-i", vpk, "--vpk_dir")
+    paths = [l.split()[0] for l in listing.splitlines() if l.split() and "/" in l.split()[0]]
+    report["files"] = len(paths)
+    report["byExt"] = dict(collections.Counter(os.path.splitext(p)[1] for p in paths).most_common())
+    report["notable"] = [p for p in paths if re.search(r"\.(vwrld_c|vwnod_c|vents_c|vmap_c|vpost_c|vrman_c|vdata_c)$", p)][:300]
+
+    raw = os.path.join(RAW, name)
+    shutil.rmtree(raw, ignore_errors=True)
+    os.makedirs(raw)
+
+    # The world, as glTF. The CLI finds the game's pak01 through gameinfo.gi
+    # above the package, which is where the props and materials live.
+    world = next((p for p in paths if p.endswith("world.vwrld_c")), None)
+    report["world"] = world
+    if world:
+        code, out, secs = run("-i", vpk, "-o", raw, "-d", "-f", world,
+                              "--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt")
+        report["export"] = {"exitCode": code, "seconds": round(secs, 1), "cliTail": out[-4000:]}
+        glbs = sorted(glob.glob(os.path.join(raw, "**", "*.glb"), recursive=True), key=os.path.getsize, reverse=True)
+        report["export"]["glbs"] = [[os.path.relpath(g, raw), os.path.getsize(g)] for g in glbs[:20]]
+        if glbs:
+            src = glbs[0]
+            r = subprocess.run(["node", os.environ["GLB_SOURCE_SPACE"], src], capture_output=True, text=True)
+            report["export"]["sourceSpace"] = "ok" if r.returncode == 0 else ((r.stderr or r.stdout).strip().splitlines() or ["failed"])[-1]
+            doc = glb_json(src) or {}
+            out = os.path.join(SCENES, name + ".glb")
+            shutil.copyfile(src, out)
+            tex_bytes, copied, missing = 0, 0, 0
+            for img in doc.get("images", []) or []:
+                uri = img.get("uri") or ""
+                if not uri or uri.startswith("data:"):
+                    continue
+                tgt = os.path.join(DEST, os.path.basename(uri))
+                found = next(iter(glob.glob(os.path.join(raw, "**", os.path.basename(uri)), recursive=True)), None)
+                if found:
+                    tex_bytes += os.path.getsize(found)
+                    if not os.path.exists(tgt) and not os.path.exists(tgt[:-4] + ".webp"):
+                        shutil.copyfile(found, tgt)
+                        copied += 1
+                else:
+                    missing += 1
+            report["glb"] = {
+                "path": "models/scenes/" + name + ".glb", "bytes": os.path.getsize(out),
+                "nodes": len(doc.get("nodes", [])), "meshes": len(doc.get("meshes", [])),
+                "materials": len(doc.get("materials", [])), "images": len(doc.get("images", [])),
+                "textureBytes": tex_bytes, "texturesCopied": copied, "texturesMissing": missing,
+                "materialNames": sorted({m.get("name", "") for m in doc.get("materials", [])})[:150],
+            }
+    else:
+        report["export"] = {"error": "no world.vwrld_c in the package"}
+
+    # The entity lump, as text: the cameras (cam_case*, cam_*inspect*), the spot
+    # the item stands on, and the lights the scene is lit by.
+    ents = [p for p in paths if p.endswith(".vents_c")]
+    if ents:
+        meta = os.path.join(raw, "_ents")
+        run("-i", vpk, "-o", meta, "-d", "-f", ",".join(ents))
+        texts = {}
+        for f in glob.glob(os.path.join(meta, "**", "*"), recursive=True):
+            if os.path.isfile(f) and os.path.getsize(f) < 4_000_000:
+                try:
+                    texts[os.path.relpath(f, meta)] = open(f, encoding="utf8", errors="replace").read()
+                except Exception:
+                    pass
+        report["entities"] = texts
+    json.dump(report, open(out_json, "w"), indent=1)
+    g = report.get("glb")
+    print(f"--- {name}: package {report['vpkBytes'] / 1e6:.1f}MB, {report['files']} files; "
+          + (f"world GLB {g['bytes'] / 1e6:.1f}MB + {g['textureBytes'] / 1e6:.1f}MB textures, {g['meshes']} meshes" if g else "NO GLB (see the report)")
+          + f" -> {out_json}")
+shutil.rmtree(RAW, ignore_errors=True)
+PYEOF
+fi
 
 fi
 
