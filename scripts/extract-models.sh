@@ -1997,14 +1997,22 @@ for name in MAPS:
     shutil.rmtree(raw, ignore_errors=True)
     os.makedirs(raw)
 
-    # 2. The entity lumps as text (cheap): cameras (cam_case*, cam_*inspect*),
-    # the item's spot, the lights. `-b DATA` prints a resource's data block as
-    # KV3 on stdout — the way the pet step reads a model; `-d` into a folder
-    # wrote nothing for a lump on the first trial.
+    # 2. The entity lumps as text (cheap): the item marker
+    # (csgo_item_previewmodel), the game's cameras (point_camera_vertical_fov,
+    # cam_case*), the lights. `--vpk_filepath <lump> -o <dir> -d` writes the lump
+    # as a readable .vents — the way scripts/extract-map-envs.mjs reads it; `-f`
+    # wrote nothing for a lump on the first trial. `-b DATA` (KV3 on stdout) is
+    # the fallback.
     texts = {}
     for lump in [p for p in paths if p.endswith(".vents_c")][:40]:
-        r = subprocess.run([CLI, "-i", vpk, "-f", lump, "-b", "DATA"], capture_output=True, text=True, errors="replace")
-        texts[lump] = (r.stdout or r.stderr or "")[:3_000_000]
+        meta = os.path.join(raw, "_ents")
+        subprocess.run([CLI, "-i", vpk, "--vpk_filepath", lump, "-o", meta, "-d"], capture_output=True)
+        txt = os.path.join(meta, lump[: -len("_c")])
+        if os.path.exists(txt):
+            texts[lump] = open(txt, encoding="utf8", errors="replace").read()[:3_000_000]
+        else:
+            r = subprocess.run([CLI, "-i", vpk, "--vpk_filepath", lump, "-b", "DATA"], capture_output=True, text=True, errors="replace")
+            texts[lump] = (r.stdout or r.stderr or "")[:3_000_000]
     report["entities"] = texts
     save()
 
