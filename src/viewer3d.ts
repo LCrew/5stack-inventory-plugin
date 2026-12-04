@@ -887,6 +887,19 @@ async function loadGltf(model: string, variant: GltfVariant) {
 }
 
 /**
+ * LCrew fork: a weapon case for the case opening's own little scene
+ * (src/caseStage.ts). Same fetch, cache and texture resolution as every viewer —
+ * a case's textures sit flat in /models/ like everyone else's — and the same
+ * three bundle, so the stage never pulls in a second copy of three. The parse is
+ * SHARED through the cache: clone the scene (cloneSkeleton) before moving it.
+ */
+export async function loadCaseModel(model: string) {
+  const three = await loadThree();
+  const gltf = await loadGltf(model, { legacy: false, painted: false });
+  return { THREE: three.THREE, RoomEnvironment: three.RoomEnvironment, cloneSkeleton: three.cloneSkeleton, gltf };
+}
+
+/**
  * Sticky debug switch: `?<name>=1` turns it on and remembers it, `?<name>=0`
  * turns it off and remembers THAT. Sticky because every one of these is used to
  * chase something that takes a page reload to reproduce, and re-typing the query

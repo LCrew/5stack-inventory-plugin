@@ -458,7 +458,7 @@ export PROGRESS_FILE
 # previous step, which reads as a hang. (model-textures was added in v9 and did
 # exactly that for one run: several minutes of texture compression with the UI
 # still showing "Mapping models to catalog keys" as the last thing that moved.)
-STEPS=(decompile-models rename-models pet-models model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
+STEPS=(decompile-models rename-models pet-models case-assets model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
 
 # Read-modify-write via python: the file is shared with the embedded python
 # steps, and hand-rolling JSON in shell got the quoting wrong the first time.
@@ -1473,6 +1473,227 @@ if node "$(dirname "$0")/extract-pet-anims.mjs" --cli "$CLI" --vpk "$VPK" --out 
 else
   echo "!! Pet clip extraction failed — pets will stand still on this instance."
 fi
+
+fi
+
+# ---- 3a1b. LCrew fork: weapon cases — the models, their clips, the sounds -----
+if step_if "case-assets"; then
+# WHAT THE CASE OPENING IS MADE OF (src/components/CaseOpening.vue). CS2 shows a
+# case as its own 3D model, opens its lid, runs the item reel to a ticking
+# sound and plays a reveal sting by rarity. All of it comes from pak01:
+#
+#   models    items_game.txt `model_player` of every item whose prefab names
+#             weapon_case, e.g. crate_community_35 (Fever) ->
+#             models/props/crates/csgo_drop_crate_community_35.vmdl. Placed under
+#             their ARCHIVE PATH like the pets, so modelUrlFor resolves them
+#             as-is. A case with no model_player (eSports 2013, Winter 2013,
+#             Summer 2014) has none in the game either: CS2 shows its picture.
+#             The two shared animation models (csgo_/cs2_drop_crate_anims) come
+#             along in case a case's own export carries no clips.
+#   clips     Kept, graph clips included (GLB_KEEP_GRAPH_CLIPS): CS2 opens the
+#             lid by setting the case's animgraph bool `open`, and which clip
+#             name that ends up as in a glTF is not known until an export shows
+#             it. models/cases.json lists every model's clips, before and after
+#             glb-source-space, so the page can pick one and a person can see
+#             what there was.
+#   sounds    The `UIPanorama.container_weapon_*` and reveal events of
+#             soundevents/game_sounds_ui.vsndevts -> /anims/sfx/ui/case/. /anims,
+#             not /music, because music-audio replaces /music wholesale.
+#
+# Additive: nothing here is read by anything but the case opening, and nothing
+# outside it is touched, so it needs no EXTRACT_VERSION bump (which the shared
+# mount could not take anyway — see the version's comment). Re-run on its own:
+#   ./scripts/dev-backend.sh step case-assets,model-textures
+echo ""
+echo "--- Extracting weapon cases and their opening sounds…"
+CLI="$CLI" VPK="$VPK" DEST="$DEST" ITEMS_GAME="$ITEMS_GAME" VPK_LIST="$VPK_LIST" \
+  CASE_RAW="$WORK/raw_cases" SFX_DEST="${OUT_DIR:-$WORK}/anims/sfx/ui/case" \
+  GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
+import glob, json, os, re, shutil, struct, subprocess
+
+CLI, VPK, DEST, RAW, SFX = (os.environ[k] for k in ("CLI", "VPK", "DEST", "CASE_RAW", "SFX_DEST"))
+ITEMS_GAME = os.environ.get("ITEMS_GAME", "")
+VPK_LIST = os.environ.get("VPK_LIST", "")
+GLB_SOURCE_SPACE = os.environ["GLB_SOURCE_SPACE"]
+
+def progress(done, total, state="running"):
+    pf = os.environ.get("PROGRESS_FILE")
+    if not pf:
+        return
+    try:
+        with open(pf) as fh:
+            doc = json.load(fh)
+        for s in doc.get("steps", []):
+            if s["name"] == "case-assets":
+                s["state"], s["done"], s["total"] = state, done, total
+        with open(pf, "w") as fh:
+            json.dump(doc, fh)
+    except Exception:
+        pass
+
+def cli(*args):
+    return subprocess.run([CLI, "-i", VPK, *args], capture_output=True, text=True, errors="replace")
+
+def glb_json(path):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if data[:4] != b"glTF":
+        return None
+    clen, ctype = struct.unpack_from("<II", data, 12)
+    return json.loads(data[20: 20 + clen]) if ctype == 0x4E4F534A else None
+
+def clip_names(doc):
+    return [a.get("name") or "" for a in (doc or {}).get("animations", []) or []]
+
+# ---- which models: every weapon_case item's model_player ----------------------
+# A whole-file KeyValues read (tokens, nested dicts, repeated keys merged): the
+# case entries sit three levels down in "items", and the line-by-line readers
+# the steps above use are each written for one flat block.
+TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
+
+def parse_kv(text):
+    stack, cur, key = [], {}, None
+    for m in TOKEN.finditer(text):
+        s, brace = m.group(1), m.group(2)
+        if brace == "{":
+            child = {}
+            if key is not None:
+                prev = cur.get(key)
+                cur[key] = prev if isinstance(prev, dict) else child
+            stack.append(cur)
+            cur, key = (cur[key] if key is not None else child), None
+        elif brace == "}":
+            cur, key = (stack.pop() if stack else cur), None
+        elif key is None:
+            key = s
+        else:
+            cur[key], key = s, None
+    return cur
+
+cases = {}
+if ITEMS_GAME and os.path.exists(ITEMS_GAME):
+    root = parse_kv(open(ITEMS_GAME, encoding="utf8", errors="replace").read())
+    items = (root.get("items_game") or root).get("items") or {}
+    for idx, it in items.items():
+        if not isinstance(it, dict) or not idx.isdigit():
+            continue
+        mp = it.get("model_player", "")
+        # Souvenir packages are crates too, but the Cases screen lists weapon cases only.
+        prefab = it.get("prefab", "")
+        if "weapon_case" in prefab and "souvenirpkg" not in prefab and mp.startswith("models/props/crates/") and mp.endswith(".vmdl"):
+            cases[idx] = mp[: -len(".vmdl")]
+if not cases:
+    print("!! No weapon_case models in items_game.txt — cases open on their pictures only.")
+
+listed = set()
+if VPK_LIST and os.path.exists(VPK_LIST):
+    listed = set(open(VPK_LIST, encoding="utf8", errors="replace").read().split())
+def in_archive(m):
+    return not listed or (m + ".vmdl_c") in listed
+
+models = sorted({m for m in cases.values() if in_archive(m)})
+for anims in ("models/props/crates/csgo_drop_crate_anims", "models/props/crates/cs2_drop_crate_anims"):
+    if in_archive(anims) and anims not in models:
+        models.append(anims)
+missing = sorted({m for m in cases.values() if not in_archive(m)})
+print(f"---   {len(cases)} cases name a model; {len(models)} models to export"
+      + (f"; {len(missing)} not in the archive, e.g. {missing[:3]}" if missing else ""))
+
+shutil.rmtree(RAW, ignore_errors=True)
+os.makedirs(RAW)
+FLAGS = ("--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt", "--gltf_export_animations")
+
+def to_source_space(path, keep_graph):
+    env = dict(os.environ, GLB_KEEP_GRAPH_CLIPS="1" if keep_graph else "0")
+    r = subprocess.run(["node", GLB_SOURCE_SPACE, path], capture_output=True, text=True, env=env)
+    return r.returncode == 0, (r.stderr or r.stdout).strip().splitlines()[-1:] if r.returncode else []
+
+report = {}
+placed = 0
+for n, m in enumerate(models, 1):
+    progress(n - 1, len(models))
+    cli("-o", RAW, "-d", "-f", m + ".vmdl_c", *FLAGS)
+    src = os.path.join(RAW, m + ".glb")
+    raw_doc = glb_json(src) if os.path.exists(src) else None
+    if raw_doc is None:
+        print(f"!! {m}: no GLB came out of the decompile")
+        continue
+    raw_clips = clip_names(raw_doc)
+    ok, err = to_source_space(src, keep_graph=True)
+    if not ok:
+        # Graph clips can drag secondary skeletons in, which glb-source-space
+        # refuses. The model's own sequences (names without "/") never do.
+        own = [c for c in raw_clips if c and "/" not in c]
+        print(f"!! {m}: kept graph clips refused ({err}); re-exporting its own {len(own)} clips")
+        cli("-o", RAW, "-d", "-f", m + ".vmdl_c", *FLAGS, *(("--gltf_animation_list", ",".join(own)) if own else ()))
+        ok, err = to_source_space(src, keep_graph=False)
+        if not ok:
+            print(f"!! {m}: still refused ({err}) — skipped")
+            continue
+    doc = glb_json(src)
+    out = os.path.join(DEST, m + ".glb")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    shutil.copyfile(src, out)
+    placed += 1
+    # Flat, next to every other model texture, exactly as the pets do it.
+    for img in (doc or {}).get("images", []) or []:
+        uri = img.get("uri") or ""
+        if not uri.endswith(".png"):
+            continue
+        tgt = os.path.join(DEST, uri)
+        if os.path.exists(tgt) or os.path.exists(tgt[:-4] + ".webp"):
+            continue
+        for rt, _dirs, files in os.walk(RAW):
+            if uri in files:
+                shutil.copyfile(os.path.join(rt, uri), tgt)
+                break
+    report[m] = {"clips": clip_names(doc), "rawClips": raw_clips, "nodes": len((doc or {}).get("nodes", []) or [])}
+    print(f"---   {os.path.basename(m)}: {len(report[m]['clips'])} clips {report[m]['clips'][:6]}")
+
+# ---- sounds ---------------------------------------------------------------------
+# One CLI run with exact paths (`-f a,b,c` and no `-e`), as music-audio does. The
+# container is the codec's choice, so each is found by stem.
+SOUNDS = {
+    "tick": "sounds/ui/csgo_ui_crate_item_scroll",
+    "unlock": "sounds/ui/panorama/case_unlock_01",
+    "drop": "sounds/ui/panorama/case_drop_01",
+    "reveal_rare": "sounds/ui/panorama/case_reveal_rare_01",
+    "reveal_mythical": "sounds/ui/panorama/case_reveal_mythical_01",
+    "reveal_legendary": "sounds/ui/panorama/case_reveal_legendary_01",
+    "reveal_ancient": "sounds/ui/panorama/case_reveal_ancient_01",
+    "inspect_weapon": "sounds/ui/panorama/inspect_weapon_01",
+    "inspect_knife": "sounds/ui/panorama/item_showcase_knife_01",
+    "inspect_gloves": "sounds/ui/panorama/item_showcase_sticker_01",
+}
+snd_raw = os.path.join(RAW, "_sounds")
+os.makedirs(snd_raw, exist_ok=True)
+os.makedirs(SFX, exist_ok=True)
+subprocess.run([CLI, "-i", VPK, "-o", snd_raw, "-d", "-f", ",".join(p + ".vsnd_c" for p in SOUNDS.values())],
+               capture_output=True)
+sounds = {}
+for key, p in SOUNDS.items():
+    hit = next(iter(sorted(glob.glob(glob.escape(os.path.join(snd_raw, p)) + ".*"))), None)
+    if hit is None:
+        print(f"!! sound {key}: {p} did not decode")
+        continue
+    name = os.path.basename(p) + os.path.splitext(hit)[1].lower()
+    shutil.move(hit, os.path.join(SFX, name))
+    sounds[key] = "anims/sfx/ui/case/" + name
+
+manifest = {
+    "version": 1,
+    "cases": {d: m for d, m in sorted(cases.items(), key=lambda kv: int(kv[0])) if m in report},
+    "models": report,
+    "anims": [m for m in models if m.endswith("_anims") and m in report],
+    "sounds": sounds,
+}
+os.makedirs(DEST, exist_ok=True)
+with open(os.path.join(DEST, "cases.json"), "w") as fh:
+    json.dump(manifest, fh, indent=1)
+shutil.rmtree(RAW, ignore_errors=True)
+progress(len(models), len(models), "done")
+print(f"--- Cases: {placed}/{len(models)} models, {len(sounds)}/{len(SOUNDS)} sounds -> {DEST}/cases.json")
+PYEOF
 
 fi
 

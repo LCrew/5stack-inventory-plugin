@@ -7,6 +7,7 @@ import {
   Package, Hammer, Trash2, Copy, RotateCcw, Sparkles, Replace, RefreshCw, Pencil, Plus, X, Settings, Box, Clock, CircleDollarSign,
   Image as ImageIcon, Check, ExternalLink, SlidersHorizontal, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Palette, Link2,
   Layers, Sticker as StickerIcon, Group as GroupIcon, Ungroup as UngroupIcon, Move as MoveIcon,
+  Archive as CaseIcon,
 } from "lucide-vue-next";
 import {
   fetchCatalog,
@@ -101,6 +102,8 @@ import { activeFlags, flagValue, flagsVersion } from "./devFlags";
 // overlay) are never on screen at load either: async, ~39kB off the boot chunk.
 const Armory = defineAsyncComponent(() => import("./components/Armory.vue"));
 const StickerCrafts = defineAsyncComponent(() => import("./components/StickerCrafts.vue"));
+// LCrew fork: weapon case openings.
+const CaseOpenings = defineAsyncComponent(() => import("./components/CaseOpenings.vue"));
 import InventoryScreen from "./components/InventoryScreen.vue";
 import LoadoutGrid from "./components/LoadoutGrid.vue";
 const AttachmentPicker = defineAsyncComponent(() => import("./components/AttachmentPicker.vue"));
@@ -346,6 +349,7 @@ const SCREEN_ROUTE: Record<ReturnType<typeof screenFor>, Route> = {
   inventory: { name: "inventory" },
   armory: { name: "armory" },
   stickers: { name: "stickerCrafts" },
+  cases: { name: "cases", caseId: null },
   admin: { name: "admin", section: "" },
 };
 const adminSection = computed(() => (route.value.name === "admin" ? route.value.section : ""));
@@ -410,7 +414,7 @@ const go = (to: string, options: { replace?: boolean; query?: Record<string, str
 // that order is what makes the swap read as travel rather than a redraw — the
 // armory sits PAST the inventory (you get to it from there), so it arrives from
 // the right the way the inventory does from the loadout.
-const VIEW_ORDER: Record<string, number> = { grid: 0, focus: 0, inventory: 1, armory: 2, stickers: 3, admin: 4 };
+const VIEW_ORDER: Record<string, number> = { grid: 0, focus: 0, inventory: 1, armory: 2, stickers: 3, cases: 3.5, admin: 4 };
 const viewDeeper = computed(() => (VIEW_ORDER[view.value] ?? 0) > 0);
 const viewEnterFrom = computed(() =>
   viewDeeper.value ? "opacity-0 translate-x-4" : "opacity-0 -translate-x-4",
@@ -3326,6 +3330,13 @@ function trimPaintCache() {
  * on a backend that predates card_look) found the old card, called it done and
  * reloaded it; and an older queued bake still held the PRE-edit item.
  */
+// LCrew fork: an unboxed item joins the inventory the way a crafted one does
+// (see saveCraft): at the front, with its card baked in the background.
+function onCaseOpened(inst: InventoryItem) {
+  if (inventory.value.some((i) => String(i.id) === String(inst.id))) return;
+  inventory.value = [inst, ...inventory.value];
+  void generateRender(inst);
+}
 function generateRender(inst: InventoryItem, opts: { force?: boolean } = {}): Promise<boolean> {
   if (cardsStale) return Promise.resolve(false);
   if (!opts.force && (renderedIds.has(inst.id) || queuedIds.value.has(inst.id))) return Promise.resolve(false);
@@ -5472,6 +5483,7 @@ const viewTabs = computed(() => [
         { key: "inventory", label: "Inventory", icon: Package, to: "/items", count: inventory.value.length || (loading.value && lastInvCount.value) || undefined },
         { key: "armory", label: "Craft", icon: Hammer, to: "/craft" },
         { key: "stickers", label: "Sticker Crafts", icon: StickerIcon, to: "/sticker-crafts" },
+        { key: "cases", label: "Cases", icon: CaseIcon, to: "/cases" },
       ]
     : []),
 ]);
@@ -9544,6 +9556,8 @@ const crumbTrail = computed<HostCrumb[]>(() => {
       return [{ label: "Craft" }];
     case "stickerCrafts":
       return [{ label: "Sticker Crafts" }];
+    case "cases":
+      return [{ label: "Cases" }];
     case "item":
       return named(itemName(instanceById(r.id)?.item));
     case "draft":
@@ -10141,6 +10155,17 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         :equipped-skin="equippedSkinFor"
         @notify="notify"
         @put-on-gun="putCraftOnGun"
+      />
+
+      <!-- ============ CASES (LCrew fork) ============ -->
+      <CaseOpenings
+        v-else-if="view === 'cases'"
+        key="cases"
+        :case-id="route.name === 'cases' ? route.caseId : null"
+        :compact="isCompact"
+        @select="(id: number | null) => go(id == null ? '/cases' : `/cases/${id}`)"
+        @opened="onCaseOpened"
+        @notify="notify"
       />
 
       <!-- ============ INVENTORY VIEW ============ -->

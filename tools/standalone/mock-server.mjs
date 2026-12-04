@@ -59,6 +59,8 @@ const { cardFormatOf, CARD_FORMATS, findCard, readCard, storeCard } = await impo
 const store = await import(join(REPO, "backend/src/compositeStore.ts"));
 const shared = await import(join(REPO, "backend/src/sharedStores.ts"));
 const crafts = await import(join(REPO, "backend/src/stickerCrafts.ts"));
+const caseShop = await import(join(REPO, "backend/src/cases.ts"));
+let unboxed = 0;
 const DIST = process.argv[2];
 if (!DIST) {
   console.error("usage: node --experimental-strip-types tools/standalone/mock-server.mjs <dist dir>");
@@ -425,6 +427,36 @@ createServer(async (req, res) => {
         return json(res, { ok: true });
       }
       return status(res, 404, { error: "not found" });
+    }
+    // Case openings, answered from backend/src/cases.ts itself: the same shelf,
+    // contents and odds the backend serves. An opening lands in the in-memory
+    // inventory like a craft would.
+    if (p === "/api/cases") return json(res, caseShop.listCases());
+    const caseRoute = p.match(/^\/api\/cases\/(\d+)(\/open)?$/);
+    if (caseRoute && !caseRoute[2]) {
+      const c = caseShop.getCase(Number(caseRoute[1]));
+      return c ? json(res, c) : status(res, 404, { error: "unknown case" });
+    }
+    if (caseRoute && req.method === "POST") {
+      const roll = caseShop.rollCase(Number(caseRoute[1]));
+      if (!roll) return status(res, 404, { error: "unknown case" });
+      const row = {
+        id: String(9500 + unboxed++),
+        item_id: roll.itemId,
+        wear: roll.wear ?? 0,
+        seed: roll.seed ?? 1,
+        stattrak: roll.statTrak,
+        stattrak_count: 0,
+        nametag: null,
+        stickers: [],
+        patches: [],
+        slot: cat.slotForItem(roll.itemId),
+        item: cat.getItem(roll.itemId),
+        equipped: [],
+        origin: "crafted",
+      };
+      INVENTORY.unshift(row);
+      return json(res, { item: row, roll });
     }
     if (p === "/api/loadout") return json(res, LOADOUT);
     if (p === "/api/inventory") return json(res, INVENTORY);
