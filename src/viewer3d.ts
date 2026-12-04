@@ -19,7 +19,7 @@ import { buildArms, buildTwistSolver, weaponSeat, type ArmsRig, type Hand, type 
 import { buildPropClip, buildViewmodelClip, INSPECTS, loadViewmodelClip, viewmodelActions, viewmodelAssetUrl, type ClipAction, type ClipCue } from "./viewmodelClip";
 import { buildMuzzleFlash, type MuzzleFlash } from "./muzzleFlash";
 import { CHOICES, FLAGS, NUMBERS, choicesVersion, choiceValue, flagValue, flagsVersion, numberIsSet, numberValue, numbersVersion, setChoice, setFlag, setNumber } from "./devFlags";
-import { BAKE_ENVIRONMENT, viewerEnvironment, type ViewerEnvironment } from "./viewerEnvironments";
+import { BAKE_ENVIRONMENT, presetWeather, viewerEnvironment, type ViewerEnvironment } from "./viewerEnvironments";
 import { compositePaint, dropCompositeCache, loadPaintDef, loadWeaponInputs, paintTextureUrl } from "./paintComposite";
 import { type CharmShading, dressCharm, loadCharmTintMasks, tuneCharmShading } from "./charmMaterial";
 import { tickCharmLiquid } from "./charmLiquid";
@@ -5238,6 +5238,9 @@ async function buildViewer(
     await refreshPetPose(true);
   }
   scene.add(object);
+  // `?sceneitem=0`: the scene without the item — how a scenery's picture is
+  // shot from its 3D scene (viewerEnvironments.ts, PLATE_BLUR). Query only.
+  if (debugNumber("sceneitem", 1) === 0) object.visible = false;
   /**
    * The weapon's own meshes, for the rain (src/weaponWeather.ts) — taken HERE,
    * before anything else is hung under `object`: the StatTrak module, the name
@@ -14891,7 +14894,7 @@ async function buildViewer(
       case "both":
         return { rain: true, frost: true };
       default:
-        return { rain: !!r.vanity?.rain, frost: !!r.vanity?.frost };
+        return presetWeather(r);
     }
   }
   /**

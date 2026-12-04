@@ -75,6 +75,15 @@ export const FLAGS: DevFlag[] = [
     audience: "developer",
   },
   {
+    name: "scenes3d",
+    label: "3D scene presets",
+    hint: "Lists CS2's inspect scenes in 3D in the Scenery picker (Ancient (night) · 3D, Italy · 3D): the scenes the picture presets are shot from. Line one up with Scenery → Adjust camera, then hand the numbers over to re-shoot its picture.",
+    dflt: false,
+    remount: false,
+    group: "3D viewer",
+    audience: "developer",
+  },
+  {
     name: "fpvhud",
     label: "Viewmodel readout",
     hint: "Draws the copyable line of first-person dials over the model. It is a tuning instrument — the numbers only mean anything while you are dialling the pose in — so it is off unless you are. Needs a remount: the readout is built with the first-person rig.",

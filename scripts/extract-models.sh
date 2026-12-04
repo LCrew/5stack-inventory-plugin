@@ -458,7 +458,7 @@ export PROGRESS_FILE
 # previous step, which reads as a hang. (model-textures was added in v9 and did
 # exactly that for one run: several minutes of texture compression with the UI
 # still showing "Mapping models to catalog keys" as the last thing that moved.)
-STEPS=(decompile-models rename-models pet-models case-assets weather-assets vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
+STEPS=(decompile-models rename-models pet-models case-assets weather-assets scenery-shots vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims precompress stamp)
 
 # Read-modify-write via python: the file is shared with the embedded python
 # steps, and hand-rolling JSON in shell got the quoting wrong the first time.
@@ -1840,6 +1840,97 @@ PYEOF
 
 fi
 
+# ---- 3a1b2. LCrew fork: CS2's own map screenshots, for the picture sceneries ----
+if step_if "scenery-shots"; then
+# THE PICTURE SCENERIES (src/viewerEnvironments.ts) stand a still picture of a
+# map behind the item. Where the map has an inspect scene, the picture is
+# rendered from it (vanity-scenes, then a viewer shot on a developer's
+# machine). Cobblestone has none — it came back to CS2 in November 2026 as a
+# winter map, with no _vanity package — so its picture is the game's own: the
+# play menu's map screenshots, panorama/images/map_icons/screenshots/<res>/
+# <map>*.vtex_c in pak01. This decodes those for the maps asked for (the
+# largest size each has) to models/scenery/shots/, and lists what else the
+# archive has under those names, so the next picture is a choice, not a guess.
+# It also lists the archive's frost textures: weather-assets looks for
+# materials/dev/frost and that is not where CS2 keeps it.
+#
+# A developer's step, so it runs only when asked for by name: its pictures are
+# picked from and shipped in the bundle, never read by the viewer here.
+if [[ ",${ONLY_STEPS:-}," != *",scenery-shots,"* ]]; then
+  echo "--- [scenery-shots] developer step, skipped in a full run (run it on its own)"
+else
+echo ""
+echo "--- Extracting CS2's map screenshots for the sceneries…"
+CLI="$CLI" VPK="$VPK" CS2_DIR="$CS2_DIR" DEST="$DEST" VPK_LIST="$VPK_LIST" SHOTS_RAW="$WORK/raw_shots" \
+  SCENERY_SHOT_MAPS="${SCENERY_SHOT_MAPS:-cbble,italy,ancient}" python3 - <<'PYEOF'
+import collections, glob, json, os, re, shutil, subprocess
+CLI, VPK, CS2_DIR, DEST, LIST, RAW = (os.environ[k] for k in ("CLI", "VPK", "CS2_DIR", "DEST", "VPK_LIST", "SHOTS_RAW"))
+WANT = [m.strip().lower() for m in os.environ["SCENERY_SHOT_MAPS"].split(",") if m.strip()]
+paths = open(LIST, encoding="utf8", errors="replace").read().split() if os.path.exists(LIST) else []
+if not paths:
+    listing = subprocess.run([CLI, "-i", VPK, "--vpk_dir"], capture_output=True, text=True, errors="replace").stdout
+    paths = [l.split()[0] for l in listing.splitlines() if l.split() and "/" in l.split()[0]]
+
+SHOT_DIR = "panorama/images/map_icons/screenshots/"
+screens = [p for p in paths if p.startswith(SHOT_DIR) and p.endswith(".vtex_c")]
+def res(p):
+    m = re.search(r"/(\d+)p/", p)
+    return int(m.group(1)) if m else 0
+picked = {}
+for want in WANT:
+    mine = [p for p in screens if want in os.path.basename(p).lower()]
+    if mine:
+        best = max(res(p) for p in mine)
+        picked[want] = [p for p in mine if res(p) == best]
+
+out_dir = os.path.join(DEST, "scenery", "shots")
+os.makedirs(out_dir, exist_ok=True)
+# Last run's pictures, by name (never a wildcard delete of a directory).
+for old in glob.glob(os.path.join(out_dir, "*.png")) + glob.glob(os.path.join(out_dir, "*.jpg")):
+    os.remove(old)
+shutil.rmtree(RAW, ignore_errors=True)
+os.makedirs(RAW)
+todo = [p for ps in picked.values() for p in ps]
+errors = []
+for i in range(0, len(todo), 30):
+    r = subprocess.run([CLI, "-i", VPK, "-o", RAW, "-d", "-f", ",".join(todo[i:i + 30])], capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        errors.append((r.stdout + r.stderr)[-1500:])
+shots = {}
+for want, ps in picked.items():
+    for p in ps:
+        stem = os.path.join(RAW, p[: -len(".vtex_c")])
+        hits = sorted(h for h in glob.glob(glob.escape(stem) + "*") if not re.search(r"\.vtex(_c)?$", h))
+        if not hits:
+            errors.append(f"{p}: nothing decoded")
+            continue
+        name = re.sub(r"_(png|jpg|tga|psd)$", "", os.path.basename(p)[: -len(".vtex_c")]) + os.path.splitext(hits[0])[1].lower()
+        shutil.move(hits[0], os.path.join(out_dir, name))
+        shots.setdefault(want, []).append("models/scenery/shots/" + name)
+shutil.rmtree(RAW, ignore_errors=True)
+
+seen = {w: [p for p in paths if w in p.lower() and not p.startswith(("models/", "materials/models/"))][:150] for w in WANT}
+frost = [p for p in paths if "frost" in p.lower() and p.endswith(".vtex_c")][:120]
+cbble_maps = sorted(os.path.basename(p) for p in glob.glob(os.path.join(CS2_DIR, "game", "csgo", "maps", "*cbble*")))
+manifest = {
+    "shots": shots,
+    "screenshotDirs": dict(collections.Counter(os.path.dirname(p)[len(SHOT_DIR):] or "." for p in screens)),
+    "seen": seen,
+    "frostTextures": frost,
+    "cbbleMapPackages": cbble_maps,
+    "errors": errors,
+}
+json.dump(manifest, open(os.path.join(DEST, "scenery", "shots.json"), "w"), indent=1)
+n = sum(len(v) for v in shots.values())
+print(f"--- Scenery shots: {n} pictures -> {out_dir} (" + ", ".join(f"{w} {len(shots.get(w, []))}" for w in WANT) + ")")
+print(f"---   Cobblestone here: map packages {cbble_maps or 'none'}; {len(seen.get('cbble', []))} archive files name it")
+print(f"---   frost textures in the archive: {len(frost)}" + (f" (first: {', '.join(frost[:4])})" if frost else ""))
+for e in errors[:5]:
+    print(f"!! scenery-shots: {e.strip()[-300:]}")
+PYEOF
+fi
+fi
+
 # ---- 3a1c. LCrew fork: TRIAL — a CS2 inspect scene ("vanity" map) as 3D ---------
 if step_if "vanity-scenes"; then
 # THE SCENERY behind an inspected item and an opening case: small maps of their
@@ -1860,12 +1951,14 @@ else
 echo ""
 echo "--- TRIAL: exporting inspect scenes…"
 CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
-  VANITY_MAPS="${VANITY_MAPS:-de_ancient_night_vanity,warehouse_vanity,*cbble*vanity,*cobble*vanity}" \
+  VANITY_MAPS="${VANITY_MAPS:-de_ancient_night_vanity,warehouse_vanity,cs_italy_vanity,*cbble*vanity,*cobble*vanity}" \
   VANITY_MAX_MB="${VANITY_MAX_MB:-6144}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
 # WHICH MAPS. Names, or fnmatch patterns matched against the vanity packages
 # this install has (the Cobblestone scene's exact name is not in any file we
 # track; `*cbble*vanity` finds it, and every vanity package here is printed). de_ancient_night_vanity: "Ancient (Night)" (VanityMapName_
-# de_ancient_night), the viewer's test place for CS2's rain on weapons.
+# de_ancient_night), the viewer's test place for CS2's rain on weapons — and,
+# with cs_italy_vanity, the 3D source of a picture scenery (the viewer's
+# developer "· 3D" presets; the picture is shot from them).
 # warehouse_vanity: the scene behind an opening CASE for most players — CS2
 # draws the case in whatever ui_inspect_bkgnd_map names (+ "_vanity"), and
 # that defaults to "warehouse" (DumpSource2/convars.txt); _InitCaseScene has no
@@ -1888,7 +1981,9 @@ MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_ancient_night_vanit
 MAX_MB = int(os.environ.get("VANITY_MAX_MB", "6144"))
 # A viewer's cut bigger than this is not published: it is a download for a
 # backdrop (warehouse_vanity's weapon cut, ~230 MB, sees most of a 140 m hall).
-MAX_CUT_MB = int(os.environ.get("SCENE_MAX_CUT_MB", "80"))
+# 160: the weapon cuts are a developer's now (the "· 3D" presets a picture is
+# shot from), not every user's backdrop.
+MAX_CUT_MB = int(os.environ.get("SCENE_MAX_CUT_MB", "160"))
 SCENES = os.path.join(DEST, "scenes")
 os.makedirs(SCENES, exist_ok=True)
 MAPS_DIR = os.path.join(CS2_DIR, "game", "csgo", "maps")

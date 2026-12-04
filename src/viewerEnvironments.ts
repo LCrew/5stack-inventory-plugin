@@ -130,6 +130,24 @@ export interface ViewerEnvironment {
    * what the Scenery picker's "Adjust camera" pad edits (src/sceneCam.ts).
    */
   vanity?: { map: string; rain?: boolean; frost?: boolean; env: number; view?: Partial<SceneView> };
+  /**
+   * CS2's WEATHER on the item, whatever stands behind it — a photograph's
+   * preset wears it too (src/weaponWeather.ts). A `vanity` preset's own
+   * `rain` / `frost` say the same for a 3D scene.
+   */
+  weather?: { rain?: boolean; frost?: boolean };
+  /**
+   * A DEVELOPER's preset: the picker lists it only with "3D scene presets" on
+   * (devFlags `scenes3d`). The 3D scenes behind the picture presets live here —
+   * to line a scene's camera up again (SceneCamPad) and re-shoot its picture
+   * (see PLATE_BLUR for how a picture is shot).
+   */
+  dev?: boolean;
+}
+
+/** The weather a preset puts on the item (ViewerEnvironment.weather / vanity). */
+export function presetWeather(e: ViewerEnvironment): { rain: boolean; frost: boolean } {
+  return { rain: !!(e.weather?.rain ?? e.vanity?.rain), frost: !!(e.weather?.frost ?? e.vanity?.frost) };
 }
 
 /** A bundled backdrop's URL, made absolute against this bundle — a bare
@@ -233,24 +251,18 @@ const CS2_LIGHT = {
  * as blocky, so the shader only adds a touch on top. The lamps start as the CS2 rig's; `tune`
  * overrides them per scene, closed against in-game inspects in that scene.
  *
- * THE PHOTOGRAPH IS OPTIONAL FOR A 3D SCENE (`image` null, `vanity` set):
- * there is none for every map, and a broken image is worse than none. Such a
- * preset stands a generated haze in for it — `tune.haze`, the CS2 daylight
+ * THE PHOTOGRAPH IS OPTIONAL (`image` null): there is none for every map
+ * yet, and a broken image is worse than none. Such a preset stands a
+ * generated haze in for it — `tune.haze`, the CS2 daylight
  * or its winter variant (ViewerEnvironment.daylight) — which lights the item
  * and stands behind it until the scene is up, and is what the pane shows
  * before the canvas paints.
  */
-type SceneTuneOpts = Partial<Pick<ViewerEnvironment, "exposure" | "colors">> & {
+type SceneTuneOpts = Partial<Pick<ViewerEnvironment, "exposure" | "colors" | "weather" | "dev">> & {
   lighting?: Partial<ViewerEnvironment["lighting"]>;
+  /** The photograph's mip blur (ViewerEnvironment.backdrop.blur); 0.8 when unset. */
+  blur?: number;
 };
-function cs2Scene(key: string, label: string, hint: string, image: string, tune?: SceneTuneOpts & { vanity?: ViewerEnvironment["vanity"] }): ViewerEnvironment;
-function cs2Scene(
-  key: string,
-  label: string,
-  hint: string,
-  image: null,
-  tune: SceneTuneOpts & { vanity: NonNullable<ViewerEnvironment["vanity"]>; haze?: true | "winter" },
-): ViewerEnvironment;
 function cs2Scene(
   key: string,
   label: string,
@@ -266,10 +278,43 @@ function cs2Scene(
     lighting: { ...CS2_LIGHT.lighting, ...tune.lighting },
     exposure: tune.exposure ?? CS2_LIGHT.exposure,
     colors: { ...CS2_LIGHT.colors, ...tune.colors },
-    ...(image ? { backdrop: { image: bundled(image), blur: 0.8 } } : { daylight: tune.haze ?? true }),
+    ...(image ? { backdrop: { image: bundled(image), blur: tune.blur ?? 0.8 } } : { daylight: tune.haze ?? true }),
     ...(tune.vanity ? { vanity: tune.vanity } : {}),
+    ...(tune.weather ? { weather: tune.weather } : {}),
+    ...(tune.dev ? { dev: true } : {}),
   };
 }
+
+/**
+ * THE ANCIENT (NIGHT) CAMERA: the user's line-up on the 3D scene, from the
+ * game's own camera (Scenery → Adjust camera, 2026-12-04) — turned 84.5° round
+ * the weapon and tilted 5.7° up. The picture is shot from here.
+ */
+export const ANCIENT_NIGHT_VIEW: SceneView = { yaw: 84.5, pitch: -5.7, dist: 1, lift: 0 };
+
+/**
+ * A PICTURE SHOT FROM A 3D SCENE, and how. The live viewer on the "· 3D"
+ * preset with `?sceneitem=0&sceneblur=0` (the scene alone, pin sharp), the
+ * pane stretched over a 1920×1044 window (the editor pane's 1.84 aspect, so
+ * the framing is the one the camera was lined up in) at DPR 1.25, the canvas
+ * alone in the screenshot; then scaled to 1600 wide with a Gaussian blur of
+ * sigma 3 (ffmpeg gblur) — smoother than the live depth of field's taps, and
+ * everything in the shot is behind the focus anyway. So the picture carries
+ * its blur already: the viewer adds only a touch on top (a photograph's 0.8
+ * would double it).
+ */
+const PLATE_BLUR = 0.35;
+
+const ANCIENT_NIGHT_LIGHT = {
+  lighting: { env: 2.4, ambient: 0.32 },
+  exposure: 1.2,
+  colors: { key: 0xc9d8ff, rim: 0xb8c8ff, spot: 0xdbe4ff },
+};
+const COBBLESTONE_LIGHT = {
+  lighting: { env: 2.2, ambient: 0.3 },
+  exposure: 1.25,
+  colors: { key: 0xeef3ff, rim: 0xd6e2ff, spot: 0xf4f7ff },
+};
 
 export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   {
@@ -282,40 +327,29 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   cs2Scene(
     "cs2-ancient-night",
     "Ancient (night)",
-    "CS2's own Ancient (night) inspect scene, in 3D, in the rain — moonlit ruins and a wet weapon.",
+    "Ancient after dark, in the rain — moonlit ruins and a wet weapon.",
     ancientNight,
+    // A PICTURE of CS2's own Ancient (night) inspect scene (de_ancient_night_
+    // vanity, rendered from the 3D scene — the "· 3D" developer preset below —
+    // on the camera ANCIENT_NIGHT_VIEW lines up; see PLATE_BLUR). Still, as
+    // the user asked: the weapon turns, the scene does not. The weapon wears
+    // CS2's rain.
+    //
     // Moonlight: the lamps go cool and the darks lift a little — in game the
     // white print reads blue-grey here and black leather as slate, not black.
-    //
-    // THE TEST DRIVE for 3D scenes and weather: the game's de_ancient_night
-    // vanity scene stands behind the item (the photograph is what shows while
-    // it loads, or if this mount has not extracted it), and the weapon wears
-    // CS2's rain.
-    {
-      lighting: { env: 2.4, ambient: 0.32 },
-      exposure: 1.2,
-      colors: { key: 0xc9d8ff, rim: 0xb8c8ff, spot: 0xdbe4ff },
-      vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6 },
-    },
+    { ...ANCIENT_NIGHT_LIGHT, blur: PLATE_BLUR, weather: { rain: true } },
   ),
   cs2Scene(
     "cs2-cobblestone",
     "Cobblestone",
-    "CS2's own Cobblestone inspect scene in winter, in 3D — snow, grey stone and a frosted weapon.",
-    // No photograph of it ships: the winter haze stands in (see cs2Scene).
+    "Cobblestone in winter — snow, grey stone and a frosted weapon.",
+    // No picture of it yet: CS2 has no Cobblestone inspect scene, so its
+    // picture comes from the map's own screenshots (the scenery-shots step).
+    // Until then the winter haze stands in (see cs2Scene).
     null,
     // Winter daylight: the lamps go cold-white, the fill a little up for the
     // snow's bounce. The weapon wears CS2's frost (src/weaponWeather.ts).
-    // The scene's own reflections are a daylit snowfield's, brighter than
-    // Ancient's night: its `env` sits under Ancient's. Unverified until the
-    // vanity-scenes step has exported the scene.
-    {
-      lighting: { env: 2.2, ambient: 0.3 },
-      exposure: 1.25,
-      colors: { key: 0xeef3ff, rim: 0xd6e2ff, spot: 0xf4f7ff },
-      haze: "winter",
-      vanity: { map: "*cbble*vanity", frost: true, env: 1.3 },
-    },
+    { ...COBBLESTONE_LIGHT, haze: "winter", weather: { frost: true } },
   ),
   cs2Scene(
     "cs2-italy",
@@ -367,6 +401,33 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     lighting: { env: 0.32, key: 0.55, rim: 0.28, ambient: 0.04, spot: 0.9 },
     envRotation: 3.8,
   },
+  // CS2's inspect scenes in 3D, for developers ("3D scene presets"): where the
+  // pictures above come from. Line a camera up here (Scenery → Adjust camera)
+  // and re-shoot the picture from it.
+  cs2Scene(
+    "cs2-ancient-night-3d",
+    "Ancient (night) · 3D",
+    "CS2's own Ancient (night) inspect scene, in 3D, in the rain — the scene the Ancient (night) picture is shot from.",
+    ancientNight,
+    {
+      ...ANCIENT_NIGHT_LIGHT,
+      dev: true,
+      vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6, view: ANCIENT_NIGHT_VIEW },
+    },
+  ),
+  cs2Scene(
+    "cs2-italy-3d",
+    "Italy · 3D",
+    "CS2's own Italy inspect scene, in 3D — the scene an Italy picture is shot from.",
+    italyStreet,
+    {
+      lighting: { env: 2.7, key: 1.0, ambient: 0.34 },
+      exposure: 1.4,
+      colors: { key: 0xffe9d6 },
+      dev: true,
+      vanity: { map: "cs_italy_vanity", env: 1.6 },
+    },
+  ),
   // The CS2 map scenes are PARKED, not removed: the bakes are not yet good
   // enough to stand behind (flat-albedo lighting reads as CS:GO, the lightmap
   // application is still being worked out), and an entry here is a promise the

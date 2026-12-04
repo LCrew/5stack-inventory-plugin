@@ -16,8 +16,8 @@
 // stage): turn, tilt and move the scene's camera, then read off the numbers.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Box, ChevronDown, Droplets, Image as ImageIcon, Move3d, Snowflake } from "lucide-vue-next";
-import { choiceValue, choicesVersion, setChoice } from "../devFlags";
-import { VIEWER_ENVIRONMENTS, type ViewerEnvironment } from "../viewerEnvironments";
+import { choiceValue, choicesVersion, flagValue, flagsVersion, setChoice } from "../devFlags";
+import { VIEWER_ENVIRONMENTS, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
 import { sceneCamAdjusting } from "../sceneCam";
 import { isCompact } from "../responsive";
 import { Z } from "../zLayers";
@@ -39,9 +39,10 @@ interface Effect {
 }
 function effectsOf(e: ViewerEnvironment): Effect[] {
   const out: Effect[] = [];
+  const w = presetWeather(e);
   if (e.vanity) out.push({ key: "3d", label: "CS2's own inspect scene, in 3D" });
-  if (e.vanity?.rain) out.push({ key: "rain", label: "Rain — the weapon gets wet, with droplets" });
-  if (e.vanity?.frost) out.push({ key: "frost", label: "Frost — the weapon frosts over" });
+  if (w.rain) out.push({ key: "rain", label: "Rain — the weapon gets wet, with droplets" });
+  if (w.frost) out.push({ key: "frost", label: "Frost — the weapon frosts over" });
   return out;
 }
 
@@ -50,6 +51,14 @@ const current = computed(() => {
   return choiceValue("env");
 });
 const currentEnv = computed(() => VIEWER_ENVIRONMENTS.find((e) => e.key === current.value) ?? VIEWER_ENVIRONMENTS[0]);
+const currentWeather = computed(() => presetWeather(currentEnv.value));
+/** The cards: a developer's 3D presets only with "3D scene presets" on (or
+ *  while one of them is the pick, so it never vanishes from under you). */
+const cards = computed(() => {
+  void flagsVersion.value;
+  const dev = flagValue("scenes3d");
+  return VIEWER_ENVIRONMENTS.filter((e) => !e.dev || dev || e.key === current.value);
+});
 
 const open = ref(false);
 const root = ref<HTMLElement | null>(null);
@@ -134,8 +143,8 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
     >
       <ImageIcon class="h-3.5 w-3.5 flex-none" />
       <span v-if="!isCompact">Scenery</span>
-      <Droplets v-if="currentEnv.vanity?.rain" class="h-3 w-3 flex-none" style="color: #7cc4ff" />
-      <Snowflake v-if="currentEnv.vanity?.frost" class="h-3 w-3 flex-none" style="color: #cfe9ff" />
+      <Droplets v-if="currentWeather.rain" class="h-3 w-3 flex-none" style="color: #7cc4ff" />
+      <Snowflake v-if="currentWeather.frost" class="h-3 w-3 flex-none" style="color: #cfe9ff" />
       <ChevronDown class="h-3 w-3 flex-none transition-transform" :style="open ? { transform: 'rotate(180deg)' } : {}" />
     </button>
 
@@ -161,7 +170,7 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
           <div class="overflow-y-auto p-3">
             <div class="grid gap-2.5" :style="{ gridTemplateColumns: `repeat(${box.width < 420 ? 2 : 3}, minmax(0, 1fr))` }">
               <button
-                v-for="e in VIEWER_ENVIRONMENTS"
+                v-for="e in cards"
                 :key="e.key"
                 class="group relative overflow-hidden rounded-lg text-left transition-transform active:scale-95"
                 :style="{
