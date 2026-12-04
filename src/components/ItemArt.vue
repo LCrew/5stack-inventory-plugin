@@ -53,6 +53,12 @@ function onError(e: Event) {
 <template>
   <!-- decoding="async": this is the art in every card of every long grid, so a
        fast scroll decodes dozens at once. Synchronous decode does that on the
-       main thread, inside the scroll frames. -->
-  <img v-if="src" :src="src" alt="" loading="lazy" decoding="async" @load="onLoad" @error="onError" />
+       main thread, inside the scroll frames.
+       draggable="false": the cards this sits in are the things you drag (a
+       loadout cell to reorder, a picker tile to equip). An <img> is draggable
+       by default, so grabbing the picture dragged the bare picture instead of
+       the card, and in Spotlight the swap preview then replaced that <img>
+       mid-drag, which loses `dragend` (Chrome and WebKit both): the grid stayed
+       stuck in its dashed, half-faded drag state. -->
+  <img v-if="src" :src="src" alt="" draggable="false" loading="lazy" decoding="async" @load="onLoad" @error="onError" />
 </template>

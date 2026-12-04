@@ -2007,13 +2007,20 @@ function canSwap(a: string | null, b: string): boolean {
   if (!a || a === b) return false;
   return weaponFitsPos(occupantWeapon(a), b) && weaponFitsPos(occupantWeapon(b), a);
 }
+// The drag ghost is a picture of the cell as it looks once dragstart is over,
+// and Vue's re-render for dragPos (the source at half opacity, dashed) can land
+// before that, which made the ghost come out faint. Arming the reorder state one
+// task later keeps the ghost a clean copy of the card you picked up.
+let armCellDrag = 0;
 function onCellDragStart(pos: string, e: DragEvent) {
   if (!canEdit.value) return;
-  dragPos.value = pos;
   e.dataTransfer?.setData("text/plain", pos);
   if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+  clearTimeout(armCellDrag);
+  armCellDrag = window.setTimeout(() => (dragPos.value = pos));
 }
 function onCellDragEnd() {
+  clearTimeout(armCellDrag);
   dragPos.value = null;
   swapOverPos.value = null;
 }
@@ -2029,7 +2036,22 @@ function onCellDragOver(pos: string, e: DragEvent) {
     onSlotDragOver(pos, e);
   }
 }
-function onCellDragLeave(pos: string) {
+// dragleave also fires every time the pointer crosses from one child of the
+// cell to another (label → picture → name row), and it bubbles up to here. Taken
+// at face value, each one cancelled the swap preview and the next dragover put
+// it back: one sweep through a cell flipped both cells' pictures 26-30 times
+// (Chrome and WebKit), every flip restarting their crossfade. Only a pointer
+// that is really outside the cell ends the preview.
+function stillInsideCell(e: DragEvent): boolean {
+  const cell = e.currentTarget as HTMLElement | null;
+  if (!cell) return false;
+  const to = e.relatedTarget as Node | null;
+  if (to && cell.contains(to)) return true;
+  const r = cell.getBoundingClientRect();
+  return e.clientX > r.left && e.clientX < r.right && e.clientY > r.top && e.clientY < r.bottom;
+}
+function onCellDragLeave(pos: string, e: DragEvent) {
+  if (stillInsideCell(e)) return;
   if (swapOverPos.value === pos) swapOverPos.value = null;
   if (dragOverPos.value === pos) dragOverPos.value = null;
 }
