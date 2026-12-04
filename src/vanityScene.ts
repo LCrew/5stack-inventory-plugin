@@ -44,6 +44,7 @@
 import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { getAssetOrigin, withAssetVersion } from "./api";
+import { applySceneLighting, type SceneLight } from "./vanityLight";
 
 type Three = typeof ThreeNS;
 
@@ -126,6 +127,13 @@ export interface VanityScene {
   entities: Entity[];
   /** Meshes viewOnly left out (0 without a pick that asks for it). */
   culled: number;
+  /** The scene's lamps as three lights, for whatever is shown IN the scene
+   *  (the case). In `scene` only when the cut has no baked lighting: a scene
+   *  with CS2's own lighting is lit by its shaders (src/vanityLight.ts). */
+  lights: ThreeNS.Group;
+  /** CS2's baked lighting is on: how many meshes read the lightmap, and how
+   *  many a light baked per vertex. Null on a cut without it. */
+  baked: { lightmapped: number; vertexLit: number; unlit: number } | null;
 }
 
 interface Entry {
@@ -221,7 +229,11 @@ async function loadVanity(
   manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withAssetVersion(url)));
   const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
   const root = gltf.scene;
-  const ents = ((root.userData?.vanity as { entities?: Entity[] } | undefined)?.entities ?? []) as Entity[];
+  const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight } | undefined;
+  const ents = (vanity?.entities ?? []) as Entity[];
+  // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
+  // `?scenelight=0` shows the scene without it, for comparing.
+  const baked = vanity?.light && new URLSearchParams(location.search).get("scenelight") !== "0" ? vanity.light : null;
 
   // ---- The item marker and the game's camera on it ------------------------------
   const items = ents.filter((e) => e.classname === "csgo_item_previewmodel" && vec(e, "origin"));
@@ -277,15 +289,15 @@ async function loadVanity(
   scene.fog = fogE ? new THREE.Fog(fogColor, num(fogE, "fogstart", 1) * INCH, num(fogE, "fogend", 500) * INCH) : null;
   const fogMax = fogE ? num(fogE, "fogmaxopacity", 1) : 1;
   const fogExp = fogE ? num(fogE, "fogfalloffexponent", 1) : 1;
-  // Where there is no geometry: the sky, which the export does not carry
-  // (env_sky's sky_rain_night_01 is a cube this toolchain cannot decode).
+  // Where there is no geometry and the cut has no sky of its own: the fog's
+  // colour.
   const sky = fogBase.clone().multiplyScalar(tune.sky);
 
   // ---- Lights, from the entity lump -----------------------------------------------
-  // The export carries the sun only (KHR_lights_punctual, which scene-lite
-  // drops); the game's lamps are entities. Its bounce and shadows are baked
-  // into lightmaps the export does not have, so these are direct light only —
-  // a hemisphere stands in for the bounce.
+  // The game's lamps are entities. As three lights they are direct light
+  // only, with a hemisphere standing in for the bounce: what lights a scene
+  // whose cut has no baked lighting, and what lights the case shown in one
+  // that has (VanityScene.lights).
   const lights = new THREE.Group();
   const srgb = (c: number[] | undefined, fallback = [255, 255, 255]) => {
     const v = c ?? fallback;
@@ -328,45 +340,43 @@ async function loadVanity(
       lights.add(l, l.target);
     }
   }
-  scene.add(lights);
+  if (!baked) scene.add(lights);
   const culled = pick?.viewOnly?.length ? cullToView(THREE, root, ents, pick.viewOnly, marker) : 0;
 
-  // ---- Materials --------------------------------------------------------------------
-  const fogUniforms = { uFogMax: { value: fogMax }, uFogExp: { value: fogExp } };
+  // ---- Materials, and CS2's light on them ----------------------------------------
   const textures = new Set<ThreeNS.Texture>();
+  const anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
   root.traverse((o) => {
     const m = o as ThreeNS.Mesh;
     if (!m.isMesh) return;
-    // One mesh per material, spread across the map: their bounding spheres
-    // are huge, so culling buys little — but it is still right for the far
-    // side of the scene behind the camera.
-    const mats = Array.isArray(m.material) ? m.material : [m.material];
-    for (const mat of mats as ThreeNS.MeshStandardMaterial[]) {
-      for (const k of ["map", "normalMap", "emissiveMap"] as const) {
+    for (const mat of (Array.isArray(m.material) ? m.material : [m.material]) as ThreeNS.MeshStandardMaterial[]) {
+      for (const k of ["map", "normalMap", "emissiveMap", "roughnessMap", "aoMap"] as const) {
         const t = mat[k];
         if (t) {
           textures.add(t);
-          t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+          t.anisotropy = anisotropy;
         }
       }
       if (mat.emissiveMap) mat.emissiveIntensity = tune.emissive;
-      // CS2's fog: a falloff exponent and a ceiling (fogmaxopacity) on
-      // three's linear ramp.
-      mat.onBeforeCompile = (shader) => {
-        Object.assign(shader.uniforms, fogUniforms);
-        shader.fragmentShader = shader.fragmentShader
-          .replace("#include <fog_pars_fragment>", "#include <fog_pars_fragment>\nuniform float uFogMax, uFogExp;")
-          .replace(
-            "#include <fog_fragment>",
-            `#ifdef USE_FOG
-               float vfog = pow( saturate( ( vFogDepth - fogNear ) / max( fogFar - fogNear, 1e-3 ) ), uFogExp ) * uFogMax;
-               gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, vfog );
-             #endif`,
-          );
-      };
-      mat.customProgramCacheKey = () => "vanityfog1";
     }
   });
+  const lighting = await applySceneLighting(THREE, {
+    gltf,
+    root,
+    light: baked,
+    base,
+    manager,
+    marker,
+    anisotropy,
+    tune: { baked: tune.baked, sun: tune.bakedSun, lamp: tune.bakedLamp, sky: tune.bakedSky, wet: tune.wet },
+    // The other preview slots' item lights are not this spot's.
+    keepLamp: (name) => !/light_item/.test(name) || name === ownLight,
+    // CS2's fog: a falloff exponent and a ceiling (fogmaxopacity) on three's
+    // linear ramp.
+    fog: { max: fogMax, exp: fogExp },
+  });
+  for (const t of lighting.textures) textures.add(t);
+  if (lighting.sky) scene.add(lighting.sky);
   scene.add(root);
   scene.updateMatrixWorld(true);
 
@@ -421,10 +431,13 @@ async function loadVanity(
     bytes,
     entities: ents,
     culled,
+    lights,
+    baked: baked ? lighting.counts : null,
   };
   holder.value = value;
   holder.dispose = () => {
     env.dispose();
+    lighting.dispose();
     scene.traverse((o) => {
       const m = o as ThreeNS.Mesh;
       if (!m.isMesh) return;
@@ -536,6 +549,18 @@ export const SCENE_TUNE = {
   /** The scene's own reflections of its probe. */
   envSelf: 0.5,
   maxLamps: 10,
+  /**
+   * WITH CS2's BAKED LIGHTING (src/vanityLight.ts) none of the above lights
+   * the scene: the lightmaps do, in the game's own units. `baked` is the
+   * exposure they are shown at (the game's is automatic, within its
+   * post_processing_volume's limits), the rest scale one part against it.
+   */
+  baked: 1,
+  bakedSun: 1,
+  bakedLamp: 1,
+  bakedSky: 1,
+  /** x roughness on the surfaces a rainy map wets (F_WETNESS). */
+  wet: 1,
   /** Depth of field at its widest, as a fraction of the pane's height. Half
    *  the first cut's 0.02, which melted the ruins into a wash (user, 2026-12-04);
    *  the `sceneblur` knob scales it. */
@@ -609,6 +634,19 @@ export interface VanityBackdrop {
   /** Frames the scene was actually re-rendered in, for the perf numbers. */
   readonly renders: number;
   dispose(): void;
+}
+
+/**
+ * What the scene is drawn into: at most `scale` of the drawing buffer and
+ * `rows` rows (scene-lite sizes the textures for the same rows, SCENE_SCREEN_H),
+ * multisampled.
+ */
+export const SCENE_RT = { scale: 0.75, rows: 1200, samples: 4 };
+{
+  // `?scenemsaa=0`, `?scenerows=900`: a developer comparing costs.
+  const q = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
+  if (q.has("scenemsaa")) SCENE_RT.samples = Math.max(0, Number(q.get("scenemsaa")) || 0);
+  if (q.has("scenerows")) SCENE_RT.rows = Math.max(100, Number(q.get("scenerows")) || 1200);
 }
 
 export function createVanityBackdrop(THREE: Three): VanityBackdrop {
@@ -721,6 +759,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       generateMipmaps: true,
       minFilter: THREE.LinearMipmapLinearFilter,
       depthTexture: new THREE.DepthTexture(w, h),
+      // Edges: a street of railings, wires and shutters drawn without it is
+      // what "low poly" looks like.
+      samples: SCENE_RT.samples,
     });
     rtBlur = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false });
     quadMat.uniforms.tScene.value = rtBlur.texture;
@@ -757,9 +798,10 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     update(renderer, cam, cssW, cssH, itemRadius) {
       if (!v || !mesh.visible) return;
       const dpr = renderer.getPixelRatio();
-      // Half the drawing buffer, at most ~1000 rows: it is mostly out of
-      // focus, and the in-focus part is a backdrop, not the subject.
-      const s = Math.min(0.5, 1000 / Math.max(1, cssH * dpr));
+      // A share of the drawing buffer, at most SCENE_RT.rows rows: it is a
+      // backdrop, mostly out of focus — and it is redrawn only when the
+      // camera moves.
+      const s = Math.min(SCENE_RT.scale, SCENE_RT.rows / Math.max(1, cssH * dpr));
       const w = Math.max(16, Math.round(cssW * dpr * s));
       const h = Math.max(16, Math.round(cssH * dpr * s));
       ensureTargets(w, h);

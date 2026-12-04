@@ -109,7 +109,7 @@ export function openCaseRoom(
       at: v.marker.clone(),
       yaw: (((item.angles as number[] | undefined)?.[1] ?? 0) * Math.PI) / 180,
       cams,
-      lights: () => copyLights(THREE, v.scene),
+      lights: () => copyLights(THREE, v.lights),
       draw: p.draw,
       get renders() {
         return p.renders;
@@ -149,7 +149,7 @@ function camOf(THREE: Three, c: Entity, marker: ThreeNS.Vector3): CaseCam {
 }
 
 /** The room's lights as free-standing copies at their world positions. */
-function copyLights(THREE: Three, scene: ThreeNS.Scene): ThreeNS.Object3D[] {
+function copyLights(THREE: Three, scene: ThreeNS.Object3D): ThreeNS.Object3D[] {
   const out: ThreeNS.Object3D[] = [];
   scene.updateMatrixWorld(true);
   scene.traverse((o) => {
