@@ -19,8 +19,23 @@
 // models are tried, if their tracks bind to this case's bones. With no clip at
 // all the case still arrives and reacts — a scripted drop and a jolt — it just
 // can't lift a lid it has no clip for.
+//
+// THE ROOM. Where the mount has CS2's Warehouse inspect scene (caseRoom.ts),
+// the case stands in it the way the game shows it: its origin on the floor at
+// `[PR#]item6`, turned by that entity's yaw, at true scale; the camera is the
+// scene's own `cam_case_intro` → `cam_case` → `cam_case_open`, with their field
+// of view and depth of field, on the same clock as below; the case is lit by
+// the room's lights and the reflections captured beside it. Without the scene
+// the stage is the studio framing it always was.
+//
+// ONE CONTEXT FOR EVERY OPENING. The scene's GPU copy lives in the stage's
+// context, so the context is kept between openings (`holdGL`) and let go of
+// GL_LINGER_MS after the last stage closes — "Open another" must not parse and
+// upload the room again.
 import { getAssetOrigin, withAssetVersion } from "./api";
 import { caseManifest, playCaseSound } from "./caseAssets";
+import { CASE_SCENE, openCaseRoom, type CaseCam, type CaseRoom } from "./caseRoom";
+import { dropVanityCache } from "./vanityScene";
 import { loadCaseModel } from "./viewer3dLazy";
 
 export interface CaseStageHandle {
@@ -36,6 +51,9 @@ export interface CaseStageHandle {
 
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const clamp01 = (t: number) => Math.min(1, Math.max(0, t));
+
+/** The room's reflections on the case (its probe, captured beside it). */
+const CASE_ROOM_ENV = 1;
 
 /**
  * Which way the case faces. Measured, not assumed: with the crates' own rig in
@@ -55,35 +73,132 @@ function yawDegrees(): number {
   }
 }
 
-export async function mountCaseStage(host: HTMLElement, model: string): Promise<CaseStageHandle> {
-  // `releaseModel`: the stage holds the shared parse until dispose() — the glTF
-  // cache frees a parse only when nobody does (viewer3d's leaseGltf).
-  const { THREE, RoomEnvironment, cloneSkeleton, gltf, release: releaseModel } = await loadCaseModel(model);
+/** localStorage cs2inv.caseScene=0: the studio stage even where the room is. */
+function roomWanted(): boolean {
+  try {
+    return localStorage.getItem("cs2inv.caseScene") !== "0";
+  } catch {
+    return true;
+  }
+}
 
-  // ---- renderer and light ---------------------------------------------------
+// ---- the stage's context, kept between openings -----------------------------
+type Three = typeof import("three");
+interface CaseGL {
+  renderer: import("three").WebGLRenderer;
+  users: number;
+  timer?: ReturnType<typeof setTimeout>;
+  /** The stage whose host the canvas is in: only it takes the canvas out. */
+  owner: object | null;
+  dead: boolean;
+}
+/** How long the context (and the room in it) outlives the last stage. */
+const GL_LINGER_MS = 60_000;
+let caseGL: CaseGL | null = null;
+
+function holdGL(THREE: Three): CaseGL {
+  if (caseGL && !caseGL.dead) {
+    caseGL.users++;
+    clearTimeout(caseGL.timer);
+    return caseGL;
+  }
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
   renderer.setClearColor(0x000000, 0);
+  renderer.domElement.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block";
+  const gl: CaseGL = { renderer, users: 1, owner: null, dead: false };
+  renderer.domElement.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    // The room's GPU copy died with it; the next opening starts a new one.
+    gl.dead = true;
+    if (caseGL === gl) caseGL = null;
+    dropVanityCache(renderer);
+  });
+  return (caseGL = gl);
+}
+
+function releaseGL(gl: CaseGL) {
+  if (--gl.users > 0) return;
+  const free = () => {
+    if (gl.users > 0) return;
+    if (caseGL === gl) caseGL = null;
+    dropVanityCache(gl.renderer);
+    gl.renderer.dispose();
+    if (!gl.dead) gl.renderer.forceContextLoss();
+    gl.dead = true;
+  };
+  if (gl.dead || caseGL !== gl) free();
+  else gl.timer = setTimeout(free, GL_LINGER_MS);
+}
+
+/**
+ * How long a first opening waits for the room, from the start of the mount,
+ * before it goes ahead in the studio stage (the room keeps loading for the
+ * next one). The studio stage is up in ~1.6s on a cold model fetch; this
+ * costs a first opening at most ~2.5s more, and stays inside CaseOpening's
+ * own 8s give-up.
+ */
+const ROOM_WAIT_MS = 4000;
+
+export async function mountCaseStage(host: HTMLElement, model: string): Promise<CaseStageHandle> {
+  const mountAt = performance.now();
+  // The model first, so it is on its way while three and the room start.
+  const modelLoad = loadCaseModel(model);
+  // three is the viewer's own bundle (the same modules viewer3d imports).
+  const [THREE, { GLTFLoader }] = await Promise.all([import("three"), import("three/examples/jsm/loaders/GLTFLoader.js")]);
+  const gl = holdGL(THREE);
+  const renderer = gl.renderer;
+  const roomLoad = roomWanted() ? openCaseRoom({ THREE, GLTFLoader }, renderer) : null;
+  // `releaseModel`: the stage holds the shared parse until dispose() — the glTF
+  // cache frees a parse only when nobody does (viewer3d's leaseGltf).
+  let loaded: Awaited<typeof modelLoad>;
+  try {
+    loaded = await modelLoad;
+  } catch (e) {
+    roomLoad?.release(GL_LINGER_MS);
+    releaseGL(gl);
+    throw e;
+  }
+  const { RoomEnvironment, cloneSkeleton, gltf, release: releaseModel } = loaded;
+  let room: CaseRoom | null = null;
+  if (roomLoad) {
+    const wait = Math.max(0, ROOM_WAIT_MS - (performance.now() - mountAt));
+    room = await Promise.race([roomLoad.room, new Promise<null>((ok) => setTimeout(() => ok(null), wait))]);
+    // Not here in time (or not on this mount): it goes on loading, held for
+    // the next opening by the linger.
+    if (!room) roomLoad.release(GL_LINGER_MS);
+  }
+
+  // ---- canvas and light -----------------------------------------------------
   const canvas = renderer.domElement;
-  canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block";
+  const token = {};
+  gl.owner = token;
   host.appendChild(canvas);
 
   const scene = new THREE.Scene();
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-  scene.environment = envTex;
-  scene.environmentIntensity = 0.55;
-  // A warm key from above-left and a cool rim from behind: the inspect maps
-  // light a case from above, and a rim keeps a dark case off a dark ground.
-  const key = new THREE.DirectionalLight(0xfff1e0, 2.2);
-  key.position.set(-2.5, 4, 3);
-  const rim = new THREE.DirectionalLight(0x9fc4ff, 1.4);
-  rim.position.set(3, 2, -4);
+  // The studio's: an environment and two lamps. The room brings its own.
+  const pmrem = room ? null : new THREE.PMREMGenerator(renderer);
+  const envTex = pmrem ? pmrem.fromScene(new RoomEnvironment(), 0.04).texture : null;
   const flash = new THREE.PointLight(0xffffff, 0, 0, 2);
-  scene.add(key, rim, flash);
+  scene.add(flash);
+  if (room) {
+    scene.environment = room.v.env;
+    scene.environmentIntensity = CASE_ROOM_ENV;
+    scene.add(...room.lights());
+  } else {
+    scene.environment = envTex;
+    scene.environmentIntensity = 0.55;
+    // A warm key from above-left and a cool rim from behind: the inspect maps
+    // light a case from above, and a rim keeps a dark case off a dark ground.
+    const key = new THREE.DirectionalLight(0xfff1e0, 2.2);
+    key.position.set(-2.5, 4, 3);
+    const rim = new THREE.DirectionalLight(0x9fc4ff, 1.4);
+    rim.position.set(3, 2, -4);
+    scene.add(key, rim);
+  }
 
   // ---- the case -------------------------------------------------------------
   const root = cloneSkeleton(gltf.scene) as import("three").Object3D;
@@ -101,6 +216,8 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   // what the art leaves transparent shows the case, not the scene behind it.
   // The newer CS2 crates export their decal properly and are not listed.
   const decals = (await caseManifest())?.decals?.[model];
+  /** This stage's own GPU objects: the context outlives it (holdGL). */
+  const owned: { dispose(): void }[] = [];
   if (decals) {
     const loader = new THREE.TextureLoader();
     const panels: { mesh: import("three").Mesh; mat: import("three").MeshStandardMaterial; path: string }[] = [];
@@ -120,6 +237,7 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       // The emblem and the side art share the same panels: the emblem on top.
       const emblem = mat.name.endsWith("_decal");
       const art = mat.clone();
+      owned.push(tex, art);
       art.map = tex;
       art.transparent = true;
       art.alphaTest = 0.02;
@@ -142,7 +260,6 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   const pivot = new THREE.Group();
   pivot.add(root);
   scene.add(pivot);
-  root.rotation.y = THREE.MathUtils.degToRad(yawDegrees());
 
   // Clips: the case's own first, then the shared crate animation models when
   // their tracks bind to this rig (a track names its node before the dot).
@@ -183,16 +300,44 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   // what bring them down to metres. A box from the raw geometry came out ~40x
   // too big, the camera stood that far back, and the case was a speck — which
   // is what "no 3D case" was on the first real export.
+  //
+  // IN THE ROOM nothing is centred: the model's origin goes where the game
+  // puts it (item6, on the floor), turned by the entity's yaw — the export's
+  // axes carry a Source yaw straight across as a turn about +Y (see
+  // vanityScene.ts). cs2inv.caseYaw still turns it, relative to the studio's
+  // -90.
   if (idleClip) mixer.clipAction(idleClip).play();
   mixer.update(0);
-  root.updateMatrixWorld(true);
-  root.traverse((o) => (o as import("three").SkinnedMesh).skeleton?.update());
-  const box = new THREE.Box3().setFromObject(root, true);
+  const measure = () => {
+    pivot.updateMatrixWorld(true);
+    root.traverse((o) => (o as import("three").SkinnedMesh).skeleton?.update());
+    return new THREE.Box3().setFromObject(root, true);
+  };
+  // The footprint in the case's own axes, for its shadow on the floor.
+  const footprint = room ? measure() : null;
+  if (room) pivot.position.copy(room.at);
+  root.rotation.y = room ? room.yaw + THREE.MathUtils.degToRad(yawDegrees() + 90) : THREE.MathUtils.degToRad(yawDegrees());
+  const box = measure();
+  // The bone the fall clip moves, and its height at rest (read before the
+  // mixer lets go of the pose): the contact shadow below fades with it.
+  const bones: import("three").Object3D[] = [];
+  root.traverse((o) => void ((o as import("three").Bone).isBone && bones.push(o)));
+  const body = bones.find((o) => /^(case|crate_root|crate)$/i.test(o.name)) ?? bones[0] ?? null;
+  const bodyRestY = body ? body.getWorldPosition(new THREE.Vector3()).y : 0;
   mixer.stopAllAction();
   const size = box.getSize(new THREE.Vector3());
   const centre = box.getCenter(new THREE.Vector3());
-  root.position.sub(centre);
+  if (!room) root.position.sub(centre);
   const radius = Math.max(size.x, size.y, size.z) * 0.62 || 1;
+
+  // A SOFT CONTACT SHADOW under the case in the room: the scene's lamps cast
+  // none here, and without one a case on a floor reads as hanging over it.
+  const shadow = room && footprint ? contactShadow(THREE, footprint, box.min.y - room.at.y, owned) : null;
+  if (shadow) {
+    shadow.position.copy(pivot.position);
+    shadow.rotation.y = root.rotation.y;
+    scene.add(shadow);
+  }
 
   // localStorage cs2inv.caseDebug=1: what the stage measured, in the console.
   const debug = (() => {
@@ -207,19 +352,41 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     root.traverse((o) => {
       if ((o as import("three").Mesh).isMesh) meshes.push(`${o.name}${(o as import("three").SkinnedMesh).isSkinnedMesh ? " (skinned)" : ""}`);
     });
+    const r3 = (v: import("three").Vector3) => v.toArray().map((x) => +x.toFixed(3));
     console.log("[case stage] " + model + " " + JSON.stringify({
       size: size.toArray().map((v) => +v.toFixed(3)),
       centre: centre.toArray().map((v) => +v.toFixed(3)),
       clips: clipPool.map((c) => `${c.name} ${c.duration.toFixed(2)}s`),
       meshes,
+      room: room
+        ? {
+            scene: CASE_SCENE,
+            at: r3(room.at),
+            yawDeg: +THREE.MathUtils.radToDeg(root.rotation.y).toFixed(2),
+            caseBottomAboveMarker: +(box.min.y - room.at.y).toFixed(3),
+            cams: Object.fromEntries(Object.entries(room.cams).map(([k, c]) => [k, { pos: r3(c.pos), look: r3(c.look), fov: c.fov, toCase: +c.pos.distanceTo(centre).toFixed(3) }])),
+            dof: room.cams.rest.dof,
+            culledMeshes: room.v.culled,
+            glbBytes: room.v.bytes,
+            waitedMs: Math.round(performance.now() - mountAt),
+          }
+        : roomLoad
+          ? "not in time / not on this mount"
+          : "off (cs2inv.caseScene=0)",
     }));
   }
-  const camera = new THREE.PerspectiveCamera(30, 1, radius / 50, radius * 50);
+  // The game camera's clip planes (ZNear 4in) in the room; the studio's own.
+  const camera = room ? new THREE.PerspectiveCamera(room.cams.rest.fov, 1, 0.1, 400) : new THREE.PerspectiveCamera(30, 1, radius / 50, radius * 50);
   // FRAMING. The case takes ~40% of the width or ~55% of the height it can
   // be seen in, whichever binds first — the game's case sits comfortably in
   // its scene, it doesn't fill it. "Seen in" is the pane minus whatever covers
   // its bottom (the contents panel, setInset): the camera's view is shifted up
   // by half of that so the case is centred in the open space.
+  //
+  // IN THE ROOM the framing is the game's: its cameras, its vertical field of
+  // view, the case at true scale. CS2 already stands the case above its
+  // contents panel, so the view moves up (viewShift) only as far as it takes
+  // to keep the case clear of ours.
   let W = 1;
   let H = 1;
   let insetTarget = 0;
@@ -243,6 +410,12 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   // The game's three camera marks, in case-relative terms. Written INTO `out`:
   // the loop asks for two of these on every frame.
   function mark(name: "intro" | "rest" | "open", out: Mark): Mark {
+    if (room) {
+      const c: CaseCam = room.cams[name];
+      out.pos.copy(c.pos);
+      out.look.copy(c.look);
+      return out;
+    }
     const d = fitDist(name === "open" ? H : H - insetTarget);
     if (name === "intro") {
       out.pos.set(0, d * 0.42, d * 1.45);
@@ -258,9 +431,51 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   }
   const markFrom: Mark = { pos: new V(), look: new V() };
   const markTo: Mark = { pos: new V(), look: new V() };
-  flash.position.set(0, size.y * 0.8, size.z * 0.5);
+  if (room) flash.position.copy(centre).add(new V(0, size.y * 0.3, 0));
+  else flash.position.set(0, size.y * 0.8, size.z * 0.5);
   const cam: { from: Mark | null; to: "rest" | "open"; start: number; dur: number } = { from: null, to: "rest", start: 0.25, dur: 1.0 };
   const look = new THREE.Vector3();
+  const bodyAt = new THREE.Vector3();
+
+  /** In the room: the case's top and bottom on screen (px from the top, no
+   *  shift) under the rest camera — what viewShift keeps clear of the panel. */
+  let caseTop = 0;
+  let caseBottom = 0;
+  function measureRest() {
+    if (!room) return;
+    const c = new THREE.PerspectiveCamera(camera.fov, W / H, camera.near, camera.far);
+    c.position.copy(room.cams.rest.pos);
+    c.lookAt(room.cams.rest.look);
+    c.updateMatrixWorld();
+    const p = new V();
+    caseTop = Infinity;
+    caseBottom = -Infinity;
+    for (let i = 0; i < 8; i++) {
+      p.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).project(c);
+      const y = ((1 - p.y) / 2) * H;
+      caseTop = Math.min(caseTop, y);
+      caseBottom = Math.max(caseBottom, y);
+    }
+  }
+  /** How far the view moves up (CSS px) for `inset` px covered at the bottom. */
+  function viewShift(inset: number): number {
+    if (!room) return inset / 2;
+    // Clear of the panel by a little, and never with the case's top pushed
+    // under the header.
+    const need = caseBottom + H * 0.04 - (H - inset);
+    return Math.max(0, Math.min(need, caseTop - H * 0.1));
+  }
+  /** The game's vertical field of view — widened only for a pane too narrow
+   *  to hold the case in 80% of its width. A portrait phone is: at 30° a
+   *  390x844 pane sees 1.3 m across at the case, and the crate's box is about
+   *  that wide (it opens at ~37° there). Desktop panes keep the game's 30°. */
+  function roomFov(): number {
+    const base = room!.cams.rest.fov;
+    const d = room!.cams.rest.pos.distanceTo(centre);
+    const half = Math.max(size.x, size.z) / 2;
+    const tv = half / (0.8 * d * (W / H));
+    return Math.max(base, THREE.MathUtils.radToDeg(2 * Math.atan(tv)));
+  }
 
   const resize = () => {
     W = Math.max(1, host.clientWidth);
@@ -268,8 +483,9 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     renderer.setSize(W, H, false);
     camera.aspect = W / H;
     // A narrow pane widens the shot instead of cropping the case's sides.
-    camera.fov = W / H < 1.1 ? 30 * (1.1 / (W / H)) ** 0.75 : 30;
+    camera.fov = room ? roomFov() : W / H < 1.1 ? 30 * (1.1 / (W / H)) ** 0.75 : 30;
     camera.updateProjectionMatrix();
+    measureRest();
     // Resizing cleared the canvas. A stage that has stopped drawing (see
     // `parked`) would show nothing until something moved again.
     if (parked && !frame()) run();
@@ -361,11 +577,12 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
     // The ease never arrives on its own; within a quarter pixel it has.
     const insetDone = Math.abs(insetTarget - insetNow) < 0.25;
     if (insetDone) insetNow = insetTarget;
-    if (Math.abs(insetNow) > 0.5) camera.setViewOffset(W, H, 0, insetNow / 2, W, H);
+    const shift = viewShift(insetNow);
+    if (Math.abs(shift) > 0.5) camera.setViewOffset(W, H, 0, shift, W, H);
     else camera.clearViewOffset();
 
     // Scripted arrival and reaction, only where no clip does it.
-    pivot.position.y = introClip ? 0 : dropOffset(t - 0.1);
+    pivot.position.y = (room ? room.at.y : 0) + (introClip ? 0 : dropOffset(t - 0.1));
     if (!introClip && !landed && t - 0.1 >= 0.42) {
       landed = true;
       void playCaseSound("drop", 0.6);
@@ -384,11 +601,28 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       }
       // No flash where the real lid opens: that is the game's whole effect.
       flash.intensity = !openClip && o > 0.75 ? Math.max(0, 1 - (o - 0.75) / 1.0) * radius * radius * 6 : 0;
-    } else {
+    } else if (!room) {
       // Barely-there breathing, so the case doesn't read as a still image.
+      // (Not in the room: there it stands on a floor, and the room is alive
+      // enough.)
       pivot.rotation.y = Math.sin(t * 0.6) * 0.025;
     }
-    renderer.render(scene, camera);
+    if (room) {
+      if (shadow) {
+        // Fades as the case's body is lifted off its resting height.
+        const lift = body ? body.getWorldPosition(bodyAt).y - bodyRestY : pivot.position.y - room.at.y;
+        shadow.userData.setLift(lift / Math.max(0.05, size.y));
+      }
+      // The room (a cached picture unless the camera moved), then the case
+      // over it, sharp.
+      renderer.autoClear = true;
+      room.draw(renderer, camera, W, H, room.cams[cam.to].dof);
+      renderer.autoClear = false;
+      renderer.render(scene, camera);
+      renderer.autoClear = true;
+    } else {
+      renderer.render(scene, camera);
+    }
     // 1.75s: the flash has faded and the jolt is over. The lid's clip is
     // started by a timer at 0.75s, which a throttled tab can run late — so it
     // is waited for by name (lidPending) rather than by the clock.
@@ -421,6 +655,9 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       });
       console.log("[case stage] 2s " + JSON.stringify({
         drawn: renderer.info.render,
+        roomRenders: room?.renders ?? null,
+        shift: +viewShift(insetNow).toFixed(1),
+        caseOnScreen: room ? { top: Math.round(caseTop), bottom: Math.round(caseBottom), H, W, fov: +camera.fov.toFixed(2) } : null,
         camera: camera.position.toArray().map((v) => +v.toFixed(3)),
         near: camera.near,
         far: camera.far,
@@ -467,16 +704,64 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       if (parked) run();
     },
     dispose() {
+      if (disposed) return;
       disposed = true;
       cancelAnimationFrame(raf);
       ro.disconnect();
       mixer.stopAllAction();
-      envTex.dispose();
-      pmrem.dispose();
-      renderer.dispose();
-      renderer.forceContextLoss();
-      canvas.remove();
+      envTex?.dispose();
+      pmrem?.dispose();
+      for (const o of owned) o.dispose();
+      // The context stays (holdGL); only the stage that put the canvas in its
+      // host takes it out — a stale mount being dropped must not pull it from
+      // under the current one.
+      if (gl.owner === token) {
+        gl.owner = null;
+        canvas.remove();
+      }
+      roomLoad?.release(GL_LINGER_MS);
+      releaseGL(gl);
       releaseModel();
     },
   };
 }
+
+/**
+ * A soft dark blob on the floor under the case: a radial falloff stretched to
+ * the case's footprint (`local`: its box in its own axes, origin at the
+ * marker), `floor` metres above the marker. `userData.setLift(k)` fades it as
+ * the case rises k of its own height.
+ */
+function contactShadow(THREE: Three, local: import("three").Box3, floor: number, owned: { dispose(): void }[]) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 64;
+  const g = c.getContext("2d")!;
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, "rgba(0,0,0,1)");
+  grad.addColorStop(0.55, "rgba(0,0,0,0.6)");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(c);
+  const mat = new THREE.MeshBasicMaterial({ map: tex, color: 0x000000, transparent: true, opacity: SHADOW_OPACITY, depthWrite: false, toneMapped: false });
+  const geo = new THREE.PlaneGeometry(1, 1);
+  owned.push(tex, mat, geo);
+  const plane = new THREE.Mesh(geo, mat);
+  plane.rotation.x = -Math.PI / 2;
+  const size = local.getSize(new THREE.Vector3());
+  const mid = local.getCenter(new THREE.Vector3());
+  plane.position.set(mid.x, floor + 0.003, mid.z);
+  plane.scale.set(size.x * 1.35, size.z * 1.35, 1);
+  // Under the case in draw order too: the case is opaque and drawn after.
+  plane.renderOrder = -1;
+  const group = new THREE.Group();
+  group.add(plane);
+  group.userData.setLift = (k: number) => {
+    mat.opacity = SHADOW_OPACITY * Math.max(0, 1 - Math.max(0, k) * 0.9);
+    plane.visible = mat.opacity > 0.01;
+  };
+  return group;
+}
+
+/** The contact shadow's darkness at rest. */
+const SHADOW_OPACITY = 0.55;
