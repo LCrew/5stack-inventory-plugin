@@ -89,6 +89,20 @@ export interface ViewerEnvironment {
    * than the studio's sunset. `blur` is the mip level the backdrop is drawn at.
    */
   backdrop?: { image: string; blur?: number };
+  /**
+   * CS2's OWN INSPECT SCENE, in 3D (src/vanityScene.ts): the map's vanity
+   * scene, as the vanity-scenes extraction step exports it, drawn behind the
+   * item through a perspective camera that follows the orbit, with the item
+   * at the scene's own item marker. Its reflections light the item. The
+   * `backdrop` photograph stands in until the scene has loaded, and stays if
+   * this mount has no viewer scene for the map.
+   *
+   * `rain`: the item is wet — CS2's weapon rain (src/weaponWeather.ts).
+   * `env`: the environment intensity under the scene's own reflections (they
+   * are HDR, unlike a photograph's, so the photograph's number does not
+   * carry over).
+   */
+  vanity?: { map: string; rain?: boolean; env: number };
 }
 
 /** A bundled backdrop's URL, made absolute against this bundle — a bare
@@ -197,7 +211,7 @@ const cs2Scene = (
   label: string,
   hint: string,
   image: string,
-  tune: Partial<Pick<ViewerEnvironment, "exposure" | "colors">> & { lighting?: Partial<ViewerEnvironment["lighting"]> } = {},
+  tune: Partial<Pick<ViewerEnvironment, "exposure" | "colors" | "vanity">> & { lighting?: Partial<ViewerEnvironment["lighting"]> } = {},
 ): ViewerEnvironment => ({
   key,
   label,
@@ -207,6 +221,7 @@ const cs2Scene = (
   exposure: tune.exposure ?? CS2_LIGHT.exposure,
   colors: { ...CS2_LIGHT.colors, ...tune.colors },
   backdrop: { image: bundled(image), blur: 0.8 },
+  ...(tune.vanity ? { vanity: tune.vanity } : {}),
 });
 
 export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
@@ -220,14 +235,20 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   cs2Scene(
     "cs2-ancient-night",
     "Ancient (night)",
-    "Moonlit jungle ruins — cool, dim and blue, with a warm lamp glow off to one side.",
+    "CS2's own Ancient (night) inspect scene, in 3D, in the rain — moonlit ruins and a wet weapon.",
     ancientNight,
     // Moonlight: the lamps go cool and the darks lift a little — in game the
     // white print reads blue-grey here and black leather as slate, not black.
+    //
+    // THE TEST DRIVE for 3D scenes and weather: the game's de_ancient_night
+    // vanity scene stands behind the item (the photograph is what shows while
+    // it loads, or if this mount has not extracted it), and the weapon wears
+    // CS2's rain.
     {
       lighting: { env: 2.4, ambient: 0.32 },
       exposure: 1.2,
       colors: { key: 0xc9d8ff, rim: 0xb8c8ff, spot: 0xdbe4ff },
+      vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6 },
     },
   ),
   cs2Scene(
