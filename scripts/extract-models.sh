@@ -1950,7 +1950,7 @@ if [[ ",${ONLY_STEPS:-}," != *",vanity-scenes,"* ]]; then
 else
 echo ""
 echo "--- TRIAL: exporting inspect scenes…"
-CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
+CLI="$CLI" CS2_DIR="$CS2_DIR" VPK="$VPK" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
   VANITY_MAPS="${VANITY_MAPS:-de_ancient_night_vanity,warehouse_vanity,cs_italy_vanity,*cbble*vanity,*cobble*vanity}" \
   VANITY_MAX_MB="${VANITY_MAX_MB:-6144}" GLB_SOURCE_SPACE="$GLB_SOURCE_SPACE" python3 - <<'PYEOF'
 # WHICH MAPS. Names, or fnmatch patterns matched against the vanity packages
@@ -1974,9 +1974,25 @@ CLI="$CLI" CS2_DIR="$CS2_DIR" DEST="$DEST" SCENE_RAW="$WORK/raw_scenes" \
 # the machine down. The CLI is .NET: it runs with workstation GC, memory
 # conservation and a heap limit under that budget, so it collects instead of
 # growing (warehouse_vanity's textured export hit the old 4 GB cap at 8.5 s).
+#
+# WHAT A CUT IS LIT AND DRESSED WITH (scene_sources, below), all of it decoded
+# into the work folder and handed to scene-lite — nothing of it is published:
+#   - CS2's BAKED LIGHTING: the map package's own maps/<map>/lightmaps/*.vtex_c
+#     (irradiance, its direction bands, the shadow channels) and the world's
+#     lightmap UV scale. Without them scene-lite computes a lighting from the
+#     scene's geometry (scripts/scene-light.mjs) — the cut is lit either way.
+#   - THE SKY: the env_sky entity's material, from pak01.
+#   - THE LAYERS THE EXPORT LEAVES OUT, from pak01: a blend material's second
+#     colour, a window's frame, mask and room, a pane's dust and tint.
+# VANITY_SOURCES=0 skips all three. VANITY_REUSE_EXPORT=1 keeps the world GLB
+# and entity lumps already on the mount (the slow, memory-hungry part) and
+# only re-does the sources and the cuts — what a change to scene-lite needs.
 import collections, fnmatch, glob, json, os, re, shutil, struct, subprocess, threading, time
 
 CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SCENE_RAW"))
+PAK = os.environ.get("VPK") or os.path.join(CS2_DIR, "game", "csgo", "pak01_dir.vpk")
+REUSE = os.environ.get("VANITY_REUSE_EXPORT", "") == "1"
+SOURCES = os.environ.get("VANITY_SOURCES", "1") != "0"
 MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_ancient_night_vanity,warehouse_vanity").split(",") if m.strip()]
 MAX_MB = int(os.environ.get("VANITY_MAX_MB", "6144"))
 # A viewer's cut bigger than this is not published: it is a download for a
@@ -2066,8 +2082,10 @@ def glb_images(path):
         return set()
     return {os.path.basename(i.get("uri") or "") for i in doc.get("images", []) or [] if i.get("uri")}
 
-stale = [f for f in glob.glob(os.path.join(SCENES, "*.json"))
-         if os.path.basename(f)[: -len(".json")] not in MAPS]
+# VANITY_KEEP_OTHERS=1: a run for one map leaves the other scenes alone.
+stale = [] if os.environ.get("VANITY_KEEP_OTHERS") == "1" else [
+    f for f in glob.glob(os.path.join(SCENES, "*.json"))
+    if os.path.basename(f)[: -len(".json")] not in MAPS + ["index"]]
 if stale:
     # Only textures the scene's own run COPIED are candidates: a texture that
     # was on the mount already may be read by name by something that is not a
@@ -2116,8 +2134,153 @@ if stale:
                 removed += 1
     print(f"---   {removed} textures only those scenes used removed, {len(gone_imgs & still)} shared ones kept")
 
+def cli_decode(pkg, files, out_dir):
+    """Decode `files` (paths inside `pkg`) into out_dir. Returns the CLI's complaints."""
+    os.makedirs(out_dir, exist_ok=True)
+    said = []
+    for i in range(0, len(files), 30):
+        r = subprocess.run([CLI, "-i", pkg, "-o", out_dir, "-d", "-f", ",".join(files[i:i + 30])], capture_output=True, text=True, errors="replace")
+        if r.returncode != 0:
+            said.append((r.stdout + r.stderr)[-600:])
+    return said
+
+def decoded(out_dir, inner):
+    """The images the CLI wrote for one compiled texture, largest first (an
+    array or a cube may come out as several files)."""
+    stem = os.path.join(out_dir, re.sub(r"\.v[a-z]+_c$", "", inner))
+    hits = [h for h in glob.glob(glob.escape(stem) + "*") if re.search(r"\.(png|exr)$", h, re.I)]
+    return sorted(hits, key=os.path.getsize, reverse=True)
+
+LIGHTMAP_ROLES = {
+    "irradiance": "irradiance", "directional_irradiance_sh2_dc": "irradiance",
+    "directional_irradiance_sh2_r": "directionR", "directional_irradiance_sh2_g": "directionG",
+    "directional_irradiance_sh2_b": "directionB",
+    "directional_irradiance_sh2_lum": "direction", "directional_irradiance": "direction",
+    "direct_light_shadows": "shadows",
+}
+
+def scene_sources(name, vpk, paths, raw, entity_text, glb):
+    """Decode what a cut is lit and dressed with (see the header). Returns
+    (extra texture folder or None, lighting folder or None, a report). Every
+    part is optional and none of it may fail the cut."""
+    info = {}
+    extra_dir, light_dir = os.path.join(raw, "src_tex"), os.path.join(raw, "src_light")
+    # -- the layers the export leaves out, from pak01
+    try:
+        wanted = set()
+        for m in (glb_json(glb) or {}).get("materials", []) or []:
+            v = (m.get("extras") or {}).get("vmat") or {}
+            shader, tp = v.get("ShaderName", ""), v.get("TextureParams") or {}
+            keys = []
+            if "_blend" in shader and tp.get("g_tColor2") and tp.get("g_tColor2") != tp.get("g_tColor1"):
+                keys = ["g_tColor2"]
+            elif "3layer_parallax" in shader:
+                keys = ["g_tColor", "g_tLayer0Mask", "g_tLayer1Color", "g_tLayer2Color"]
+            elif shader.startswith("csgo_glass"):
+                keys = ["g_tGlassDust", "g_tGlassTintColor"]
+            wanted |= {tp[k] for k in keys if tp.get(k)}
+        # Already on the mount (the export copied it for another material)?
+        stem = lambda t: os.path.splitext(os.path.basename(t))[0]
+        missing = sorted(t for t in wanted if not any(os.path.exists(os.path.join(DEST, stem(t) + e)) for e in (".webp", ".png")))
+        got = 0
+        if missing and os.path.exists(PAK):
+            tmp = os.path.join(raw, "src_tex_raw")
+            said = cli_decode(PAK, [t + "_c" for t in missing], tmp)
+            os.makedirs(extra_dir, exist_ok=True)
+            for t in missing:
+                hits = [h for h in decoded(tmp, t + "_c") if h.lower().endswith(".png")]
+                if hits:
+                    shutil.copyfile(hits[0], os.path.join(extra_dir, stem(t) + ".png"))
+                    got += 1
+            if said:
+                info["extraTexturesCli"] = said[:3]
+        info["extraTextures"] = {"wanted": len(wanted), "onMount": len(wanted) - len(missing), "decoded": got}
+    except Exception as e:
+        info["extraTexturesError"] = str(e)
+    # -- CS2's baked lighting, from the map's own package
+    light = {}
+    try:
+        maps = [p for p in paths if "/lightmaps/" in p and p.endswith(".vtex_c")]
+        info["lightmapFiles"] = [os.path.basename(p) for p in maps]
+        tmp = os.path.join(raw, "src_light_raw")
+        said = cli_decode(vpk, maps, tmp) if maps else []
+        os.makedirs(light_dir, exist_ok=True)
+        roles = {}
+        for p in maps:
+            role = LIGHTMAP_ROLES.get(os.path.basename(p)[: -len(".vtex_c")])
+            hits = decoded(tmp, p)
+            info.setdefault("lightmapDecoded", {})[os.path.basename(p)] = [os.path.basename(h) for h in hits[:8]]
+            if role and hits:
+                dst = role + os.path.splitext(hits[0])[1].lower()
+                shutil.copyfile(hits[0], os.path.join(light_dir, dst))
+                roles[role] = dst
+        if "irradiance" in roles:
+            light["lightmaps"] = roles
+            world = next((p for p in paths if p.endswith("world.vwrld_c")), None)
+            data = subprocess.run([CLI, "-i", vpk, "--vpk_filepath", world, "-b", "DATA"], capture_output=True, text=True, errors="replace").stdout if world else ""
+            m = re.search(r"m_vLightmapUvScale\s*=\s*\[\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)", data)
+            light["uvScale"] = [float(m.group(1)), float(m.group(2))] if m else [1, 1]
+            v = re.search(r"m_nLightmapVersionNumber\s*=\s*(\d+)", data)
+            g = re.search(r"m_nLightmapGameVersionNumber\s*=\s*(\d+)", data)
+            light["version"] = [int(v.group(1)) if v else 0, int(g.group(1)) if g else 0]
+        if said:
+            info["lightmapCli"] = said[:3]
+    except Exception as e:
+        info["lightmapError"] = str(e)
+    # -- the sky: the env_sky that is on, its material, that material's texture
+    try:
+        skies = []
+        for block in re.findall(r"values\s*=\s*\{([^{}]*)\}", entity_text):
+            if not re.search(r'classname\s*=\s*"env_sky"', block):
+                continue
+            kv = dict(re.findall(r"^\s*([\w.]+)\s*=\s*(.*?)\s*$", block, re.M))
+            skies.append(kv)
+        skies.sort(key=lambda kv: kv.get("StartDisabled", "false") == "true")
+        if skies and os.path.exists(PAK):
+            kv = skies[0]
+            mat = re.sub(r'^resource_name:|"', "", kv.get("skyname", ""))
+            tmp = os.path.join(raw, "src_sky_raw")
+            cli_decode(PAK, [mat + "_c"], tmp)
+            vmat = os.path.join(tmp, mat)
+            text = open(vmat, encoding="utf8", errors="replace").read() if os.path.exists(vmat) else ""
+            tex = re.search(r'"?SkyTexture"?\s+"([^"]+\.vtex)"', text) or re.search(r'"([^"]*sky[^"]*\.vtex)"', text, re.I)
+            info["sky"] = {"material": mat, "texture": tex.group(1) if tex else None}
+            if tex:
+                cli_decode(PAK, [tex.group(1) + "_c"], tmp)
+                hits = decoded(tmp, tex.group(1) + "_c")
+                info["sky"]["decoded"] = [os.path.basename(h) for h in hits[:8]]
+                nums = lambda s: [float(x) for x in re.findall(r"-?[\d.]+", s or "")]
+                sky = {"brightness": (nums(kv.get("brightnessscale")) or [1])[0],
+                       "tint": [c / 255 for c in (nums(kv.get("tint_color")) or [255, 255, 255])[:3]],
+                       "yaw": (nums(kv.get("angles")) or [0, 0, 0])[1]}
+                os.makedirs(light_dir, exist_ok=True)
+                if len(hits) == 1:
+                    dst = "sky" + os.path.splitext(hits[0])[1].lower()
+                    shutil.copyfile(hits[0], os.path.join(light_dir, dst))
+                    light["sky"] = {**sky, "equirect": dst}
+                elif len(hits) >= 6:
+                    # Six faces, in the order the CLI names them.
+                    faces = sorted(hits[:6])
+                    names = []
+                    for i, h in enumerate(faces):
+                        dst = f"sky{i}" + os.path.splitext(h)[1].lower()
+                        shutil.copyfile(h, os.path.join(light_dir, dst))
+                        names.append(dst)
+                    light["sky"] = {**sky, "faces": names}
+    except Exception as e:
+        info["skyError"] = str(e)
+    if light:
+        os.makedirs(light_dir, exist_ok=True)
+        json.dump(light, open(os.path.join(light_dir, "light.json"), "w"), indent=1)
+    info["decodedLight"] = light or None
+    return (extra_dir if os.path.isdir(extra_dir) else None, light_dir if light else None, info)
+
 for name in MAPS:
     report = {"map": name, "trial": True, "memAvailableMB": mem_available_mb()}
+    try:
+        before = json.load(open(os.path.join(SCENES, name + ".json")))
+    except Exception:
+        before = {}
     # This box is the PANEL's box (game servers, the live plugin): a third of
     # what is free, never more than 4 GB.
     budget = min(MAX_MB, report["memAvailableMB"] // 3)
@@ -2146,79 +2309,90 @@ for name in MAPS:
     shutil.rmtree(raw, ignore_errors=True)
     os.makedirs(raw)
 
-    # 2. The entity lumps as text (cheap): the item marker
-    # (csgo_item_previewmodel), the game's cameras (point_camera_vertical_fov,
-    # cam_case*), the lights. `--vpk_filepath <lump> -o <dir> -d` writes the lump
-    # as a readable .vents — the way scripts/extract-map-envs.mjs reads it; `-f`
-    # wrote nothing for a lump on the first trial. `-b DATA` (KV3 on stdout) is
-    # the fallback.
-    texts = {}
-    for lump in [p for p in paths if p.endswith(".vents_c")][:40]:
-        meta = os.path.join(raw, "_ents")
-        subprocess.run([CLI, "-i", vpk, "--vpk_filepath", lump, "-o", meta, "-d"], capture_output=True)
-        txt = os.path.join(meta, lump[: -len("_c")])
-        if os.path.exists(txt):
-            texts[lump] = open(txt, encoding="utf8", errors="replace").read()[:3_000_000]
-        else:
-            r = subprocess.run([CLI, "-i", vpk, "--vpk_filepath", lump, "-b", "DATA"], capture_output=True, text=True, errors="replace")
-            texts[lump] = (r.stdout or r.stderr or "")[:3_000_000]
-    report["entities"] = texts
-    save()
+    # VANITY_REUSE_EXPORT=1: the world GLB, its textures and the entity lumps
+    # of the last run stand, when they are all there; only the cuts are re-made.
+    reuse = REUSE and bool(before.get("entities")) and "textured" in (before.get("glb") or {}) and os.path.exists(os.path.join(SCENES, name + ".glb"))
+    if reuse:
+        for k in ("entities", "world", "export", "glb", "copiedTextures"):
+            if k in before:
+                report[k] = before[k]
+        report["reusedExport"] = True
+        print(f"---   {name}: keeping the export already on the mount (VANITY_REUSE_EXPORT=1)")
+        save()
+    if not reuse:
+        # 2. The entity lumps as text (cheap): the item marker
+        # (csgo_item_previewmodel), the game's cameras (point_camera_vertical_fov,
+        # cam_case*), the lights. `--vpk_filepath <lump> -o <dir> -d` writes the lump
+        # as a readable .vents — the way scripts/extract-map-envs.mjs reads it; `-f`
+        # wrote nothing for a lump on the first trial. `-b DATA` (KV3 on stdout) is
+        # the fallback.
+        texts = {}
+        for lump in [p for p in paths if p.endswith(".vents_c")][:40]:
+            meta = os.path.join(raw, "_ents")
+            subprocess.run([CLI, "-i", vpk, "--vpk_filepath", lump, "-o", meta, "-d"], capture_output=True)
+            txt = os.path.join(meta, lump[: -len("_c")])
+            if os.path.exists(txt):
+                texts[lump] = open(txt, encoding="utf8", errors="replace").read()[:3_000_000]
+            else:
+                r = subprocess.run([CLI, "-i", vpk, "--vpk_filepath", lump, "-b", "DATA"], capture_output=True, text=True, errors="replace")
+                texts[lump] = (r.stdout or r.stderr or "")[:3_000_000]
+        report["entities"] = texts
+        save()
 
-    # 3. The world: shape only, then with materials, each under the watchdog.
-    world = next((p for p in paths if p.endswith("world.vwrld_c")), None)
-    report["world"] = world
-    if not world:
-        report["export"] = {"error": "no world.vwrld_c in the package"}
-        save()
-        continue
-    passes = [("textured", ["--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt"]),
-              ("shape", ["--gltf_export_format", "glb"])]
-    for label, flags in passes:
-        if label == "shape" and "textured" in report.get("glb", {}):
-            break  # the full export worked: no need for the fallback
-        out_dir = os.path.join(raw, label)
-        os.makedirs(out_dir, exist_ok=True)
-        r = run(["-i", vpk, "-o", out_dir, "-d", "-f", world, *flags], budget, 3600)
-        glbs = sorted(glob.glob(os.path.join(out_dir, "**", "*.glb"), recursive=True), key=os.path.getsize, reverse=True)
-        r["glbs"] = [[os.path.relpath(g, out_dir), os.path.getsize(g)] for g in glbs[:10]]
-        report.setdefault("export", {})[label] = r
-        save()
-        print(f"---   {name} [{label}]: exit {r['exitCode']}, {r['seconds']}s, peak {r['peakMB']} MB"
-              + (f" — {r['stopped']}" if r["stopped"] else "") + (f", GLB {glbs[0] and os.path.getsize(glbs[0]) / 1e6:.1f}MB" if glbs else ", no GLB"))
-        if not glbs or r["stopped"]:
+        # 3. The world: shape only, then with materials, each under the watchdog.
+        world = next((p for p in paths if p.endswith("world.vwrld_c")), None)
+        report["world"] = world
+        if not world:
+            report["export"] = {"error": "no world.vwrld_c in the package"}
+            save()
             continue
-        src = glbs[0]
-        doc = glb_json(src) or {}
-        out = os.path.join(SCENES, f"{name}{'' if label == 'textured' else '.' + label}.glb")
-        shutil.copyfile(src, out)
-        info = {"path": "models/scenes/" + os.path.basename(out), "bytes": os.path.getsize(out),
-                "nodes": len(doc.get("nodes", [])), "meshes": len(doc.get("meshes", [])),
-                "materials": len(doc.get("materials", [])), "images": len(doc.get("images", []))}
-        if label == "textured":
-            tex_bytes, copied, missing = 0, 0, 0
-            copied_names = []
-            for img in doc.get("images", []) or []:
-                uri = img.get("uri") or ""
-                if not uri or uri.startswith("data:"):
-                    continue
-                tgt = os.path.join(DEST, os.path.basename(uri))
-                found = next(iter(glob.glob(os.path.join(out_dir, "**", os.path.basename(uri)), recursive=True)), None)
-                if found:
-                    tex_bytes += os.path.getsize(found)
-                    if not os.path.exists(tgt) and not os.path.exists(tgt[:-4] + ".webp"):
-                        shutil.copyfile(found, tgt)
-                        copied += 1
-                        copied_names.append(os.path.basename(uri))
-                else:
-                    missing += 1
-            # What this scene ADDED to the mount: the only textures removing
-            # it may take away again.
-            report["copiedTextures"] = copied_names
-            info.update(textureBytes=tex_bytes, texturesCopied=copied, texturesMissing=missing,
-                        materialNames=sorted({m.get("name", "") for m in doc.get("materials", [])})[:150])
-        report.setdefault("glb", {})[label] = info
-        save()
+        passes = [("textured", ["--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt"]),
+                  ("shape", ["--gltf_export_format", "glb"])]
+        for label, flags in passes:
+            if label == "shape" and "textured" in report.get("glb", {}):
+                break  # the full export worked: no need for the fallback
+            out_dir = os.path.join(raw, label)
+            os.makedirs(out_dir, exist_ok=True)
+            r = run(["-i", vpk, "-o", out_dir, "-d", "-f", world, *flags], budget, 3600)
+            glbs = sorted(glob.glob(os.path.join(out_dir, "**", "*.glb"), recursive=True), key=os.path.getsize, reverse=True)
+            r["glbs"] = [[os.path.relpath(g, out_dir), os.path.getsize(g)] for g in glbs[:10]]
+            report.setdefault("export", {})[label] = r
+            save()
+            print(f"---   {name} [{label}]: exit {r['exitCode']}, {r['seconds']}s, peak {r['peakMB']} MB"
+                  + (f" — {r['stopped']}" if r["stopped"] else "") + (f", GLB {glbs[0] and os.path.getsize(glbs[0]) / 1e6:.1f}MB" if glbs else ", no GLB"))
+            if not glbs or r["stopped"]:
+                continue
+            src = glbs[0]
+            doc = glb_json(src) or {}
+            out = os.path.join(SCENES, f"{name}{'' if label == 'textured' else '.' + label}.glb")
+            shutil.copyfile(src, out)
+            info = {"path": "models/scenes/" + os.path.basename(out), "bytes": os.path.getsize(out),
+                    "nodes": len(doc.get("nodes", [])), "meshes": len(doc.get("meshes", [])),
+                    "materials": len(doc.get("materials", [])), "images": len(doc.get("images", []))}
+            if label == "textured":
+                tex_bytes, copied, missing = 0, 0, 0
+                copied_names = []
+                for img in doc.get("images", []) or []:
+                    uri = img.get("uri") or ""
+                    if not uri or uri.startswith("data:"):
+                        continue
+                    tgt = os.path.join(DEST, os.path.basename(uri))
+                    found = next(iter(glob.glob(os.path.join(out_dir, "**", os.path.basename(uri)), recursive=True)), None)
+                    if found:
+                        tex_bytes += os.path.getsize(found)
+                        if not os.path.exists(tgt) and not os.path.exists(tgt[:-4] + ".webp"):
+                            shutil.copyfile(found, tgt)
+                            copied += 1
+                            copied_names.append(os.path.basename(uri))
+                    else:
+                        missing += 1
+                # What this scene ADDED to the mount: the only textures removing
+                # it may take away again.
+                report["copiedTextures"] = copied_names
+                info.update(textureBytes=tex_bytes, texturesCopied=copied, texturesMissing=missing,
+                            materialNames=sorted({m.get("name", "") for m in doc.get("materials", [])})[:150])
+            report.setdefault("glb", {})[label] = info
+            save()
     # 4. THE VIEWER'S CUT. The export is a source, not something to send a
     # browser (Ancient (Night): a 102 MB GLB and 566 MB of textures).
     # scripts/scene-lite.mjs keeps the scenery's geometry with the streams the
@@ -2236,6 +2410,15 @@ for name in MAPS:
         lump = "\n".join(str(t) for t in (report.get("entities") or {}).values())
         # A case-only scene (warehouse_vanity) gets no weapon cut: no weapon is
         # shown in it, and its weapon spot's cut sees most of a 140 m hall.
+        src_env = {}
+        if SOURCES:
+            extra_dir, light_dir, report["sources"] = scene_sources(name, vpk, paths, raw, lump, os.path.join(SCENES, name + ".glb"))
+            if extra_dir:
+                src_env["SCENE_EXTRA_TEX"] = extra_dir
+            if light_dir:
+                src_env["SCENE_LIGHT"] = light_dir
+            save()
+            print(f"---   {name}: sources — {json.dumps({k: v for k, v in report['sources'].items() if k in ('extraTextures', 'lightmapFiles', 'sky')})[:400]}")
         cuts = [] if name in CASE_ONLY else [("view", "", {})]
         if name in CASE_ONLY:
             print(f"---   {name}: no weapon cut (a case-only scene)")
@@ -2249,7 +2432,7 @@ for name in MAPS:
             try:
                 r = run(None, budget, 1800, cmd=["node", f"--max-old-space-size={max(512, budget - 256)}", lite,
                                                 os.path.join(SCENES, name + ".glb"), out_json, DEST, lite_glb, lite_dir, f"scenes/{name}/"],
-                        extra_env=extra)
+                        extra_env={**src_env, **extra})
                 last = (r["cliTail"].strip().splitlines() or [""])[-1]
                 if r["exitCode"] == 0 and not r["stopped"] and last.startswith("{"):
                     report[label] = {**json.loads(last), "peakMB": r["peakMB"], "seconds": r["seconds"]}

@@ -10,16 +10,19 @@
 // This writes <map>.view.glb beside it, with:
 //   - the scenery only: the preview models the game places with entities
 //     (skinned: the pets, the eggs, their basket), the additive light shafts,
-//     decals, the black unlit shells and the baking helpers are dropped;
+//     decals, the black unlit shells, the baking helpers and a prop's coarser
+//     levels of detail are dropped; the sheets laid on walls (signs, ivy
+//     stems: csgo_static_overlay) are kept, lifted a few millimetres off them;
 //   - POSITION, NORMAL (8-bit, KHR_mesh_quantization), TEXCOORD_0 and 16-bit
 //     indices where they fit — no tangents;
-//   - CS2's BAKED LIGHTING, when the step decoded it (SCENE_LIGHT, see
-//     scene-light.mjs): the lightmap UV as TEXCOORD_1 on what the map lightmaps,
-//     a baked light per vertex (`_LIGHT`) on what it lights from its probe
-//     volumes, and the lightmaps themselves under scenes/<map>/;
-//   - the vertex streams CS2's environment shaders blend and tint by, where a
-//     primitive uses them: `_BLEND` (how much of the material's second layer —
-//     moss over stone, brick under plaster) and `_PAINT` (the vertex tint);
+//   - ITS LIGHTING (scene-light.mjs): CS2's own baked lightmaps where the step
+//     decoded them (SCENE_LIGHT) — the lightmap UV as TEXCOORD_1, the lightmaps
+//     under scenes/<map>/ — and, for everything they do not cover (all of it,
+//     when there are none), a light computed here per vertex from rays cast
+//     against the scene (`_LIGHT`); the sun and the lamps in the extras;
+//   - the vertex stream CS2's blend shaders mix their layers by, where a
+//     primitive uses it: `_BLEND` (how much of the material's second layer —
+//     moss over stone, brick under plaster);
 //   - colour, normal, packed occlusion/roughness/metalness and self-illum maps,
 //     re-encoded as lossy WebP AT THE SIZE THE VIEW NEEDS: a texture is as big
 //     as the nearest surface wearing it is drawn (texSizes), up to
@@ -53,7 +56,7 @@ const MAX_TEX = Number(process.env.SCENE_MAX_TEX ?? 2048);
  *  texture's size is measured against. */
 const SCREEN_H = Number(process.env.SCENE_SCREEN_H ?? 1200);
 /** GPU memory the cut's textures may take, mip chains included. */
-const TEX_MEM_MB = Number(process.env.SCENE_TEX_MEM_MB ?? 320);
+const TEX_MEM_MB = Number(process.env.SCENE_TEX_MEM_MB ?? 256);
 const EXTRA_TEX = process.env.SCENE_EXTRA_TEX ?? "";
 
 const [srcGlb, reportPath, texRoot, outGlb, outTexDir, uriPrefix] = process.argv.slice(2);

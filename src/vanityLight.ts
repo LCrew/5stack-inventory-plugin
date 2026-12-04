@@ -70,6 +70,8 @@ export interface SceneLight {
   /** The real-time sun: direction TO it, colour × brightness (linear), and
    *  the shadow channel that is its own. */
   sun?: { dir: number[]; color: number[]; mask: number[] };
+  /** A sun the lightmaps hold whole: it lights only what has no lightmap. */
+  sunBaked?: { dir: number[]; color: number[]; mask: number[] };
   /** Real-time lamps (see LAMP_STRIDE). */
   lamps?: SceneLamp[];
   sky?: LightTexture & { yaw?: number; tint?: number[] };
@@ -149,7 +151,7 @@ export async function applySceneLighting(
     marker: ThreeNS.Vector3;
     anisotropy: number;
     /** × the baked light, the sun and the lamps (the scene's exposure). */
-    tune: { baked: number; sun: number; lamp: number; sky: number; wet: number; look: ComputedLook };
+    tune: { baked: number; sun: number; sunWhiten: number; lamp: number; sky: number; wet: number; look: ComputedLook };
     /** Draws the sun's shadow map (once). */
     renderer: ThreeNS.WebGLRenderer;
     /** Lamps left out by name (other preview slots' item lights). */
@@ -175,6 +177,14 @@ export async function applySceneLighting(
     textures.push(tex);
     return tex;
   };
+  const sunOf = light?.sun ?? light?.sunBaked;
+  // The sun's colour, pulled toward grey by `sunWhiten`: a moon as blue as
+  // its entity says paints stone a blue the game's own grading takes out.
+  const sunRgb = three(sunOf?.color, [0, 0, 0]);
+  {
+    const grey = 0.2126 * sunRgb[0] + 0.7152 * sunRgb[1] + 0.0722 * sunRgb[2];
+    for (let c = 0; c < 3; c++) sunRgb[c] += (grey - sunRgb[c]) * tune.sunWhiten;
+  }
   const [irr, dir, shadows, skyTex] = await Promise.all([data(light?.irradiance), data(light?.direction), data(light?.shadows), data(light?.sky)]);
 
   // ---- The real-time lights ---------------------------------------------------------
@@ -198,13 +208,13 @@ export async function applySceneLighting(
     uSkyHigh: { value: new THREE.Vector3(...tune.look.skyHigh).multiplyScalar(PI * tune.sky * tune.baked * tune.look.ambient) },
     uSkyLow: { value: new THREE.Vector3(...tune.look.skyLow).multiplyScalar(PI * tune.sky * tune.baked * tune.look.ambient) },
     uShade: { value: new THREE.Vector3(...tune.look.shade).multiplyScalar(PI * tune.baked) },
-    uBounce: { value: new THREE.Vector3(...three(light?.sun?.color, [0, 0, 0])).multiply(new THREE.Vector3(...tune.look.bounce)).multiplyScalar(PI * tune.sun * tune.baked) },
+    uBounce: { value: new THREE.Vector3(...sunRgb).multiply(new THREE.Vector3(...tune.look.bounce)).multiplyScalar(PI * tune.sun * tune.baked) },
     uSunDepth: { value: null },
     uSunMatrix: { value: new THREE.Matrix4() },
     uSunTexel: { value: new THREE.Vector3(1 / 2048, 0.02, 0) },
-    uSunDir: { value: new THREE.Vector3(...three(light?.sun?.dir, [0, 1, 0])).normalize() },
-    uSunColor: { value: new THREE.Vector3(...three(light?.sun?.color, [0, 0, 0])).multiplyScalar(PI * tune.sun * tune.baked) },
-    uSunMask: { value: new THREE.Vector4(...(light?.sun?.mask ?? [0, 0, 0, 0])) },
+    uSunDir: { value: new THREE.Vector3(...three(sunOf?.dir, [0, 1, 0])).normalize() },
+    uSunColor: { value: new THREE.Vector3(...sunRgb).multiplyScalar(PI * tune.sun * tune.baked) },
+    uSunMask: { value: new THREE.Vector4(...(sunOf?.mask ?? [0, 0, 0, 0])) },
     uLampPos: { value: lamps.map((l) => new THREE.Vector4(l.at[0], l.at[1], l.at[2], l.range)) },
     uLampDir: { value: lamps.map((l) => new THREE.Vector4(...three(l.dir, [0, -1, 0]), l.dir ? cosd(l.outer ?? 60) : -2)) },
     uLampColor: {
@@ -219,10 +229,14 @@ export async function applySceneLighting(
     uFogExp: { value: opts.fog?.exp ?? 1 },
     uWet: { value: tune.wet },
   };
-  const hasSun = !!light?.sun && uniforms.uSunColor.value.lengthSq() > 0;
+  const hasSun = !!sunOf && uniforms.uSunColor.value.lengthSq() > 0;
+  // A real-time sun lights everything; a baked one only what the lightmaps
+  // leave out.
+  const sunEverywhere = hasSun && !!light?.sun;
   const baked = !!light && (!!irr || !!light.computed);
-  // Without CS2's shadow channels the sun's shadows are drawn here.
-  const sunShadowMap = baked && hasSun && !shadows;
+  // The sun's shadows are drawn here for whatever has no lightmap to read
+  // CS2's shadow channel from.
+  const sunShadowMap = baked && hasSun && (!shadows || !!light?.computed);
 
   // ---- The materials -------------------------------------------------------------------
   // One material may be worn by a lightmapped wall, a vertex-lit trim and a
@@ -281,8 +295,10 @@ export async function applySceneLighting(
       if (lm && dir) defines.push("VN_LMDIR");
       if (lm && shadows) defines.push("VN_LMSHADOW");
       if (vl) defines.push("VN_VL");
-      if (baked && hasSun) defines.push("VN_SUN");
-      if (sunShadowMap) defines.push("VN_SUNMAP");
+      if (baked && hasSun && (sunEverywhere || !lm)) {
+        defines.push("VN_SUN");
+        if (sunShadowMap && !(lm && shadows)) defines.push("VN_SUNMAP");
+      }
       if (baked && lamps.length) defines.push(`VN_LAMPS ${lamps.length}`);
       if (blend) {
         defines.push("VN_BLEND");

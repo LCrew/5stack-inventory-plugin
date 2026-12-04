@@ -81,14 +81,17 @@ function sceneLights(entities, baked) {
     const isSun = cls === "light_environment";
     // light_environment bakes by default; the "light2" family is dynamic by default.
     const direct = num(e.directlight, isSun ? 1 : 2);
-    if (direct === 0 || (baked && direct === 1)) continue;
+    if (direct === 0) continue;
     const shadow = baked && direct === 3 ? num(e.bakedshadowindex ?? e.bakelightindex, -1) : -1;
     if (isSun) {
       const f = forward(e.angles);
       const k = num(e.brightness, 1) * num(e.brightnessscale, 1);
-      out.sun = { dir: f.map((x) => -x), color: colour(e.color).map((c) => c * k), mask: mask(shadow) };
+      // A sun baked whole into the lightmaps (`sunBaked`) still has to light
+      // what has no lightmap: the viewer shades those from it.
+      out[baked && direct === 1 ? "sunBaked" : "sun"] = { dir: f.map((x) => -x), color: colour(e.color).map((c) => c * k), mask: mask(shadow) };
       continue;
     }
+    if (baked && direct === 1) continue;
     if (!Array.isArray(e.origin)) continue;
     const tint = num(e.colormode, 0) !== 0 ? colour(kelvin(num(e.colortemperature, 6600))) : colour(e.color);
     // The engine reads the exposure value only (SceneLight.FromEntityProperties):
@@ -422,6 +425,11 @@ function encodeSky(decoded, outDir, uriPrefix, tag) {
   let sample;
   if (sky.equirect && fs.existsSync(path.join(decoded.dir, sky.equirect))) {
     const img = readImage(path.join(decoded.dir, sky.equirect));
+    if (img.width !== img.height * 2) {
+      // A cube written as a cross or a strip, not a lat-long: not read here.
+      console.error(`scene-light: ${sky.equirect} is ${img.width}x${img.height}, not a 2:1 lat-long — the sky is painted instead`);
+      return null;
+    }
     // The CLI's lat-long: Source's +X at the centre, +Z up.
     sample = (d) => {
       const u = (Math.atan2(d[1], d[0]) / (2 * Math.PI) + 0.5) * img.width;
@@ -609,7 +617,9 @@ export function loadSceneLight(dir, { entities, outDir, uriPrefix, tag = "" }) {
       const extras = {
         ...(maps ? maps.out : {}),
         ...(compute && jobs.length ? { computed: { rays: RAYS, reachMetres: REACH } } : {}),
-        ...(lights.sun ? { sun: { ...lights.sun, dir: lights.sun.dir.map((x) => +x.toFixed(5)), color: lights.sun.color.map((x) => +x.toFixed(5)) } } : {}),
+        ...Object.fromEntries(
+          ["sun", "sunBaked"].filter((k) => lights[k]).map((k) => [k, { ...lights[k], dir: lights[k].dir.map((x) => +x.toFixed(5)), color: lights[k].color.map((x) => +x.toFixed(5)) }]),
+        ),
         lamps: lights.lamps,
         ...(sky ? { sky: sky.out } : {}),
       };
@@ -620,7 +630,7 @@ export function loadSceneLight(dir, { entities, outDir, uriPrefix, tag = "" }) {
           bytes: (maps?.bytes ?? 0) + (sky?.bytes ?? 0),
           lightmap: maps?.out.irradiance?.size ?? null,
           sky: !!sky,
-          sun: !!lights.sun,
+          sun: lights.sun ? "real time" : lights.sunBaked ? "baked" : "none",
           lamps: lights.lamps.length,
           computedVertices: vertices,
           computedSeconds: +seconds.toFixed(1),

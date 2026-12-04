@@ -368,7 +368,7 @@ async function loadVanity(
     manager,
     marker,
     anisotropy,
-    tune: { baked: tune.baked, sun: tune.bakedSun, lamp: tune.bakedLamp, sky: tune.bakedSky, wet: tune.wet, look: tune.look },
+    tune: { baked: tune.baked, sun: tune.bakedSun, sunWhiten: tune.sunWhiten, lamp: tune.bakedLamp, sky: tune.bakedSky, wet: tune.wet, look: tune.look },
     renderer,
     // The other preview slots' item lights are not this spot's.
     keepLamp: (name) => !/light_item/.test(name) || name === ownLight,
@@ -558,6 +558,8 @@ export const SCENE_TUNE = {
    */
   baked: 1,
   bakedSun: 1,
+  /** 0..1: the sun's colour pulled toward grey (see vanityLight). */
+  sunWhiten: 0,
   bakedLamp: 1,
   bakedSky: 1,
   /** x roughness on the surfaces a rainy map wets (F_WETNESS). */
@@ -627,14 +629,18 @@ const MAP_TUNES: { match: RegExp; tune: Partial<Omit<SceneTune, "blur">> }[] = [
     match: /ancient_night/i,
     tune: {
       baked: 0.42,
+      bakedSun: 0.8,
+      sunWhiten: 0.55,
+      fog: 0.18,
+      envSelf: 0.35,
       wet: 0.55,
       look: {
-        skyHigh: [0.06, 0.09, 0.16],
-        skyLow: [0.1, 0.14, 0.22],
+        skyHigh: [0.085, 0.092, 0.118],
+        skyLow: [0.11, 0.12, 0.15],
         ambient: 1.8,
         bounce: [0.5, 0.5, 0.5],
-        shade: [0.02, 0.028, 0.045],
-        cloud: [0.12, 0.16, 0.24],
+        shade: [0.034, 0.036, 0.04],
+        cloud: [0.11, 0.13, 0.18],
         cloudCover: 0.7,
         cloudScale: 1.2,
       },
@@ -725,10 +731,9 @@ export interface VanityBackdrop {
 
 /**
  * What the scene is drawn into: at most `scale` of the drawing buffer and
- * `rows` rows (scene-lite sizes the textures for the same rows, SCENE_SCREEN_H),
- * multisampled.
+ * `rows` rows (scene-lite sizes the textures for the same rows, SCENE_SCREEN_H).
  */
-export const SCENE_RT = { scale: 0.75, rows: 1200, samples: 4 };
+export const SCENE_RT = { scale: 0.75, rows: 1200, samples: 0 };
 {
   // `?scenemsaa=0`, `?scenerows=900`: a developer comparing costs.
   const q = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
@@ -788,11 +793,32 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         float z = - perspectiveDepthToViewZ( texture2D( tDepth, uv ).x, uNear, uFar );
         return smoothstep( uCrisp, uBlurry, z );
       }
+      float luma( vec3 c ) { c = c / ( 1.0 + c ); return dot( c, vec3( 0.299, 0.587, 0.114 ) ); }
+      // What is in focus gets its edges smoothed here (FXAA's idea, five
+      // reads): multisampling the scene's target costs a frame in two.
+      vec3 smoothEdges( vec3 base ) {
+        vec2 px = vec2( uTexelY / uAspect, uTexelY );
+        vec3 nw = textureLod( tColor, vUv + px * vec2( -0.5, -0.5 ), 0.0 ).rgb;
+        vec3 ne = textureLod( tColor, vUv + px * vec2( 0.5, -0.5 ), 0.0 ).rgb;
+        vec3 sw = textureLod( tColor, vUv + px * vec2( -0.5, 0.5 ), 0.0 ).rgb;
+        vec3 se = textureLod( tColor, vUv + px * vec2( 0.5, 0.5 ), 0.0 ).rgb;
+        float lnw = luma( nw ), lne = luma( ne ), lsw = luma( sw ), lse = luma( se ), lm = luma( base );
+        float lmin = min( lm, min( min( lnw, lne ), min( lsw, lse ) ) );
+        float lmax = max( lm, max( max( lnw, lne ), max( lsw, lse ) ) );
+        if ( lmax - lmin < max( 0.03, lmax * 0.12 ) ) return base;
+        vec2 dir = vec2( -( ( lnw + lne ) - ( lsw + lse ) ), ( lnw + lsw ) - ( lne + lse ) );
+        float reduce = max( ( lnw + lne + lsw + lse ) * 0.03, 1.0 / 128.0 );
+        dir = clamp( dir / ( min( abs( dir.x ), abs( dir.y ) ) + reduce ), -6.0, 6.0 ) * px;
+        vec3 a = 0.5 * ( textureLod( tColor, vUv + dir * ( 1.0 / 3.0 - 0.5 ), 0.0 ).rgb + textureLod( tColor, vUv + dir * ( 2.0 / 3.0 - 0.5 ), 0.0 ).rgb );
+        vec3 b = a * 0.5 + 0.25 * ( textureLod( tColor, vUv - dir * 0.5, 0.0 ).rgb + textureLod( tColor, vUv + dir * 0.5, 0.0 ).rgb );
+        float lb = luma( b );
+        return lb < lmin || lb > lmax ? a : b;
+      }
       void main() {
         float c0 = coc( vUv );
         float r = c0 * uMaxR;
         vec4 base = texture2D( tColor, vUv );
-        if ( r < uTexelY ) { gl_FragColor = base; return; }
+        if ( r < uTexelY ) { gl_FragColor = vec4( smoothEdges( base.rgb ), 1.0 ); return; }
         // A disc of taps on the golden angle, from a mip level that makes
         // neighbouring taps overlap — a smooth bokeh from sixteen reads.
         float lod = clamp( log2( r / uTexelY / 3.0 ), 0.0, 5.0 );
@@ -846,8 +872,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       generateMipmaps: true,
       minFilter: THREE.LinearMipmapLinearFilter,
       depthTexture: new THREE.DepthTexture(w, h),
-      // Edges: a street of railings, wires and shutters drawn without it is
-      // what "low poly" looks like.
+      // Multisampling is a knob (`?scenemsaa=4`), off by default: with the
+      // depth resolve and the mip chain it costs a frame in two at 4K. The
+      // depth-of-field pass smooths the edges of what is in focus instead.
       samples: SCENE_RT.samples,
     });
     rtBlur = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false });
