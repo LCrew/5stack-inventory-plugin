@@ -50,19 +50,52 @@ type Three = typeof ThreeNS;
 const INCH = 0.0254;
 
 /** A Source position (inches, Z-up) in the export's metres. */
-const fromSource = (THREE: Three, p: number[]) => new THREE.Vector3(p[1] * INCH, p[2] * INCH, p[0] * INCH);
+export const fromSource = (THREE: Three, p: number[]) => new THREE.Vector3(p[1] * INCH, p[2] * INCH, p[0] * INCH);
 
 /** A Source entity's forward vector (pitch, yaw in degrees), in the export's axes. */
-function forwardOf(THREE: Three, angles: number[] | undefined) {
+export function forwardOf(THREE: Three, angles: number[] | undefined) {
   const p = ((angles?.[0] ?? 0) * Math.PI) / 180;
   const y = ((angles?.[1] ?? 0) * Math.PI) / 180;
   const f = [Math.cos(p) * Math.cos(y), Math.cos(p) * Math.sin(y), -Math.sin(p)];
   return new THREE.Vector3(f[1], f[2], f[0]).normalize();
 }
 
-type Entity = Record<string, unknown> & { classname: string; targetname?: string; origin?: number[]; angles?: number[] };
+export type Entity = Record<string, unknown> & { classname: string; targetname?: string; origin?: number[]; angles?: number[] };
 const num = (e: Entity, k: string, d: number) => (typeof e[k] === "number" ? (e[k] as number) : d);
 const vec = (e: Entity, k: string) => (Array.isArray(e[k]) ? (e[k] as number[]) : undefined);
+
+/**
+ * Another spot in the scene than the weapon's (acquireVanity's `pick`): the
+ * case opening stands at `[PR#]item6` under the `cam_case*` cameras. Omitted,
+ * a viewer gets the weapon slot and the camera that looks at it most squarely.
+ * Each pick is loaded and cached under its own key (vanityKey).
+ */
+export interface VanityPick {
+  /** The csgo_item_previewmodel's targetname. Its item lights are
+   *  `[PR#]light_<…>` by the same name; other slots' are left off. */
+  marker: string;
+  /** The point_camera_vertical_fov that sets toCamera, fov and dof. */
+  camera?: string;
+  /** Keep only the geometry one of these cameras can see (frustum widened by
+   *  CULL_VIEW) or that lies within CULL_VIEW.near of the marker; the rest is
+   *  dropped before it is uploaded. A vanity map is a whole level. */
+  viewOnly?: string[];
+  /** Metres above the marker the reflections are captured at (a case's
+   *  marker is the floor under it). */
+  probeLift?: number;
+  /** The scene-lite cut to load: `<map>.<cut>.view.glb` (the step writes one
+   *  per use — `case` for the case spot). Only that cut: a missing one is
+   *  "no scene here", never the whole map's (Warehouse's is ~230 MB). */
+  cut?: string;
+}
+
+/** The cache key for a map and pick — what releaseVanity takes. */
+export const vanityKey = (map: string, pick?: VanityPick) =>
+  pick ? `${map}|${pick.cut ?? ""}|${pick.marker}|${pick.camera ?? ""}|${(pick.viewOnly ?? []).join(",")}|${pick.probeLift ?? 0}` : map;
+
+/** How generous viewOnly is: the cameras' vertical FOV ×fov, any aspect up
+ *  to `aspect`, and everything within `near` metres of the marker. */
+const CULL_VIEW = { fov: 1.35, aspect: 2.4, near: 6 };
 
 /** What a viewer needs from a loaded scene. */
 export interface VanityScene {
@@ -87,6 +120,10 @@ export interface VanityScene {
   env: ThreeNS.Texture;
   /** The GLB's bytes (its textures come on top). */
   bytes: number;
+  /** The entity lump as the scene carries it (markers, cameras, lights). */
+  entities: Entity[];
+  /** Meshes viewOnly left out (0 without a pick that asks for it). */
+  culled: number;
 }
 
 interface Entry {
@@ -96,25 +133,30 @@ interface Entry {
   dispose: () => void;
   /** A pending linger-release (releaseVanity). */
   timer?: ReturnType<typeof setTimeout>;
+  /** The context its GPU copy lives in (dropVanityCache). */
+  renderer: ThreeNS.WebGLRenderer;
 }
 const cache = new Map<string, Entry>();
 
 /** The scene for `map`, loading it on first ask. Pair every call with
- *  releaseVanity. Null when the map's viewer scene is not on this mount. */
+ *  releaseVanity(vanityKey(map, pick)). Null when the map's viewer scene is
+ *  not on this mount. `pick`: see VanityPick. */
 export function acquireVanity(
   bundle: { THREE: Three; GLTFLoader: typeof GLTFLoaderT },
   renderer: ThreeNS.WebGLRenderer,
   map: string,
+  pick?: VanityPick,
 ): Promise<VanityScene | null> {
-  let e = cache.get(map);
+  const key = vanityKey(map, pick);
+  let e = cache.get(key);
   if (!e) {
-    const holder: Entry = { promise: Promise.resolve(null), refs: 0, value: null, dispose: () => {} };
-    holder.promise = loadVanity(bundle, renderer, map, holder).catch((err) => {
-      console.warn(`[vanity] ${map}: ${(err as Error).message} — keeping the photographed backdrop`);
-      cache.delete(map);
+    const holder: Entry = { promise: Promise.resolve(null), refs: 0, value: null, dispose: () => {}, renderer };
+    holder.promise = loadVanity(bundle, renderer, map, holder, pick).catch((err) => {
+      console.warn(`[vanity] ${key}: ${(err as Error).message} — keeping the photographed backdrop`);
+      if (cache.get(key) === holder) cache.delete(key);
       return null;
     });
-    cache.set(map, holder);
+    cache.set(key, holder);
     e = holder;
   }
   e.refs++;
@@ -128,6 +170,8 @@ export function acquireVanity(
  * when a viewer simply closed: under this preset the next weapon opened is
  * seconds away, and re-parsing 30 MB, re-uploading it and re-capturing the
  * probe for it would be paid on every open.
+ *
+ * `map` is the cache key: the map itself, or vanityKey(map, pick) for a pick.
  */
 export function releaseVanity(map: string, linger = 0) {
   const e = cache.get(map);
@@ -145,13 +189,16 @@ export function releaseVanity(map: string, linger = 0) {
   else drop();
 }
 
-/** The shared context died: every texture and program in it is gone. */
-export function dropVanityCache() {
-  for (const e of cache.values()) {
+/** A context died (or is being let go of): every texture and program in it
+ *  is gone. `renderer`: only the scenes loaded into that one — the case
+ *  opening keeps its own context (src/caseStage.ts). */
+export function dropVanityCache(renderer?: ThreeNS.WebGLRenderer) {
+  for (const [key, e] of cache) {
+    if (renderer && e.renderer !== renderer) continue;
     clearTimeout(e.timer);
     void e.promise.then(() => e.dispose());
+    cache.delete(key);
   }
-  cache.clear();
 }
 
 async function loadVanity(
@@ -159,9 +206,10 @@ async function loadVanity(
   renderer: ThreeNS.WebGLRenderer,
   map: string,
   holder: Entry,
+  pick?: VanityPick,
 ): Promise<VanityScene | null> {
   const base = `${getAssetOrigin()}/models/`;
-  const res = await fetch(withAssetVersion(`${base}scenes/${map}.view.glb`));
+  const res = await fetch(withAssetVersion(`${base}scenes/${map}${pick?.cut ? `.${pick.cut}` : ""}.view.glb`));
   if (!res.ok) throw new Error(`no viewer scene (HTTP ${res.status}) — run the vanity-scenes extraction step`);
   const buf = await res.arrayBuffer();
   const bytes = buf.byteLength;
@@ -177,15 +225,19 @@ async function loadVanity(
   const items = ents.filter((e) => e.classname === "csgo_item_previewmodel" && vec(e, "origin"));
   // `[PR#]item` is the weapon slot (the others hold the pets, cases and the
   // inventory's display shelf). Failing that, any inspect slot, then any.
-  const item =
-    items.find((e) => e.targetname === "[PR#]item") ??
-    items.find((e) => e.weapon_state === "inspect" && !String(e.model ?? "")) ??
-    items[0];
-  if (!item) throw new Error("no csgo_item_previewmodel in the scene");
+  const item = pick
+    ? items.find((e) => e.targetname === pick.marker)
+    : (items.find((e) => e.targetname === "[PR#]item") ??
+      items.find((e) => e.weapon_state === "inspect" && !String(e.model ?? "")) ??
+      items[0]);
+  if (!item) throw new Error(pick ? `no ${pick.marker} in the scene` : "no csgo_item_previewmodel in the scene");
   const marker = fromSource(THREE, vec(item, "origin")!);
-  // The camera that looks at it most squarely, from within a few metres.
+  // The camera that looks at it most squarely, from within a few metres —
+  // or the one the pick names.
   let best: { e: Entity; score: number; dist: number } | null = null;
-  for (const c of ents) {
+  const named = pick?.camera ? ents.find((c) => c.classname === "point_camera_vertical_fov" && c.targetname === pick.camera && vec(c, "origin")) : undefined;
+  if (named) best = { e: named, score: 0, dist: fromSource(THREE, vec(named, "origin")!).distanceTo(marker) };
+  for (const c of named ? [] : ents) {
     if (c.classname !== "point_camera_vertical_fov" || !vec(c, "origin")) continue;
     const at = fromSource(THREE, vec(c, "origin")!);
     const to = marker.clone().sub(at);
@@ -217,7 +269,9 @@ async function loadVanity(
   // backdrop (src/assets/backdrops/ancient-night.jpg).
   const fogColor = fogBase.clone().multiplyScalar(SCENE_TUNE.fog);
   const scene = new THREE.Scene();
-  scene.fog = new THREE.Fog(fogColor, num(fogE ?? ({} as Entity), "fogstart", 1) * INCH, num(fogE ?? ({} as Entity), "fogend", 500) * INCH);
+  // No fog entity, no fog (warehouse_vanity is an indoor hall without one;
+  // the old default ramped to full haze at 12.7 m).
+  scene.fog = fogE ? new THREE.Fog(fogColor, num(fogE, "fogstart", 1) * INCH, num(fogE, "fogend", 500) * INCH) : null;
   const fogMax = fogE ? num(fogE, "fogmaxopacity", 1) : 1;
   const fogExp = fogE ? num(fogE, "fogfalloffexponent", 1) : 1;
   // Where there is no geometry: the sky, which the export does not carry
@@ -247,9 +301,10 @@ async function loadVanity(
   // The game's item lights (`[PR#]light_item*`) are swapped per preview slot;
   // only the weapon slot's own pair is the weapon's. Everything else within
   // reach of the view, nearest first, capped — three pays per light per pixel.
+  const ownLight = pick ? pick.marker.replace("item", "light_item") : "[PR#]light_item";
   const lamps = ents
     .filter((e) => /^light_(omni2|barn|rect|spot)$/.test(e.classname) && vec(e, "origin") && e.enabled !== "false")
-    .filter((e) => !/light_item/.test(String(e.targetname)) || e.targetname === "[PR#]light_item")
+    .filter((e) => !/light_item/.test(String(e.targetname)) || e.targetname === ownLight)
     .map((e) => ({ e, at: fromSource(THREE, vec(e, "origin")!) }))
     .filter(({ at }) => at.distanceTo(marker) < 30)
     .sort((a, b) => a.at.distanceTo(marker) - b.at.distanceTo(marker))
@@ -271,6 +326,7 @@ async function loadVanity(
     }
   }
   scene.add(lights);
+  const culled = pick?.viewOnly?.length ? cullToView(THREE, root, ents, pick.viewOnly, marker) : 0;
 
   // ---- Materials --------------------------------------------------------------------
   const fogUniforms = { uFogMax: { value: fogMax }, uFogExp: { value: fogExp } };
@@ -323,6 +379,7 @@ async function loadVanity(
   const cubeRT = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
   const cube = new THREE.CubeCamera(0.05, 400, cubeRT);
   cube.position.copy(marker);
+  cube.position.y += pick?.probeLift ?? 0;
   renderer.setClearColor(sky, 1);
   cube.update(renderer, scene);
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -358,6 +415,8 @@ async function loadVanity(
       : null,
     env,
     bytes,
+    entities: ents,
+    culled,
   };
   holder.value = value;
   holder.dispose = () => {
@@ -372,6 +431,37 @@ async function loadVanity(
     holder.value = null;
   };
   return value;
+}
+
+/**
+ * VanityPick.viewOnly: drop the meshes none of the named cameras can see and
+ * that are not near the marker (the reflections see all round it). Run on the
+ * fresh parse, before anything is compiled or uploaded. Returns how many went.
+ */
+function cullToView(THREE: Three, root: ThreeNS.Object3D, ents: Entity[], names: string[], marker: ThreeNS.Vector3): number {
+  const views = ents
+    .filter((c) => c.classname === "point_camera_vertical_fov" && names.includes(String(c.targetname)) && vec(c, "origin"))
+    .map((c) => {
+      const cam = new THREE.PerspectiveCamera(num(c, "VerticalFOV", 35) * CULL_VIEW.fov, CULL_VIEW.aspect, 0.05, 400);
+      cam.position.copy(fromSource(THREE, vec(c, "origin")!));
+      cam.lookAt(cam.position.clone().add(forwardOf(THREE, c.angles)));
+      cam.updateMatrixWorld(true);
+      return new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
+    });
+  if (!views.length) return 0;
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  const drop: ThreeNS.Mesh[] = [];
+  root.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    if (!m.isMesh) return;
+    if (!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+    box.copy(m.geometry.boundingBox!).applyMatrix4(m.matrixWorld);
+    if (box.distanceToPoint(marker) > CULL_VIEW.near && !views.some((f) => f.intersectsBox(box))) drop.push(m);
+  });
+  // Never uploaded, so nothing on the GPU to free: the parse just lets go.
+  for (const m of drop) m.removeFromParent();
+  return drop.length;
 }
 
 /**

@@ -11,8 +11,12 @@ import { getAssetOrigin, withAssetVersion } from "./api";
 
 export interface SceneIndexEntry {
   map: string;
-  view: string;
-  bytes: number;
+  /** The weapon spot's cut — absent when the map has only other cuts (the
+   *  Warehouse's weapon cut is too big to publish; its case cut is not). */
+  view?: string;
+  bytes?: number;
+  /** Other spots' cuts, by name (`case`). */
+  cuts?: Record<string, { view: string; bytes: number }>;
 }
 
 let index: Promise<SceneIndexEntry[]> | null = null;
@@ -46,5 +50,5 @@ function patternRe(p: string): RegExp {
 export async function resolveSceneMap(name: string): Promise<string | null> {
   if (!isScenePattern(name)) return name;
   const re = patternRe(name);
-  return (await sceneIndex()).find((s) => re.test(s.map))?.map ?? null;
+  return (await sceneIndex()).find((s) => s.view && re.test(s.map))?.map ?? null;
 }

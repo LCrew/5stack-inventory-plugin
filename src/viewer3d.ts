@@ -603,8 +603,9 @@ function getSharedGL(THREE: ThreeBundle["THREE"]): SharedGL {
     // Everything the dead context owned dies with it — including its composite
     // pairs, which are GPU resources keyed on this exact renderer.
     dropCompositeCache(renderer);
-    // ...and the 3D inspect scenes, whose geometry and probe lived in it too.
-    dropVanityCache();
+    // ...and the 3D inspect scenes, whose geometry and probe lived in it too
+    // (not the case opening's, which live in its own context).
+    dropVanityCache(renderer);
     sharedGL = null;
     for (const cb of [...contextLostSubscribers]) cb();
   });

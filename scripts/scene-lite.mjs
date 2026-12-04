@@ -210,6 +210,12 @@ function findSource(uri) {
 // ---- Main ------------------------------------------------------------------------------
 
 const { doc, bin } = readGlb(fs.readFileSync(srcGlb));
+// The shape-only export (no --gltf_export_materials) has no materials at all:
+// every primitive gets one plain stand-in, so a cut of it still renders (clay).
+doc.materials ??= [];
+const STAND_IN = doc.materials.length;
+doc.materials.push({ name: "stand_in", pbrMetallicRoughness: { baseColorFactor: [0.8, 0.8, 0.8, 1] } });
+for (const mesh of doc.meshes ?? []) for (const p of mesh.primitives) p.material ??= STAND_IN;
 const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
 
 // Nodes: scenery only.
@@ -419,23 +425,73 @@ function liteMesh(meshIndex) {
   return out.meshes.length - 1;
 }
 
-// ONLY WHAT A CAMERA CAN SEE FROM NEAR ITS MARKERS. A vanity map is a whole
-// level (warehouse_vanity's hall runs ~140 m) of which the game shows the few
-// metres round its item spots and cameras. A node is kept if its bounds come
-// within SCENE_KEEP_M metres of any csgo_item_previewmodel or
-// point_camera_vertical_fov; beyond that the game's own fog or walls hide it.
-// 0 keeps everything.
+// ONE CUT PER USE. A vanity map is a whole level (warehouse_vanity's hall runs
+// ~140 m, 8.6 M triangles) of which the game shows a few metres round one item
+// spot at a time. A cut is centred on ONE spot (SCENE_CUT_MARKER: `[PR#]item`,
+// the weapon's, by default; `[PR#]item6` for the case) and keeps:
+//   - everything within SCENE_NEAR_M of it (the room round the item, in every
+//     direction — the scene camera pad can turn the view), and
+//   - whatever the spot's cameras can see, widened (field of view ×1.35, any
+//     aspect up to 2.4:1), out to SCENE_FAR_M from the camera.
+// The spot's cameras: those named by SCENE_CUT_CAMERAS (a regex: `cam_case`),
+// else every camera within 4 m of the spot. With no such spot in the map the
+// old rule applies: within SCENE_KEEP_M of any spot or camera. 0 keeps all.
 const KEEP_M = Number(process.env.SCENE_KEEP_M ?? 25);
+const NEAR_M = Number(process.env.SCENE_NEAR_M ?? 15);
+const FAR_M = Number(process.env.SCENE_FAR_M ?? 30);
+const CUT_MARKER = process.env.SCENE_CUT_MARKER ?? "[PR#]item";
+const CUT_CAMERAS = process.env.SCENE_CUT_CAMERAS ? new RegExp(process.env.SCENE_CUT_CAMERAS) : null;
 const INCH_M = 0.0254;
+/** Source (x, y, z) inches -> the export's (y, z, x) metres. */
+const srcPoint = (v) => {
+  const o = Array.isArray(v) ? v : String(v ?? "").match(/-?[\d.]+(?:e-?\d+)?/g)?.map(Number);
+  return o?.length === 3 ? [o[1] * INCH_M, o[2] * INCH_M, o[0] * INCH_M] : null;
+};
+/** A Source entity's forward (pitch, yaw degrees) in the export's axes. */
+const srcForward = (angles) => {
+  const a = Array.isArray(angles) ? angles : String(angles ?? "0 0 0").match(/-?[\d.]+/g)?.map(Number) ?? [0, 0, 0];
+  const p = ((a[0] ?? 0) * Math.PI) / 180;
+  const y = ((a[1] ?? 0) * Math.PI) / 180;
+  const f = [Math.cos(p) * Math.cos(y), Math.cos(p) * Math.sin(y), -Math.sin(p)];
+  return [f[1], f[2], f[0]];
+};
+const allEnts = Object.values(report.entities ?? {}).flatMap((t) => parseEntities(String(t)));
 const anchors = [];
-for (const text of Object.values(report.entities ?? {})) {
-  for (const e of parseEntities(String(text))) {
-    if (e.classname !== "csgo_item_previewmodel" && e.classname !== "point_camera_vertical_fov") continue;
-    const o = String(e.origin ?? "").match(/-?[\d.]+(?:e-?\d+)?/g)?.map(Number);
-    // Source (x, y, z) inches -> the export's (y, z, x) metres.
-    if (o?.length === 3) anchors.push([o[1] * INCH_M, o[2] * INCH_M, o[0] * INCH_M]);
+const markers = [];
+const cameras = [];
+for (const e of allEnts) {
+  const at = srcPoint(e.origin);
+  if (!at) continue;
+  if (e.classname === "csgo_item_previewmodel") {
+    anchors.push(at);
+    markers.push({ name: String(e.targetname ?? ""), at });
+  } else if (e.classname === "point_camera_vertical_fov") {
+    anchors.push(at);
+    cameras.push({ name: String(e.targetname ?? ""), at, fwd: srcForward(e.angles), fov: Number(e.VerticalFOV ?? e.fov ?? 45) || 45 });
   }
 }
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const norm = (a) => {
+  const l = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / l, a[1] / l, a[2] / l];
+};
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const cutMarker = markers.find((m) => m.name === CUT_MARKER) ?? null;
+const cutCameras = !cutMarker
+  ? []
+  : cameras
+      .filter((c) => (CUT_CAMERAS ? CUT_CAMERAS.test(c.name) : Math.hypot(...sub(c.at, cutMarker.at)) < 4))
+      .map((c) => {
+        // The four side planes of a widened frustum, as inward normals.
+        const fwd = norm(c.fwd);
+        const right = norm(cross(fwd, [0, 1, 0]));
+        const up = cross(right, fwd);
+        const v = Math.min(1.45, ((c.fov * 1.35) / 2) * (Math.PI / 180));
+        const h = Math.min(1.5, Math.atan(Math.tan(v) * 2.4));
+        const plane = (axis, half, sign) => axis.map((x, i) => -sign * Math.cos(half) * x + Math.sin(half) * fwd[i]);
+        return { ...c, fwd, planes: [plane(right, h, 1), plane(right, h, -1), plane(up, v, 1), plane(up, v, -1)] };
+      });
 /** A root node's local matrix (column-major), from `matrix` or TRS. */
 function nodeMatrix(n) {
   if (n.matrix) return n.matrix;
@@ -450,15 +506,48 @@ function nodeMatrix(n) {
     tx, ty, tz, 1,
   ];
 }
-/** Is any of the node's mesh within KEEP_M of an anchor? Unknown bounds: yes. */
+/**
+ * A primitive's own bounds, from the vertices its indices reach — NOT the
+ * accessor's min/max. An aggregate's fragments each carry the WHOLE merged
+ * vertex buffer (see liteMesh), and its min/max with it: every crate-side
+ * fragment along warehouse_vanity's 140 m hall claimed the hall's extent, so
+ * the one 120 m away "came within" 6 m of the case and was kept (a 78 MB cut
+ * for a view that sees 31 MB). The position read is cached for the run of
+ * fragments that share it.
+ */
+let posCache = { key: -1, data: null };
+const boundsCache = new Map();
+function primBounds(p) {
+  const key = `${p.attributes.POSITION}:${p.indices ?? "-"}`;
+  if (boundsCache.has(key)) return boundsCache.get(key);
+  if (posCache.key !== p.attributes.POSITION) posCache = { key: p.attributes.POSITION, data: readAccessor(doc, bin, p.attributes.POSITION).data };
+  const pos = posCache.data;
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  const visit = (k) => {
+    for (let c = 0; c < 3; c++) {
+      const v = pos[k * 3 + c];
+      if (v < lo[c]) lo[c] = v;
+      if (v > hi[c]) hi[c] = v;
+    }
+  };
+  if (p.indices !== undefined) for (const k of readAccessor(doc, bin, p.indices).data) visit(k);
+  else for (let k = 0; k < pos.length / 3; k++) visit(k);
+  const b = { min: lo, max: hi };
+  boundsCache.set(key, b);
+  return b;
+}
+
+/** Does this cut keep the node? Unknown bounds: yes. */
 function nearAnAnchor(n) {
-  if (!KEEP_M || !anchors.length) return true;
+  if (cutMarker ? !NEAR_M && !FAR_M : !KEEP_M || !anchors.length) return true;
   const m = nodeMatrix(n);
   const lo = [Infinity, Infinity, Infinity];
   const hi = [-Infinity, -Infinity, -Infinity];
   for (const p of doc.meshes[n.mesh].primitives) {
-    const a = doc.accessors[p.attributes.POSITION];
-    if (!a?.min || !a?.max) return true;
+    if (p.attributes.POSITION === undefined) return true;
+    const a = primBounds(p);
+    if (!Number.isFinite(a.min[0])) continue;
     for (let c = 0; c < 8; c++) {
       const v = [c & 1 ? a.max[0] : a.min[0], c & 2 ? a.max[1] : a.min[1], c & 4 ? a.max[2] : a.min[2]];
       for (let r = 0; r < 3; r++) {
@@ -468,7 +557,18 @@ function nearAnAnchor(n) {
       }
     }
   }
-  return anchors.some((q) => Math.hypot(...[0, 1, 2].map((r) => Math.max(lo[r] - q[r], 0, q[r] - hi[r]))) <= KEEP_M);
+  const toBox = (q) => Math.hypot(...[0, 1, 2].map((r) => Math.max(lo[r] - q[r], 0, q[r] - hi[r])));
+  if (!cutMarker) return anchors.some((q) => toBox(q) <= KEEP_M);
+  if (toBox(cutMarker.at) <= NEAR_M) return true;
+  // In a camera's (widened) view, within reach: the box's bounding sphere
+  // against the four side planes, and its near side within FAR_M.
+  const c = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+  const r = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2;
+  return cutCameras.some((cam) => {
+    const d = sub(c, cam.at);
+    const z = dot(d, cam.fwd);
+    return z > -r && z - r < FAR_M && cam.planes.every((pl) => dot(d, pl) >= -r);
+  });
 }
 
 const meshMap = new Map();
@@ -527,7 +627,7 @@ const summary = {
   nodes: out.nodes.length,
   dropped,
   culled,
-  keepMetres: KEEP_M,
+  cut: cutMarker ? { marker: cutMarker.name, cameras: cutCameras.map((c) => c.name), nearMetres: NEAR_M, farMetres: FAR_M } : { keepMetres: KEEP_M },
   materials: out.materials.length,
   images: writtenImages.length,
   textureBytes: texBytes,

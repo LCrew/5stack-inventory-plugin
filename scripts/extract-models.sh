@@ -1886,6 +1886,9 @@ import collections, fnmatch, glob, json, os, re, shutil, struct, subprocess, thr
 CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SCENE_RAW"))
 MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_ancient_night_vanity,warehouse_vanity").split(",") if m.strip()]
 MAX_MB = int(os.environ.get("VANITY_MAX_MB", "6144"))
+# A viewer's cut bigger than this is not published: it is a download for a
+# backdrop (warehouse_vanity's weapon cut, ~230 MB, sees most of a 140 m hall).
+MAX_CUT_MB = int(os.environ.get("SCENE_MAX_CUT_MB", "80"))
 SCENES = os.path.join(DEST, "scenes")
 os.makedirs(SCENES, exist_ok=True)
 MAPS_DIR = os.path.join(CS2_DIR, "game", "csgo", "maps")
@@ -1920,11 +1923,11 @@ def rss_mb(pid):
         pass
     return 0
 
-def run(args, budget_mb=None, timeout=3600, cmd=None):
+def run(args, budget_mb=None, timeout=3600, cmd=None, extra_env=None):
     """The CLI (or `cmd`, a whole argv), watched: stopped past budget_mb
     resident, or past timeout."""
     t = time.time()
-    env = dict(os.environ)
+    env = dict(os.environ, **(extra_env or {}))
     if not cmd and budget_mb:
         # .NET: collect rather than grow. The heap limit leaves room for the
         # native side (texture decode) under the watchdog's budget.
@@ -1985,7 +1988,7 @@ if stale:
         # The viewer's cut (scene-lite.mjs) has its own folder of textures,
         # which nothing else names: it goes whole, with the .gz siblings
         # precompress wrote.
-        for extra in (stem + ".view.glb", stem + ".view.glb.gz", stem + ".glb.gz", stem + ".json.gz"):
+        for extra in (stem + ".view.glb", stem + ".view.glb.gz", stem + ".case.view.glb", stem + ".case.view.glb.gz", stem + ".glb.gz", stem + ".json.gz"):
             if os.path.exists(extra):
                 os.remove(extra)
         shutil.rmtree(stem, ignore_errors=True)
@@ -2125,44 +2128,66 @@ for name in MAPS:
     # viewer draws, colour/normal maps re-encoded small under scenes/<map>/,
     # and the entity lump parsed into the GLB: models/scenes/<map>.view.glb,
     # which is what the 3D viewer loads (src/vanityScene.ts).
+    # ONE CUT PER USE: the weapon's spot (`[PR#]item`) -> <map>.view.glb, and on
+    # a map that has the case spot (warehouse_vanity: `[PR#]item6`, cameras
+    # cam_case*) -> <map>.case.view.glb. Each keeps only the room round its
+    # spot and what its cameras see; the textures are shared (scenes/<map>/).
     if "textured" in report.get("glb", {}):
         lite_dir = os.path.join(SCENES, name)
-        lite_glb = os.path.join(SCENES, name + ".view.glb")
         shutil.rmtree(lite_dir, ignore_errors=True)
         lite = os.path.join(os.path.dirname(os.environ["GLB_SOURCE_SPACE"]), "scene-lite.mjs")
-        # Under the same memory watchdog as the CLI: this runs on the panel's
-        # VM, which an unwatched export has run out of memory before. Node's
-        # heap is capped below the budget so it fails on its own first.
-        try:
-            r = run(None, budget, 1800, cmd=["node", f"--max-old-space-size={max(512, budget - 256)}", lite,
-                                            os.path.join(SCENES, name + ".glb"), out_json, DEST, lite_glb, lite_dir, f"scenes/{name}/"])
-            last = (r["cliTail"].strip().splitlines() or [""])[-1]
-            if r["exitCode"] == 0 and not r["stopped"] and last.startswith("{"):
-                report["view"] = {**json.loads(last), "peakMB": r["peakMB"], "seconds": r["seconds"]}
-            else:
-                report["view"] = {"error": r["stopped"] or r["cliTail"][-4000:] or f"exit {r['exitCode']}", "peakMB": r["peakMB"]}
-        except Exception as e:
-            report["view"] = {"error": str(e)}
-        if "error" in report["view"]:
-            if os.path.exists(lite_glb):
-                os.remove(lite_glb)
-            print(f"!! {name}: the viewer's cut failed: {report['view']['error'][-300:]}")
-        save()
+        lump = "\n".join(str(t) for t in (report.get("entities") or {}).values())
+        cuts = [("view", "", {})]
+        if "[PR#]item6" in lump and "cam_case" in lump:
+            cuts.append(("caseView", "case.", {"SCENE_CUT_MARKER": "[PR#]item6", "SCENE_CUT_CAMERAS": "cam_case", "SCENE_NEAR_M": "6"}))
+        for label, infix, extra in cuts:
+            lite_glb = os.path.join(SCENES, f"{name}.{infix}view.glb")
+            # Under the same memory watchdog as the CLI: this runs on the
+            # panel's VM, which an unwatched export has run out of memory
+            # before. Node's heap is capped below the budget so it fails first.
+            try:
+                r = run(None, budget, 1800, cmd=["node", f"--max-old-space-size={max(512, budget - 256)}", lite,
+                                                os.path.join(SCENES, name + ".glb"), out_json, DEST, lite_glb, lite_dir, f"scenes/{name}/"],
+                        extra_env=extra)
+                last = (r["cliTail"].strip().splitlines() or [""])[-1]
+                if r["exitCode"] == 0 and not r["stopped"] and last.startswith("{"):
+                    report[label] = {**json.loads(last), "peakMB": r["peakMB"], "seconds": r["seconds"]}
+                else:
+                    report[label] = {"error": r["stopped"] or r["cliTail"][-4000:] or f"exit {r['exitCode']}", "peakMB": r["peakMB"]}
+            except Exception as e:
+                report[label] = {"error": str(e)}
+            if report[label].get("bytes", 0) > MAX_CUT_MB * 1e6:
+                report[label]["error"] = (f"{report[label]['bytes'] / 1e6:.0f} MB is more than a backdrop should download "
+                                          f"(SCENE_MAX_CUT_MB {MAX_CUT_MB}); not published")
+            if "error" in report[label]:
+                for f in (lite_glb, lite_glb + ".gz"):
+                    if os.path.exists(f):
+                        os.remove(f)
+                print(f"!! {name}: the {infix or 'weapon '}cut was not made: {report[label]['error'][-300:]}")
+            save()
     g = report.get("glb", {})
     print(f"--- {name}: package {report['vpkBytes'] / 1e6:.1f}MB, {report['files']} files; "
           + ", ".join(f"{k} GLB {v['bytes'] / 1e6:.1f}MB ({v['meshes']} meshes)" for k, v in g.items())
-          + (f", viewer cut {report['view']['bytes'] / 1e6:.1f}MB + {report['view']['textureBytes'] / 1e6:.1f}MB textures" if "bytes" in report.get("view", {}) else "")
+          + (f", viewer cut {report['view']['bytes'] / 1e6:.1f}MB + {report['view']['textureBytes'] / 1e6:.1f}MB textures" if "bytes" in report.get("view", {}) and "error" not in report["view"] else "")
+          + (f", case cut {report['caseView']['bytes'] / 1e6:.1f}MB" if "bytes" in report.get("caseView", {}) and "error" not in report["caseView"] else "")
           + f" -> {out_json}")
 shutil.rmtree(RAW, ignore_errors=True)
 # What the viewer can show: every scene with a viewer's cut, by map — the
 # viewer finds a map by pattern here (Cobblestone's name is only known on the
 # install that exported it).
 index = []
-for f in sorted(glob.glob(os.path.join(SCENES, "*.view.glb"))):
-    name = os.path.basename(f)[: -len(".view.glb")]
-    index.append({"map": name, "view": f"models/scenes/{name}.view.glb", "bytes": os.path.getsize(f)})
+for f in sorted(glob.glob(os.path.join(SCENES, "*.json"))):
+    name = os.path.basename(f)[: -len(".json")]
+    entry = {"map": name}
+    if os.path.exists(os.path.join(SCENES, name + ".view.glb")):
+        entry.update(view=f"models/scenes/{name}.view.glb", bytes=os.path.getsize(os.path.join(SCENES, name + ".view.glb")))
+    case = os.path.join(SCENES, name + ".case.view.glb")
+    if os.path.exists(case):
+        entry["cuts"] = {"case": {"view": f"models/scenes/{name}.case.view.glb", "bytes": os.path.getsize(case)}}
+    if "view" in entry or "cuts" in entry:
+        index.append(entry)
 json.dump({"scenes": index}, open(os.path.join(SCENES, "index.json"), "w"), indent=1)
-print(f"--- scenes with a viewer's cut: {', '.join(s['map'] for s in index) or 'none'}")
+print(f"--- scenes with a viewer's cut: {', '.join(s['map'] + (' (+case)' if 'cuts' in s else '') for s in index) or 'none'}")
 PYEOF
 fi
 
