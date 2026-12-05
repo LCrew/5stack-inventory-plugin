@@ -15039,8 +15039,49 @@ async function buildViewer(
     // The reflections turn with the room.
     scene.environmentRotation.set(0, vanityBg.yaw, 0);
     envBase.setFromEuler(scene.environmentRotation);
+    aimLamps(viewerEnvironment(rigKey));
   }
   const sceneViewOff = onSceneViewChange(applyVanityView);
+  /** The rig's own key and rim directions, before any scene aims them. */
+  const keyHome = keyBase.clone();
+  const rimHome = rimBase.clone();
+  const lampTurn = new THREE.Quaternion();
+  const lampUp = new THREE.Vector3(0, 1, 0);
+  /**
+   * THE WEAPON LIT THE WAY THE GAME LIGHTS IT, in a 3D scene
+   * (VanityScene.itemLight): the key from where the map's sun is, in its
+   * colour — Italy's late sun over the camera's left shoulder, Ancient's
+   * moon — and the rim from the slot's own lamp behind and above the item,
+   * which is what lifts it off the scene. Turned into this viewer by the
+   * backdrop's yaw, like the room and its reflections; the inspect turn and
+   * the orbit then carry them as they carry the rest of the rig. How bright
+   * each is stays the preset's (`lighting.key` / `rim`). Off a scene, the
+   * rig's own directions and colours.
+   */
+  function aimLamps(r: ViewerEnvironment) {
+    keyBase.copy(keyHome);
+    rimBase.copy(rimHome);
+    colourLamps(r);
+    // `?lampaim=0` keeps the rig's own, for comparing.
+    const L = r.vanity && vanityBg && vanityNow && debugNumber("lampaim", 1) !== 0 ? vanityNow.itemLight : null;
+    if (L && vanityBg) {
+      lampTurn.setFromAxisAngle(lampUp, vanityBg.yaw);
+      if (L.sun) {
+        keyBase.copy(L.sun.dir).applyQuaternion(lampTurn).multiplyScalar(keyHome.length());
+        key.color.copy(L.sun.color);
+      }
+      if (L.rim) {
+        rimBase.copy(L.rim.dir).applyQuaternion(lampTurn).multiplyScalar(rimHome.length());
+        rim.color.copy(L.rim.color);
+      }
+    }
+    // Outside a draw the lamps sit at their bases (clearInspect puts them back
+    // there after every frame).
+    if (!inspectApplied) {
+      key.position.copy(keyBase);
+      rim.position.copy(rimBase);
+    }
+  }
   /**
    * CS2's WEATHER on the weapon (src/weaponWeather.ts): rain on a preset that
    * rains (`vanity.rain`), frost on one that frosts (`vanity.frost`) — or
@@ -15127,6 +15168,7 @@ async function buildViewer(
     applyFrostState();
     vanityBg?.setScene(null, vanityOpenDir);
     delete container.dataset.vanity;
+    aimLamps(viewerEnvironment(rigKey));
   }
   /** A loaded scene, up: behind the item, in its reflections, turned so the
    *  game's camera is where this one opened. */

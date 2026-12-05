@@ -1,4 +1,5 @@
 import ancientNight from "./assets/backdrops/ancient-night.jpg?url";
+import cobblestoneWinter from "./assets/backdrops/cobblestone-winter.jpg?url";
 import italyAlley from "./assets/backdrops/italy-alley.jpg?url";
 import italyStreet from "./assets/backdrops/italy-street.jpg?url";
 
@@ -322,18 +323,21 @@ const ANCIENT_NIGHT_LIGHT = {
   exposure: 1.38,
   colors: { key: 0xc9d8ff, rim: 0xb8c8ff, spot: 0xdbe4ff },
 };
-/** THE ITALY CAMERA: the game's own, tilted 12° up — off the paving at its
- *  feet and onto the corner house and the two streets climbing past it. */
-export const ITALY_VIEW: SceneView = { yaw: 0, pitch: -12, dist: 1, lift: 0 };
+/** THE ITALY CAMERA: the user's line-up (Scenery → Adjust camera,
+ *  2026-12-05) — in close, at 0.3 of the game's distance, tilted 8.9° up the
+ *  street to the corner house. */
+export const ITALY_VIEW: SceneView = { yaw: -1.8, pitch: -8.9, dist: 0.3, lift: 0 };
 const ITALY_LIGHT = {
   lighting: { env: 2.7, key: 1.0, ambient: 0.34 },
   exposure: 1.4,
   colors: { key: 0xffe9d6 },
 };
+/** Cobblestone's winter dusk (its screenshot): a low sun warming the stone
+ *  pink, the snow and the shade under a pale blue sky — a warm key, a cool rim. */
 const COBBLESTONE_LIGHT = {
   lighting: { env: 2.2, ambient: 0.3 },
   exposure: 1.25,
-  colors: { key: 0xeef3ff, rim: 0xd6e2ff, spot: 0xf4f7ff },
+  colors: { key: 0xffe8df, rim: 0xd6e2ff, spot: 0xfff2ee },
 };
 
 export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
@@ -362,15 +366,14 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   cs2Scene(
     "cs2-cobblestone",
     "Cobblestone",
-    "Cobblestone in winter — snow, grey stone and a frosted weapon.",
-    // No picture of it yet. Cobblestone came back to CS2 on 2026-11-17 as a
-    // winter map, after the build the first exports ran on; its picture is
-    // its own screenshot (see PLATE_BLUR) once the server has the current
-    // build. Until then the winter haze stands in (see cs2Scene).
-    null,
-    // Winter daylight: the lamps go cold-white, the fill a little up for the
-    // snow's bounce. The weapon wears CS2's frost (src/weaponWeather.ts).
-    { ...COBBLESTONE_LIGHT, haze: "winter", weather: { frost: true } },
+    "Cobblestone in winter — snow on the castle steps under a pink dusk, and a frosted weapon.",
+    // CS2's own screenshot de_cbble (see PLATE_BLUR), from the build that
+    // brought Cobblestone back as a winter map (2026-11-17): snow on the
+    // steps, the round tower and the keep under a pink-blue dusk.
+    cobblestoneWinter,
+    // The weapon wears CS2's frost (src/weaponWeather.ts), its own texture
+    // (models/weather/frost.png, the weather-assets step).
+    { ...COBBLESTONE_LIGHT, blur: PLATE_BLUR, weather: { frost: true } },
   ),
   cs2Scene(
     "cs2-italy",

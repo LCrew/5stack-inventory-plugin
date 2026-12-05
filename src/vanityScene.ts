@@ -134,6 +134,77 @@ export interface VanityScene {
   /** CS2's baked lighting is on: how many meshes read the lightmap, and how
    *  many a light baked per vertex. Null on a cut without it. */
   baked: { lightmapped: number; vertexLit: number; unlit: number } | null;
+  /** How CS2 lights the ITEM at this spot (itemLight): the map's sun and the
+   *  slot's own lamp. Directions in the scene's frame. */
+  itemLight: ItemLight;
+}
+
+/**
+ * HOW THE GAME LIGHTS THE ITEM AT A SPOT. Every inspect scene hangs its own
+ * lamps on each preview slot — `[PR#]light_item` beside `[PR#]item`, a
+ * light_barn of 800 lm a couple of metres behind and above the weapon, aimed
+ * at it (cs_italy_vanity, de_ancient_night_vanity: 2.5 m out, 42° up, on the
+ * far side from the game's camera), dynamic, no bounce, no shadow: a RIM, the
+ * thing that lifts the weapon off the scene behind it. The front of the item is
+ * the map's own sun (light_environment) — Italy's warm late sun over the
+ * camera's left shoulder, Ancient's blue moon.
+ *
+ * `dir` points FROM the marker TOWARD the light, normalised, in the scene's
+ * frame (the viewer turns it by the backdrop's yaw). Colours are linear.
+ */
+export interface ItemLight {
+  sun: { dir: ThreeNS.Vector3; color: ThreeNS.Color; brightness: number } | null;
+  rim: { dir: ThreeNS.Vector3; color: ThreeNS.Color; lumens: number; dist: number } | null;
+}
+
+/** A colour temperature, kelvin, as linear RGB (Tanner Helland's fit, sRGB). */
+function kelvin(THREE: Three, k: number): ThreeNS.Color {
+  const t = k / 100;
+  const r = t <= 66 ? 255 : 329.698727446 * Math.pow(t - 60, -0.1332047592);
+  const g = t <= 66 ? 99.4708025861 * Math.log(t) - 161.1195681661 : 288.1221695283 * Math.pow(t - 60, -0.0755148492);
+  const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  const c = (x: number) => Math.min(1, Math.max(0, x / 255));
+  return new THREE.Color().setRGB(c(r), c(g), c(b), THREE.SRGBColorSpace);
+}
+
+/** The sun, and the slot's strongest lamp aimed at it (see ItemLight). */
+function itemLight(THREE: Three, ents: Entity[], marker: ThreeNS.Vector3, ownLight: string): ItemLight {
+  // HUE ONLY: the brightest channel full. How bright each lamp is stays the
+  // preset's (its `lighting.key` / `rim`) — Ancient's moon is a dim
+  // (123, 156, 210), and taken as it is it would halve a key dialled for it.
+  const srgb = (c: number[] | undefined) => {
+    const v = c ?? [255, 255, 255];
+    const m = Math.max(1, v[0], v[1], v[2]);
+    return new THREE.Color().setRGB(v[0] / m, v[1] / m, v[2] / m, THREE.SRGBColorSpace);
+  };
+  const sunE = ents.find((e) => e.classname === "light_environment" && e.enabled !== false && e.enabled !== "false");
+  const sun = sunE
+    ? { dir: forwardOf(THREE, sunE.angles).negate(), color: srgb(vec(sunE, "color")), brightness: num(sunE, "brightness", 1) }
+    : null;
+  // The slot's own lamps: `[PR#]light_item`, or failing that the variant the
+  // new-item screen uses (`_new`, in the same place). Of those, the one that
+  // puts the most light on the item — lumens over distance², a barn's beam
+  // four times an omni's spread.
+  const named = (n: string) =>
+    ents.filter((e) => e.targetname === n && /^light_(omni2|barn|rect|spot)$/.test(e.classname) && vec(e, "origin") && e.enabled !== false && e.enabled !== "false");
+  const lamps = named(ownLight).length ? named(ownLight) : named(`${ownLight}_new`);
+  let rim: ItemLight["rim"] = null;
+  let bestScore = 0;
+  for (const e of lamps) {
+    const to = fromSource(THREE, vec(e, "origin")!).sub(marker);
+    const dist = to.length();
+    if (dist < 0.05) continue;
+    const lumens = num(e, "brightness_lumens", 300);
+    const score = (lumens * (e.classname === "light_omni2" ? 1 : 4)) / (dist * dist);
+    if (score <= bestScore) continue;
+    bestScore = score;
+    // The entity's colour tinted by its temperature, then hue only again.
+    const tint = srgb(vec(e, "color")).multiply(kelvin(THREE, num(e, "colortemperature", 6500)));
+    const top = Math.max(tint.r, tint.g, tint.b, 1e-6);
+    tint.multiplyScalar(1 / top);
+    rim = { dir: to.normalize(), color: tint, lumens, dist };
+  }
+  return { sun, rim };
 }
 
 interface Entry {
@@ -434,6 +505,7 @@ async function loadVanity(
     culled,
     lights,
     baked: baked ? lighting.counts : null,
+    itemLight: itemLight(THREE, ents, marker, ownLight),
   };
   holder.value = value;
   holder.dispose = () => {
