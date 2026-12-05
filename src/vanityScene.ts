@@ -323,8 +323,9 @@ async function loadVanity(
   manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withAssetVersion(url)));
   const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
   const root = gltf.scene;
-  const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight } | undefined;
+  const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
   const ents = (vanity?.entities ?? []) as Entity[];
+  if (!((vanity?.overlayLift ?? 0) >= 2)) settleOverlays(root);
   // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
   // `?scenelight=0` shows the scene without it, for comparing.
   const baked = vanity?.light && new URLSearchParams(location.search).get("scenelight") !== "0" ? stationaryLights(vanity.light, ents) : null;
@@ -1088,4 +1089,38 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       v = null;
     },
   };
+}
+
+
+/** How far scene-lite lifted an overlay off its surface before it took the
+ *  UNIT normal, less the 4 mm it meant: the export's normals are ~99 long, so
+ *  "4 mm" came out 0.3977 m (measured on warehouse_vanity's floor litter and
+ *  cs_italy_vanity's ivy, both matched to their surface by lightmap UV). */
+const OLD_OVERLAY_LIFT_M = 0.3977 - 0.004;
+
+/** A cut from before that fix (no `overlayLift` 2 in its extras): its
+ *  overlays — the Warehouse's paper litter, Italy's signs and ivy stems — stand
+ *  40 cm off the floor and walls; put them back on. */
+function settleOverlays(root: ThreeNS.Object3D) {
+  root.traverse((o) => {
+    const mesh = o as ThreeNS.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as ThreeNS.Material[];
+    if (!mats.some((m) => (m?.userData as { overlay?: boolean } | undefined)?.overlay)) return;
+    const g = mesh.geometry;
+    const p = g.getAttribute("position");
+    const n = g.getAttribute("normal");
+    if (!p || !n || g.userData.vnSettled) return;
+    g.userData.vnSettled = true;
+    for (let i = 0; i < p.count; i++) {
+      const nx = n.getX(i);
+      const ny = n.getY(i);
+      const nz = n.getZ(i);
+      const k = OLD_OVERLAY_LIFT_M / (Math.hypot(nx, ny, nz) || 1);
+      p.setXYZ(i, p.getX(i) - nx * k, p.getY(i) - ny * k, p.getZ(i) - nz * k);
+    }
+    p.needsUpdate = true;
+    g.computeBoundingBox();
+    g.computeBoundingSphere();
+  });
 }

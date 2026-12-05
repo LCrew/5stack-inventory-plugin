@@ -214,6 +214,10 @@ function drawn(m) {
 }
 /** How far an overlay is lifted off its wall, metres: it is coplanar with it. */
 const OVERLAY_LIFT_M = 0.004;
+/** Written into the cut (extras.vanity.overlayLift) once the lift is along the
+ *  unit normal: the viewer moves an older cut's overlays back itself
+ *  (src/vanityLight.ts OLD_OVERLAY_LIFT_M). */
+const OVERLAY_LIFT_VERSION = 2;
 
 /**
  * Roughness for a material the export gave no rough/metal map. A wet surface's
@@ -605,8 +609,14 @@ function liteMesh(meshIndex, matrix) {
       const lo = [Infinity, Infinity, Infinity];
       const hi = [-Infinity, -Infinity, -Infinity];
       for (let k = 0; k < n; k++) {
+        // Along the UNIT normal: the export's normals are not unit length
+        // (an overlay's came out ~99 long), and lifting by the raw one put
+        // the Warehouse's floor litter 40 cm up in the air and Italy's ivy
+        // and signs 40 cm off the walls (cuts before OVERLAY_LIFT_VERSION).
+        const s3 = used[k] * 3;
+        const len = lift ? Math.hypot(nrm.data[s3], nrm.data[s3 + 1], nrm.data[s3 + 2]) || 1 : 1;
         for (let c = 0; c < 3; c++) {
-          const x = pos.data[used[k] * 3 + c] + (lift ? nrm.data[used[k] * 3 + c] * lift : 0);
+          const x = pos.data[s3 + c] + (lift ? (nrm.data[s3 + c] / len) * lift : 0);
           buf.writeFloatLE(x, (k * 3 + c) * 4);
           lo[c] = Math.min(lo[c], x);
           hi[c] = Math.max(hi[c], x);
@@ -1022,7 +1032,7 @@ encodeTextures();
 // What the viewer lights the scene by: the lightmaps (written beside the
 // textures), the sun and the lamps the game still lights in real time, the sky.
 const lighting = light ? light.finish() : null;
-out.scenes[0].extras = { vanity: { map: report.map, entities, ...(lighting ? { light: lighting.extras } : {}) } };
+out.scenes[0].extras = { vanity: { map: report.map, entities, overlayLift: OVERLAY_LIFT_VERSION, ...(lighting ? { light: lighting.extras } : {}) } };
 
 const binAll = Buffer.concat(chunks);
 out.buffers[0].byteLength = binAll.length;
