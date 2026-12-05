@@ -14,6 +14,8 @@
 #                                       # re-run ONE extraction step (or a
 #                                       # comma list) in the dev pod, minutes
 #                                       # instead of a full run
+#   sudo VANITY_REUSE_EXPORT=1 ./scripts/dev-backend.sh step vanity-scenes
+#                                       # the scene step's switches go along
 #
 # `assets` only changes where the DEV host (inventory-dev.<domain>) gets those
 # files from; see docs/CACHING.md. Re-running the install keeps whichever it is.
@@ -101,8 +103,19 @@ case "${1:-install}" in
       say "Clearing a lock left by a run that is no longer running: $lock"
       kc exec deployment/inventory-dev-backend -- sh -c "rm -f $lockfile"
     fi
+    # The scene step's own switches, when set here, go along into the pod
+    # (scripts/extract-models.sh, vanity-scenes): e.g.
+    #   sudo VANITY_REUSE_EXPORT=1 ./scripts/dev-backend.sh step vanity-scenes
+    # re-cuts the scenes from the export already on the mount.
+    pass=(ONLY_STEPS="$steps")
+    for v in VANITY_REUSE_EXPORT VANITY_MAPS VANITY_KEEP_OTHERS VANITY_SOURCES SCENE_MAX_CUT_MB SCENE_CASE_ONLY; do
+      if [[ -n "${!v:-}" ]]; then
+        pass+=("$v=${!v}")
+        say "  passing $v=${!v}"
+      fi
+    done
     say "Running step(s) $steps in the dev backend pod..."
-    kc exec deployment/inventory-dev-backend -- env ONLY_STEPS="$steps" sh -c '
+    kc exec deployment/inventory-dev-backend -- env "${pass[@]}" sh -c '
       out=$(dirname "${RENDERS_DIR:-/cs2-models/renders}")
       export CS2_DIR="${CS2_DIR:-/cs2-game}" OUT_DIR="$out" WORK_DIR="${EXTRACT_WORK_DIR:-$out/.work}"
       echo "--- CS2_DIR=$CS2_DIR OUT_DIR=$OUT_DIR WORK_DIR=$WORK_DIR"
