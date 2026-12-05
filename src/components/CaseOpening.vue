@@ -125,8 +125,10 @@ onMounted(async () => {
 });
 
 // The picture shows while the model loads and stays if it never comes. Unlock
-// waits for the stage to settle (model up, or given up on after 5s) so an
+// waits for the stage to settle (model and room up, or given up on) so an
 // opening never starts in one mode and finishes in the other.
+/** Past caseStage's own wait for the room (ROOM_WAIT_MS, 20s). */
+const STAGE_GIVE_UP_MS = 25000;
 let stageGen = 0;
 async function mountStage() {
   const gen = ++stageGen;
@@ -141,7 +143,7 @@ async function mountStage() {
   }
   const giveUp = window.setTimeout(() => {
     if (gen === stageGen) stageReady.value = true;
-  }, 8000);
+  }, STAGE_GIVE_UP_MS);
   try {
     const h = await mountCaseStage(stageEl.value, model);
     if (gen !== stageGen || phase.value !== "intro" || stageReady.value) {

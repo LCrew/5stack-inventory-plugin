@@ -21,6 +21,7 @@
 // stage's own scene, lit by copies of the room's lights.
 import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { getAssetOrigin, withAssetVersion } from "./api";
 import { SCENE_TUNE, acquireVanity, forwardOf, fromSource, releaseVanity, vanityKey, type Entity, type VanityPick, type VanityScene } from "./vanityScene";
 
 type Three = typeof ThreeNS;
@@ -47,6 +48,50 @@ export const CASE_PICK: VanityPick = {
   // The marker is the floor under the case: reflections from its middle.
   probeLift: 0.2,
 };
+
+let warmed = false;
+/**
+ * THE ROOM'S FILES INTO THE BROWSER'S CACHE, before anyone opens a case: the
+ * case cut's GLB (~23 MB gzipped), then its textures, a few at a time — the
+ * same URLs acquireVanity and GLTFLoader will ask for (the GLB's own, and
+ * `models/` + each image's uri, stamped), so the stage's load then only
+ * revalidates them. No GPU and no parse beyond the GLB's JSON header. Called
+ * when the Cases page opens: a first opening used to wait 4s for the room,
+ * give up, and drop the case into an empty stage (user, 2026-12-05). Once per
+ * page.
+ */
+export function warmCaseRoom(): void {
+  if (warmed) return;
+  try {
+    if (localStorage.getItem("cs2inv.caseScene") === "0") return;
+  } catch {
+    /* no storage: the room is wanted */
+  }
+  warmed = true;
+  const base = `${getAssetOrigin()}/models/`;
+  void fetch(withAssetVersion(`${base}scenes/${CASE_SCENE}.${CASE_PICK.cut}.view.glb`))
+    .then((r) => (r.ok ? r.arrayBuffer() : null))
+    .then((buf) => {
+      if (!buf || buf.byteLength < 20) return;
+      const dv = new DataView(buf);
+      if (dv.getUint32(0, true) !== 0x46546c67) return; // "glTF"
+      const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, dv.getUint32(12, true)))) as { images?: { uri?: string }[] };
+      const uris = (json.images ?? []).map((i) => i.uri).filter((u): u is string => !!u && !/^(data|blob):|^[a-z]+:\/\//i.test(u));
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        while (next < uris.length) {
+          const uri = uris[next++];
+          await fetch(withAssetVersion(base + uri))
+            .then((r) => r.blob())
+            .catch(() => null);
+        }
+      };
+      return Promise.all([worker(), worker(), worker(), worker()]);
+    })
+    .catch(() => {
+      warmed = false;
+    });
+}
 
 export interface CaseCam {
   pos: ThreeNS.Vector3;

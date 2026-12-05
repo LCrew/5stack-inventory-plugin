@@ -16,6 +16,7 @@ import { fetchCases, type CaseSummary, type InventoryItem } from "../api";
 import { usePersistedEnum, usePersistedNumber } from "../composables/usePersistedRef";
 import { CARD_ART, glowStyle } from "../itemVisuals";
 import { prefetchViewer3d } from "../viewer3dLazy";
+import { warmCaseRoom } from "../caseRoom";
 
 const props = defineProps<{ caseId: number | null; compact?: boolean }>();
 const emit = defineEmits<{
@@ -32,6 +33,8 @@ onMounted(async () => {
   loading.value = false;
   // The opening ends on the item in 3D; get the viewer's code on its way.
   prefetchViewer3d();
+  // And the Warehouse it starts in, so a first opening finds it there.
+  warmCaseRoom();
 });
 
 const q = ref("");

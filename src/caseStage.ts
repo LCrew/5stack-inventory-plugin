@@ -33,7 +33,7 @@
 // GL_LINGER_MS after the last stage closes — "Open another" must not parse and
 // upload the room again.
 import { getAssetOrigin, withAssetVersion } from "./api";
-import { caseManifest, playCaseSound } from "./caseAssets";
+import { caseManifest, playCaseSoundAt } from "./caseAssets";
 import { CASE_SCENE, openCaseRoom, type CaseCam, type CaseRoom } from "./caseRoom";
 import { dropVanityCache } from "./vanityScene";
 import { loadCaseModel } from "./viewer3dLazy";
@@ -137,11 +137,14 @@ function releaseGL(gl: CaseGL) {
 /**
  * How long a first opening waits for the room, from the start of the mount,
  * before it goes ahead in the studio stage (the room keeps loading for the
- * next one). The studio stage is up in ~1.6s on a cold model fetch; this
- * costs a first opening at most ~2.5s more, and stays inside CaseOpening's
- * own 8s give-up.
+ * next one). It was 4s, and a first opening on a cold cache — the case cut is
+ * ~23 MB gzipped — dropped the case into the empty studio instead of onto the
+ * pallet (user, 2026-12-05). Now the picture and the spinner stay up until
+ * the room is in, or this long; the Cases page warms the room's files when it
+ * opens (warmCaseRoom), so it is usually there already. Inside CaseOpening's
+ * own give-up (STAGE_GIVE_UP_MS).
  */
-const ROOM_WAIT_MS = 4000;
+const ROOM_WAIT_MS = 20000;
 
 export async function mountCaseStage(host: HTMLElement, model: string): Promise<CaseStageHandle> {
   const mountAt = performance.now();
@@ -500,6 +503,8 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   const t0 = performance.now() / 1000;
   let opening: number | null = null;
   let landed = false;
+  /** caseDebug: the frame the touch-down was drawn on has been logged. */
+  let touchedLogged = false;
   const actions: import("three").AnimationAction[] = [];
   if (introClip) {
     const a = mixer.clipAction(introClip);
@@ -515,26 +520,39 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
         }
       });
     }
-    window.setTimeout(() => void playCaseSound("drop", 0.6), landingMs(introClip));
-    landed = true;
   } else if (idleClip) {
     actions.push(mixer.clipAction(idleClip).play());
   }
 
-  /** When the arrival clip sets the case down: the first time its body's track
-   *  reaches its final position — that is when the game's drop sound belongs. */
-  function landingMs(clip: import("three").AnimationClip): number {
+  /**
+   * When the arrival clip FIRST sets the case down, seconds into it — where
+   * the game's drop sound belongs. Along the axis the case falls on (the one
+   * its body travels furthest along), the first key within 2% of the fall of
+   * where it ends. Every axis at once, as this was, waited out the bounce: the
+   * fall clip hits the pallet at 0.475s 3 inches off its final x, bounces 10
+   * inches and comes down again at 1.2s — and the thud played there, 0.7s
+   * after the case had landed (user, 2026-12-05).
+   */
+  function landingAt(clip: import("three").AnimationClip): number {
     const track = clip.tracks.find((t) => /^case\.position$/.test(t.name)) ?? clip.tracks.find((t) => t.name.endsWith(".position"));
-    if (!track) return 350;
+    if (!track) return 0.35;
     const n = track.times.length;
     const last = Array.from(track.values.slice((n - 1) * 3, n * 3));
-    const span = Math.max(1e-6, ...last.map((v, i) => Math.abs(v - track.values[i])));
+    const travel = last.map((v, i) => Math.abs(v - track.values[i]));
+    const axis = travel.indexOf(Math.max(...travel));
+    const span = Math.max(1e-6, travel[axis]);
     for (let k = 0; k < n; k++) {
-      const d = Math.max(...last.map((v, i) => Math.abs(track.values[k * 3 + i] - v)));
-      if (d <= span * 0.02) return track.times[k] * 1000;
+      if (Math.abs(track.values[k * 3 + axis] - last[axis]) <= span * 0.02) return track.times[k];
     }
-    return clip.duration * 1000;
+    return clip.duration;
   }
+  /** The arrival clip's action and its touch-down (seconds into it), for the
+   *  drop sound (see frame). */
+  const introAction = introClip ? actions[0] : null;
+  const touchDown = introClip ? landingAt(introClip) : 0;
+  /** The thud is scheduled this far ahead of the touch-down, on the clip's
+   *  own clock — ahead enough for its lead-in and the output latency. */
+  const DROP_LEAD_S = 0.4;
 
   function dropOffset(t: number): number {
     // Falls from above over 0.42s, then two small bounces.
@@ -583,9 +601,22 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
 
     // Scripted arrival and reaction, only where no clip does it.
     pivot.position.y = (room ? room.at.y : 0) + (introClip ? 0 : dropOffset(t - 0.1));
-    if (!introClip && !landed && t - 0.1 >= 0.42) {
-      landed = true;
-      void playCaseSound("drop", 0.6);
+    // THE DROP SOUND, read off the motion as it is drawn: a timer from the
+    // mount ran on the wall clock while the clip runs on the frames (which
+    // stall while the first ones compile). Scheduled DROP_LEAD_S ahead of
+    // the touch-down so its lead-in and the output latency fit
+    // (playCaseSoundAt).
+    if (!landed) {
+      const until = introAction ? touchDown - introAction.time : 0.52 - t;
+      if (until <= DROP_LEAD_S) {
+        landed = true;
+        const hitAt = now * 1000 + Math.max(0, until) * 1000;
+        if (debug) console.info(`[case] drop sound for ${hitAt.toFixed(0)} (touch-down ${(until * 1000).toFixed(0)}ms ahead)`);
+        void playCaseSoundAt("drop", hitAt, 0.6);
+      }
+    } else if (debug && !touchedLogged && (introAction ? introAction.time >= touchDown : t >= 0.52)) {
+      touchedLogged = true;
+      console.info(`[case] touch-down drawn at ${(now * 1000).toFixed(0)}`);
     }
     if (opening !== null) {
       const o = now - opening;

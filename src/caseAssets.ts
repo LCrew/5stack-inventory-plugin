@@ -149,6 +149,64 @@ export async function playCaseSound(name: CaseSound, gain = 1): Promise<void> {
   src.start();
 }
 
+/** Where each decoded sound's first hit is, seconds into it (soundOnset). */
+const onsets = new WeakMap<AudioBuffer, number>();
+/**
+ * Where a sound's FIRST HIT is: the first sample at half its peak, seconds
+ * into the file. case_drop_01 opens on a 0.18s rustle before the case hits;
+ * started at the touch-down, the thud came that much late.
+ */
+function soundOnset(buf: AudioBuffer): number {
+  let at = onsets.get(buf);
+  if (at !== undefined) return at;
+  let peak = 0;
+  const chans = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i));
+  for (const d of chans) for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+  at = 0;
+  if (peak > 0) {
+    let first = Infinity;
+    for (const d of chans) {
+      for (let i = 0; i < d.length && i < first; i++) {
+        if (Math.abs(d[i]) >= peak * 0.5) {
+          first = i;
+          break;
+        }
+      }
+    }
+    if (Number.isFinite(first)) at = first / buf.sampleRate;
+  }
+  onsets.set(buf, at);
+  return at;
+}
+
+/**
+ * Plays one sound so that its first hit is HEARD at `hitAt` (a
+ * performance.now() time, ms): started its lead-in plus the output's latency
+ * ahead, on the audio clock. Already late (the first opening, the file still
+ * decoding) it starts part-way in, so the hit still lands on the picture;
+ * later than the hit itself plus a beat, it is dropped — a thud a second
+ * after the case has settled reads as a bug, silence does not.
+ */
+export async function playCaseSoundAt(name: CaseSound, hitAt: number, gain = 1): Promise<void> {
+  const m = await caseManifest();
+  const path = m?.sounds[name];
+  const c = audio();
+  if (!path || !c || caseVolume.value <= 0) return;
+  const buf = await buffer(path);
+  if (!buf) return;
+  const latency = (c.outputLatency || c.baseLatency || 0) * 1000;
+  // ms from now until the file must start.
+  const lead = hitAt - soundOnset(buf) * 1000 - latency - performance.now();
+  if (lead < -(soundOnset(buf) * 1000 + 250)) return;
+  const src = c.createBufferSource();
+  src.buffer = buf;
+  const g = c.createGain();
+  g.gain.value = caseVolume.value * gain;
+  src.connect(g).connect(c.destination);
+  if (lead >= 0) src.start(c.currentTime + lead / 1000);
+  else src.start(0, Math.min(buf.duration, -lead / 1000));
+}
+
 /**
  * The reveal sting for a cs2-lib rarity name. CS2's own table, which is one
  * tier off from the event names: Mil-Spec plays the "rare" file, a ★ item the
