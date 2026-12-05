@@ -2159,7 +2159,10 @@ LIGHTMAP_ROLES = {
     "irradiance": "irradiance", "directional_irradiance_sh2_dc": "irradiance",
     "directional_irradiance_sh2_r": "directionR", "directional_irradiance_sh2_g": "directionG",
     "directional_irradiance_sh2_b": "directionB",
-    "directional_irradiance_sh2_lum": "direction", "directional_irradiance": "direction",
+    # The pre-SH format (lightmap game version 1-2, every vanity map so far)
+    # is not a band: tangent-space direction and an all-round share
+    # (src/vanityLight.ts SceneLight.direction).
+    "directional_irradiance_sh2_lum": "direction", "directional_irradiance": "directionAhd",
     "direct_light_shadows": "shadows",
 }
 

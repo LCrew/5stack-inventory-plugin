@@ -168,11 +168,13 @@ function parseEntities(text) {
 const ENTITY_KEYS = {
   csgo_item_previewmodel: ["targetname", "origin", "angles", "weapon_state"],
   point_camera_vertical_fov: ["targetname", "origin", "angles", "VerticalFOV", "dof_enabled", "dof_near_blurry", "dof_near_crisp", "dof_far_crisp", "dof_far_blurry"],
-  light_environment: ["origin", "angles", "color", "brightness", "colortemperature"],
-  light_omni2: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "enabled"],
-  light_barn: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "enabled", "size_params"],
-  light_rect: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "enabled", "size_params"],
-  light_spot: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "enabled", "innerconeangle", "outerconeangle"],
+  // `directlight` and `bakedshadowindex` say whether a light is drawn in real
+  // time (src/vanityLight.ts stationaryLights).
+  light_environment: ["origin", "angles", "color", "brightness", "colortemperature", "directlight", "bakedshadowindex", "enabled"],
+  light_omni2: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "bakedshadowindex", "enabled"],
+  light_barn: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "bakedshadowindex", "enabled", "size_params"],
+  light_rect: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "bakedshadowindex", "enabled", "size_params"],
+  light_spot: ["targetname", "origin", "angles", "color", "brightness", "brightness_lumens", "colortemperature", "range", "directlight", "bakedshadowindex", "enabled", "innerconeangle", "outerconeangle"],
   env_gradient_fog: ["fogcolor", "fogstart", "fogend", "fogmaxopacity", "fogstrength", "heightfog", "fogstartheight", "fogendheight", "fogfalloffexponent"],
   env_sky: ["skyname", "brightnessscale", "tint_color"],
   post_processing_volume: ["minexposure", "maxexposure", "enableexposure"],
