@@ -10,12 +10,15 @@
  *   - `irradiance` (v8.3+: `directional_irradiance_sh2_dc`): the light arriving
  *     at a surface, as the constant band of a spherical-harmonic fit — every
  *     BOUNCE, the SKY, and the direct light of every light whose `directlight`
- *     is 1 ("baked": Italy's sun, most lamps);
+ *     is 1 and that names no shadow channel ("baked": most lamps);
  *   - `directional_irradiance_sh2_r/g/b`: the linear band, per channel — which
  *     way that light comes from, so a normal map still shades;
- *   - `direct_light_shadows`: four channels of SHADOW for the lights that stay
- *     real-time (`directlight` 3, "stationary": Ancient's moon, the warehouse's
- *     spots), each light naming its channel with `bakedshadowindex`.
+ *   - `direct_light_shadows`: four channels of SHADOW (1 in shadow) for the
+ *     lights that stay real-time — "stationary": any light that names a
+ *     channel with `bakedshadowindex`, whatever its `directlight`. Italy's sun
+ *     is `directlight` 1 on channel 0 and is NOT in the irradiance (read off
+ *     the decoded maps, 2026-12-05: the irradiance is sky and bounce only, and
+ *     channel 0 is the complement of a shadow map drawn down the sun).
  *
  * A lightmapped surface reads them at its lightmap UV (× the world's
  * m_vLightmapUvScale). What the map does not lightmap — most props — is lit
@@ -62,7 +65,17 @@ interface LightTexture {
  *  positions and directions are in the scene's own frame (metres, Y up). */
 export interface SceneLight {
   irradiance?: LightTexture;
-  direction?: LightTexture;
+  /**
+   * Which way the baked light arrives. `format` says how it is stored:
+   *   "ahd" — CS2's directional_irradiance (lightmap game version 1-2, every
+   *           vanity map so far): xy the dominant direction in TANGENT space,
+   *           z the share that arrives from all round; as the CLI decoded it;
+   *   "sh"  — the v8.3+ linear SH band, luminance weighted, in the export's
+   *           axes (directional_irradiance_sh2_*);
+   *   absent — a cut made before 2026-12-05, when an "ahd" texture went
+   *           through the SH remap: (1 − r, g, 1 − b) undoes it.
+   */
+  direction?: LightTexture & { format?: "ahd" | "sh" };
   shadows?: LightTexture;
   /** `_LIGHT` is there: the extraction computed a light per vertex for
    *  whatever has no lightmap. */
@@ -131,6 +144,31 @@ export interface SceneLighting {
 }
 
 const three = (a: number[] | undefined, d: [number, number, number]) => (a && a.length >= 3 ? ([a[0], a[1], a[2]] as [number, number, number]) : d);
+
+/**
+ * A cut's lights as CS2 means them. A light with a baked shadow channel
+ * (`bakedshadowindex` 0..3) is STATIONARY — the engine draws its direct light
+ * in real time and reads only its shadow from `direct_light_shadows` — even
+ * when its `directlight` says 1. Cuts exported before 2026-12-05 file such a
+ * sun as `sunBaked` (baked whole, nothing real time on a lightmapped surface),
+ * which leaves a sunlit street with the sky's light only: Italy came out navy.
+ * Read here from the entity lump, so those cuts are right without a re-export.
+ */
+export function stationaryLights(light: SceneLight, ents: ReadonlyArray<Record<string, unknown>>): SceneLight {
+  const channel = (e: Record<string, unknown> | undefined) => {
+    const v = Number(e?.bakedshadowindex);
+    return Number.isInteger(v) && v >= 0 && v < 4 ? v : -1;
+  };
+  const sunE = ents.find((e) => e.classname === "light_environment" && e.enabled !== false && e.enabled !== "false");
+  if (!light.sunBaked || !light.shadows) return light;
+  // Those cuts' entity copies left the key out, too: the sun's channel is
+  // then the first — every scene exported so far that has one (Italy's sun,
+  // Ancient's moon) is on 0.
+  const i = sunE && "bakedshadowindex" in sunE ? channel(sunE) : 0;
+  if (i < 0) return light;
+  const { sunBaked, ...rest } = light;
+  return { ...rest, sun: { ...sunBaked, mask: [0, 1, 2, 3].map((k) => (k === i ? 1 : 0)) } };
+}
 
 /**
  * Light `root` (a freshly parsed scene) the way its map does, and dress its
@@ -292,7 +330,12 @@ export async function applySceneLighting(
       const defines: string[] = [];
       if (baked) defines.push("VN_BAKED");
       if (lm) defines.push("VN_LM");
-      if (lm && dir) defines.push("VN_LMDIR");
+      if (lm && dir) {
+        defines.push("VN_LMDIR");
+        const format = light?.direction?.format;
+        if (format !== "sh") defines.push("VN_LM_AHD");
+        if (!format) defines.push("VN_LM_AHD_REMAPPED");
+      } else if (lm && light?.direction?.format !== "sh") defines.push("VN_LM_AHD");
       if (lm && shadows) defines.push("VN_LMSHADOW");
       if (vl) defines.push("VN_VL");
       if (baked && hasSun && (sunEverywhere || !lm)) {
@@ -682,6 +725,11 @@ varying vec3 vnWorld;
   uniform vec3 uGlassColor;
 #endif
 uniform float uWet;
+// A light's baked visibility: 1 less its channel of direct_light_shadows
+// (lit when it names none).
+float vnChannel( vec4 shadow, vec4 mask ) {
+  return saturate( 1.0 - dot( shadow, mask ) );
+}
 float vnGlassOpacity = 1.0;
 float vnWindowPane = 0.0;
 `;
@@ -770,10 +818,35 @@ const FRAGMENT_LIGHT = /* glsl */ `
   #if defined( VN_LM )
     vec3 vnDc = texture2D( uLmIrr, vLm ).rgb;
     vnDc = vnDc * vnDc * uLmRange;
-    #ifdef VN_LMDIR
+    // Source shades diffuse as albedo × light, three as albedo / π × light:
+    // what Source calls the indirect light goes in × π.
+    #if defined( VN_LMDIR ) && defined( VN_LM_AHD )
+    {
+      // CS2's directional irradiance (lighting.slang ComputeLightmapShading):
+      // the dominant direction in tangent space, and the share that arrives
+      // from all round; the rest is shaded by the normal map along that
+      // direction, over its z, so a flat surface keeps the whole irradiance.
+      vec3 vnAhd = texture2D( uLmDir, vLm ).rgb;
+      #ifdef VN_LM_AHD_REMAPPED
+        vnAhd = vec3( 1.0 - vnAhd.r, vnAhd.g, 1.0 - vnAhd.b );
+      #endif
+      vec2 vnXY = vnAhd.xy * 2.0 - 1.0;
+      vec3 vnLts = vec3( vnXY, sqrt( max( 0.0, 1.0 - dot( vnXY, vnXY ) ) ) );
+      vec3 vnAround = vnDc * saturate( vnAhd.z );
+      #ifdef USE_NORMALMAP_TANGENTSPACE
+        vec3 vnNts = normalize( mapN );
+      #else
+        vec3 vnNts = vec3( 0.0, 0.0, 1.0 );
+      #endif
+      float vnNoL = max( 0.0, dot( vnLts, vnNts ) );
+      irradiance += PI * ( vnNoL * ( vnDc - vnAround ) / max( vnLts.z, 0.05 ) + vnAround );
+    }
+    #elif defined( VN_LM_AHD )
+      irradiance += PI * vnDc;
+    #elif defined( VN_LMDIR )
       // Second-order SH: the constant band, the linear band along one
       // (luminance-weighted) direction, and the zonal band rebuilt along it
-      // (lighting.slang EvaluateLightmapSH; × π, three's Lambert divides).
+      // (lighting.slang EvaluateLightmapSH, which already carries the 1/π).
       vec3 vnL1 = texture2D( uLmDir, vLm ).rgb * 2.0 - 1.0;
       float vnRatio = length( vnL1 ) * 1.7320508;
       float vnCos = dot( vnL1, vnN ) / max( length( vnL1 ), 1e-4 );
@@ -801,7 +874,7 @@ const FRAGMENT_LIGHT = /* glsl */ `
   {
     IncidentLight sunLight;
     sunLight.direction = normalize( ( viewMatrix * vec4( uSunDir, 0.0 ) ).xyz );
-    sunLight.color = uSunColor * vnVis * saturate( 1.0 - dot( vnShadow, uSunMask ) );
+    sunLight.color = uSunColor * vnVis * vnChannel( vnShadow, uSunMask );
     sunLight.visible = true;
     RE_Direct( sunLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
   }
@@ -817,7 +890,7 @@ const FRAGMENT_LIGHT = /* glsl */ `
     // last third of the range, inside the lamp's cone.
     float fade = ( 1.0 / max( dist * dist, 0.01 ) ) * smoothstep( range, range * 0.66, dist );
     if ( uLampDir[ i ].w > -1.5 ) fade *= smoothstep( uLampDir[ i ].w, uLampColor[ i ].w, dot( - l, uLampDir[ i ].xyz ) );
-    fade *= saturate( 1.0 - dot( vnShadow, uLampMask[ i ] ) );
+    fade *= vnChannel( vnShadow, uLampMask[ i ] );
     if ( fade <= 0.0 ) continue;
     IncidentLight lamp;
     lamp.direction = normalize( ( viewMatrix * vec4( l, 0.0 ) ).xyz );

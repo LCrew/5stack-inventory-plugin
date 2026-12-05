@@ -11,9 +11,11 @@
 //          light of every light baked whole (`directlight` 1);
 //      directional_irradiance_sh2_r/_g/_b (or _lum) the linear band: which way
 //          that light comes from, so normal maps still shade;
-//      direct_light_shadows                         four channels of shadow,
-//          one per real-time ("stationary", `directlight` 3) light, which
-//          names its channel with `bakedshadowindex`.
+//      direct_light_shadows                         four channels of
+//          shadow, one per real-time ("stationary") light: any light that
+//          names a channel with `bakedshadowindex`, whatever its
+//          `directlight` — Italy's sun is `directlight` 1 on channel 0 and is
+//          not in the irradiance (read off the decoded maps, 2026-12-05).
 //    A lightmapped surface reads them at its lightmap UV × the world's
 //    m_vLightmapUvScale. (ValveResourceFormat: Renderer/World/WorldLoader.cs
 //    LoadWorldLightingInfo, Renderer/Shaders/common/lighting.slang.)
@@ -82,16 +84,20 @@ function sceneLights(entities, baked) {
     // light_environment bakes by default; the "light2" family is dynamic by default.
     const direct = num(e.directlight, isSun ? 1 : 2);
     if (direct === 0) continue;
-    const shadow = baked && direct === 3 ? num(e.bakedshadowindex ?? e.bakelightindex, -1) : -1;
+    // A baked shadow channel makes a light stationary: real time, under
+    // that channel — `directlight` 1 or 3 alike.
+    const index = num(e.bakedshadowindex ?? e.bakelightindex, -1);
+    const shadow = baked && index >= 0 && index < 4 ? index : -1;
+    const bakedWhole = baked && direct === 1 && shadow < 0;
     if (isSun) {
       const f = forward(e.angles);
       const k = num(e.brightness, 1) * num(e.brightnessscale, 1);
       // A sun baked whole into the lightmaps (`sunBaked`) still has to light
       // what has no lightmap: the viewer shades those from it.
-      out[baked && direct === 1 ? "sunBaked" : "sun"] = { dir: f.map((x) => -x), color: colour(e.color).map((c) => c * k), mask: mask(shadow) };
+      out[bakedWhole ? "sunBaked" : "sun"] = { dir: f.map((x) => -x), color: colour(e.color).map((c) => c * k), mask: mask(shadow) };
       continue;
     }
-    if (baked && direct === 1) continue;
+    if (bakedWhole) continue;
     if (!Array.isArray(e.origin)) continue;
     const tint = num(e.colormode, 0) !== 0 ? colour(kelvin(num(e.colortemperature, 6600))) : colour(e.color);
     // The engine reads the exposure value only (SceneLight.FromEntityProperties):
@@ -290,7 +296,8 @@ function hemisphere(count) {
  *   { "uvScale": [x, y],                          world m_vLightmapUvScale
  *     "lightmaps": { "irradiance": "<file>",      .exr (or .png)
  *                    "directionR": "...", "directionG": "...", "directionB": "...",
- *                    "direction": "...",          a single direction (…_sh2_lum, or the pre-8.3 one)
+ *                    "direction": "...",          a single SH direction (…_sh2_lum)
+ *                    "directionAhd": "...",       the pre-SH directional irradiance
  *                    "shadows": "<file>" },
  *     "sky": { "equirect": "<file>" | "faces": [6 files], "brightness": n, "tint": [r,g,b], "yaw": degrees } }
  * Any of it may be missing: what is not there is computed (see the header).
@@ -374,7 +381,23 @@ function encodeLightmaps(decoded, outDir, uriPrefix, tag) {
     const bands = ["directionR", "directionG", "directionB"].map(at);
     const single = at("direction");
     const haveBands = bands.every((f) => f && fs.existsSync(f));
-    if (haveBands || (single && fs.existsSync(single))) {
+    const ahd = at("directionAhd");
+    if (ahd && fs.existsSync(ahd)) {
+      // CS2's DIRECTIONAL IRRADIANCE (lightmap game version 1-2): xy the
+      // dominant direction in tangent space, z the share that arrives from
+      // all round — not an SH band, so stored as the CLI decoded it and
+      // shaded as the game does (src/vanityLight.ts, ComputeLightmapShading).
+      const img = readImage(ahd);
+      const f = Math.max(1, Math.ceil(Math.max(img.width, img.height) / MAX_LIGHTMAP));
+      const d = downscale(img.data, img.width, img.height, img.channels, f);
+      const px = new Uint8Array(d.width * d.height * 3);
+      for (let i = 0; i < d.width * d.height; i++) {
+        for (let c = 0; c < 3; c++) px[i * 3 + c] = Math.round(Math.min(1, Math.max(0, d.data[i * img.channels + c])) * 255);
+      }
+      const dname = `${tag}lm_direction.webp`;
+      bytes += writeWebp(path.join(outDir, dname), d.width, d.height, 3, px, 92);
+      out.direction = { uri: uriPrefix + dname, format: "ahd" };
+    } else if (haveBands || (single && fs.existsSync(single))) {
       const imgs = (haveBands ? bands : [single, single, single]).map((f, k, all) => (k && f === all[0] ? null : small(readImage(f))));
       const img = (k) => imgs[k] ?? imgs[0];
       const W = [0.2126, 0.7152, 0.0722];
@@ -396,7 +419,7 @@ function encodeLightmaps(decoded, outDir, uriPrefix, tag) {
       }
       const dname = `${tag}lm_direction.webp`;
       bytes += writeWebp(path.join(outDir, dname), s.width, s.height, 3, dir, 92);
-      out.direction = { uri: uriPrefix + dname };
+      out.direction = { uri: uriPrefix + dname, format: "sh" };
     }
   }
   if (at("shadows") && fs.existsSync(at("shadows"))) {

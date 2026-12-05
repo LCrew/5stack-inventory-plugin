@@ -130,7 +130,19 @@ export interface ViewerEnvironment {
    * `view`: the scene camera's default offsets from the game's own camera —
    * what the Scenery picker's "Adjust camera" pad edits (src/sceneCam.ts).
    */
-  vanity?: { map: string; rain?: boolean; frost?: boolean; env: number; view?: Partial<SceneView> };
+  vanity?: {
+    map: string;
+    rain?: boolean;
+    frost?: boolean;
+    env: number;
+    view?: Partial<SceneView>;
+    /**
+     * The weapon's key and rim in the scene, × what the scene's own sun and
+     * the slot's item lamp put on it (VanityScene.itemLight; 1 when unset).
+     * Without a scene up, `lighting` as everywhere.
+     */
+    lamps?: { key?: number; rim?: number };
+  };
   /**
    * CS2's WEATHER on the item, whatever stands behind it — a photograph's
    * preset wears it too (src/weaponWeather.ts). A `vanity` preset's own
@@ -435,9 +447,12 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     ancientNight,
     {
       ...ANCIENT_NIGHT_LIGHT,
-      // env 3.2: the scene is as dark as the game's now (its own lighting,
-      // src/vanityLight.ts), and its reflections on the item with it.
-      vanity: { map: "de_ancient_night_vanity", rain: true, env: 3.2, view: ANCIENT_NIGHT_VIEW },
+      // The weapon in the scene's own light (VanityScene.itemLight): the
+      // moon, and the slot's item lamp behind and above it as a rim — 0.75 of
+      // it, or the magazine's edge clips at this exposure. The reflections a
+      // little over the scene's own (env 1.6), so a dark finish still reads
+      // at night.
+      vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6, view: ANCIENT_NIGHT_VIEW, lamps: { rim: 0.75 } },
     },
   ),
   cs2Scene(
@@ -458,7 +473,11 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     "Italy · 3D",
     "CS2's own Italy inspect scene, live in 3D.",
     italyStreet,
-    { ...ITALY_LIGHT, vanity: { map: "cs_italy_vanity", env: 1.6, view: ITALY_VIEW } },
+    // The weapon in the scene's own light (VanityScene.itemLight): the late
+    // sun from over the camera's left shoulder, the item lamp's rim on its top
+    // edges — as bright as they light the street — and the scene's
+    // reflections a touch over its own (env 1.2).
+    { ...ITALY_LIGHT, vanity: { map: "cs_italy_vanity", env: 1.2, view: ITALY_VIEW } },
   ),
   // The CS2 map scenes are PARKED, not removed: the bakes are not yet good
   // enough to stand behind (flat-albedo lighting reads as CS:GO, the lightmap

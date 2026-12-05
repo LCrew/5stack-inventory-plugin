@@ -44,7 +44,7 @@
 import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { getAssetOrigin, withAssetVersion } from "./api";
-import { applySceneLighting, type ComputedLook, type SceneLight } from "./vanityLight";
+import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
 
 type Three = typeof ThreeNS;
 
@@ -153,8 +153,13 @@ export interface VanityScene {
  * frame (the viewer turns it by the backdrop's yaw). Colours are linear.
  */
 export interface ItemLight {
-  sun: { dir: ThreeNS.Vector3; color: ThreeNS.Color; brightness: number } | null;
-  rim: { dir: ThreeNS.Vector3; color: ThreeNS.Color; lumens: number; dist: number } | null;
+  /** `intensity`: what the scene's own sun puts on a surface facing it, in
+   *  three's units — the same number the scene is shaded with, so a weapon
+   *  lit by it is as bright as the street it floats over. */
+  sun: { dir: ThreeNS.Vector3; color: ThreeNS.Color; brightness: number; intensity: number } | null;
+  /** `intensity`: the slot's lamp at the item, likewise (a barn light aimed
+   *  at it: on its axis, inverse square from its brightness 100 units out). */
+  rim: { dir: ThreeNS.Vector3; color: ThreeNS.Color; lumens: number; dist: number; intensity: number } | null;
 }
 
 /** A colour temperature, kelvin, as linear RGB (Tanner Helland's fit, sRGB). */
@@ -168,10 +173,16 @@ function kelvin(THREE: Three, k: number): ThreeNS.Color {
 }
 
 /** The sun, and the slot's strongest lamp aimed at it (see ItemLight). */
-function itemLight(THREE: Three, ents: Entity[], marker: ThreeNS.Vector3, ownLight: string): ItemLight {
-  // HUE ONLY: the brightest channel full. How bright each lamp is stays the
-  // preset's (its `lighting.key` / `rim`) — Ancient's moon is a dim
-  // (123, 156, 210), and taken as it is it would halve a key dialled for it.
+function itemLight(THREE: Three, ents: Entity[], marker: ThreeNS.Vector3, ownLight: string, tune: SceneTune, baked: boolean): ItemLight {
+  // HUE ONLY in the colours: the brightest channel full, and how bright in
+  // `intensity` — measured as the scene measures its own lights (vanityLight
+  // with CS2's lighting: × π, × the scene's exposure; without it, the three
+  // lights built below), so the weapon and the map agree.
+  const linearPeak = (c: number[] | undefined) => {
+    const v = c ?? [255, 255, 255];
+    const lin = (x: number) => (x / 255 <= 0.04045 ? x / 255 / 12.92 : ((x / 255 + 0.055) / 1.055) ** 2.4);
+    return Math.max(lin(v[0]), lin(v[1]), lin(v[2]));
+  };
   const srgb = (c: number[] | undefined) => {
     const v = c ?? [255, 255, 255];
     const m = Math.max(1, v[0], v[1], v[2]);
@@ -179,7 +190,14 @@ function itemLight(THREE: Three, ents: Entity[], marker: ThreeNS.Vector3, ownLig
   };
   const sunE = ents.find((e) => e.classname === "light_environment" && e.enabled !== false && e.enabled !== "false");
   const sun = sunE
-    ? { dir: forwardOf(THREE, sunE.angles).negate(), color: srgb(vec(sunE, "color")), brightness: num(sunE, "brightness", 1) }
+    ? {
+        dir: forwardOf(THREE, sunE.angles).negate(),
+        color: srgb(vec(sunE, "color")),
+        brightness: num(sunE, "brightness", 1),
+        intensity: baked
+          ? Math.PI * num(sunE, "brightness", 1) * linearPeak(vec(sunE, "color")) * tune.baked * tune.bakedSun
+          : num(sunE, "brightness", 1) * linearPeak(vec(sunE, "color")) * tune.sun,
+      }
     : null;
   // The slot's own lamps: `[PR#]light_item`, or failing that the variant the
   // new-item screen uses (`_new`, in the same place). Of those, the one that
@@ -202,7 +220,12 @@ function itemLight(THREE: Three, ents: Entity[], marker: ThreeNS.Vector3, ownLig
     const tint = srgb(vec(e, "color")).multiply(kelvin(THREE, num(e, "colortemperature", 6500)));
     const top = Math.max(tint.r, tint.g, tint.b, 1e-6);
     tint.multiplyScalar(1 / top);
-    rim = { dir: to.normalize(), color: tint, lumens, dist };
+    // CS2's lamp units: 2^brightness 100 units (2.54 m) out (scene-light.mjs);
+    // the scene without CS2's lighting: lumens over π as candela (above).
+    const intensity = baked
+      ? Math.PI * 2 ** num(e, "brightness", 0) * (2.54 / dist) ** 2 * tune.bakedLamp * tune.baked
+      : ((lumens / Math.PI) * tune.lamp) / (dist * dist);
+    rim = { dir: to.normalize(), color: tint, lumens, dist, intensity };
   }
   return { sun, rim };
 }
@@ -304,7 +327,7 @@ async function loadVanity(
   const ents = (vanity?.entities ?? []) as Entity[];
   // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
   // `?scenelight=0` shows the scene without it, for comparing.
-  const baked = vanity?.light && new URLSearchParams(location.search).get("scenelight") !== "0" ? vanity.light : null;
+  const baked = vanity?.light && new URLSearchParams(location.search).get("scenelight") !== "0" ? stationaryLights(vanity.light, ents) : null;
 
   // ---- The item marker and the game's camera on it ------------------------------
   const items = ents.filter((e) => e.classname === "csgo_item_previewmodel" && vec(e, "origin"));
@@ -505,7 +528,7 @@ async function loadVanity(
     culled,
     lights,
     baked: baked ? lighting.counts : null,
-    itemLight: itemLight(THREE, ents, marker, ownLight),
+    itemLight: itemLight(THREE, ents, marker, ownLight, tune, !!baked),
   };
   holder.value = value;
   holder.dispose = () => {
@@ -680,7 +703,9 @@ const MAP_TUNES: { match: RegExp; tune: Partial<Omit<SceneTune, "blur">> }[] = [
     // bounce (hence `ambient`), and bluer overhead than the clouds are.
     match: /italy/i,
     tune: {
-      baked: 0.62,
+      // CS2's own lightmaps, in the game's units, with its sun real time on
+      // them (stationaryLights): the street in the sun reads as the game's.
+      baked: 1,
       look: {
         skyHigh: [0.5, 0.52, 0.74],
         skyLow: [0.9, 0.7, 0.68],
@@ -700,7 +725,10 @@ const MAP_TUNES: { match: RegExp; tune: Partial<Omit<SceneTune, "blur">> }[] = [
     // temple (0.11, 0.09, 0.08). Wet stone: a sheen.
     match: /ancient_night/i,
     tune: {
-      baked: 0.42,
+      // Re-dialled 2026-12-05 for the lightmaps read as CS2 reads them (the
+      // directional irradiance, x pi): the moonlit wall and the lamp-lit
+      // doorway against the game's picture, still night.
+      baked: 0.7,
       bakedSun: 0.8,
       sunWhiten: 0.55,
       fog: 0.18,

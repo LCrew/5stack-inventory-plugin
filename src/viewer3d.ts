@@ -15054,9 +15054,13 @@ async function buildViewer(
    * moon — and the rim from the slot's own lamp behind and above the item,
    * which is what lifts it off the scene. Turned into this viewer by the
    * backdrop's yaw, like the room and its reflections; the inspect turn and
-   * the orbit then carry them as they carry the rest of the rig. How bright
-   * each is stays the preset's (`lighting.key` / `rim`). Off a scene, the
-   * rig's own directions and colours.
+   * the orbit then carry them as they carry the rest of the rig. AS BRIGHT AS
+   * THEY LIGHT THE SCENE (2026-12-05): the rig's calibrated 1.0 key put a
+   * seventh of the street's sunlight on the weapon, which then sat dim and
+   * flat in front of it; the game's item lamp is brighter than its sun, and
+   * is what makes an inspected weapon's edges catch. The preset's
+   * `vanity.lamps` scales them. Off a scene, the rig's own directions,
+   * colours and numbers.
    */
   function aimLamps(r: ViewerEnvironment) {
     keyBase.copy(keyHome);
@@ -15064,6 +15068,13 @@ async function buildViewer(
     colourLamps(r);
     // `?lampaim=0` keeps the rig's own, for comparing.
     const L = r.vanity && vanityBg && vanityNow && debugNumber("lampaim", 1) !== 0 ? vanityNow.itemLight : null;
+    // As bright as the scene lights itself — × the preset's `vanity.lamps` —
+    // or the rig's own numbers off a scene. `opts.lighting` still wins
+    // (tools/shadertest).
+    const lit = { ...r.lighting, ...(opts?.lighting ?? {}) };
+    const mult = r.vanity?.lamps ?? {};
+    key.intensity = L?.sun && opts?.lighting?.key === undefined ? L.sun.intensity * (mult.key ?? 1) : lit.key;
+    rim.intensity = L?.rim && opts?.lighting?.rim === undefined ? L.rim.intensity * (mult.rim ?? 1) : lit.rim;
     if (L && vanityBg) {
       lampTurn.setFromAxisAngle(lampUp, vanityBg.yaw);
       if (L.sun) {
