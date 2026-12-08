@@ -783,6 +783,9 @@ export const allCompositeDiagnostics = () => [...diagByModel.values()];
 // the input set has to be picked the same way. This used to be keyed on model
 // alone, which meant every CS2-native finish rendered the HD body against
 // legacy inputs.
+/** Appended to every inputs meta.json URL — bump it whenever a step that does
+ *  not stamp the extraction (a scoped run) changes what meta.json says. */
+const META_SCHEMA = "w=1";
 /** `?webpinputs=0`: never the WebP input copies — the A/B against the PNGs. */
 const WEBP_INPUTS = (() => {
   try {
@@ -814,7 +817,13 @@ export function loadWeaponInputs(model: string, legacy = false): Promise<WeaponI
       const load = async (d: string): Promise<WeaponInputs | null> => {
         // Version-stamped like everything else under /models: these filenames
         // are fixed while an extraction rewrites what is behind them.
-        const res = await fetch(withAssetVersion(`${getAssetOrigin()}/models/${encodeURIComponent(d)}/meta.json`));
+        // `w=1`: the meta.json SHAPE grew a field (`webp`, the inputs-webp
+        // step) that a scoped step adds without changing the extraction
+        // version — so the versioned URL a browser cached a year-long copy of
+        // still names the old file. A schema number of its own (as
+        // viewmodelClip's `c=`) is a new URL every browser asks for once.
+        const metaUrl = withAssetVersion(`${getAssetOrigin()}/models/${encodeURIComponent(d)}/meta.json`);
+        const res = await fetch(`${metaUrl}${metaUrl.includes("?") ? "&" : "?"}${META_SCHEMA}`);
         if (!res.ok || (res.headers.get("content-type") ?? "").includes("text/html")) return null;
         const meta = (await res.json()) as WeaponInputs & {
           textures?: Record<string, string>;

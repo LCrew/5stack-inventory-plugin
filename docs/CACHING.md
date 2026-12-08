@@ -60,6 +60,12 @@ Two kinds of request go out without it, and both are correct, just
 revalidated: anything asked for before the catalog has loaded, and an older
 client. `src/viewmodelClip.ts` and `src/petMaterial.ts` add a schema number
 too (`c=`, `s=`), for a change to a file's shape that no extraction marks.
+Two files are left out of the stamp's year-long promise on purpose, because
+SCOPED runs (which never change the version) rewrite them: the scene list
+`models/scenes/index.json` is fetched bare and revalidated on every page load
+(⚙ → 3D Models → 3D sceneries adds and removes scenes), and each inputs
+`meta.json` carries a schema number of its own (`w=`, src/paintComposite.ts
+META_SCHEMA) — bump it when a scoped step changes what those files list.
 
 ## Compression
 

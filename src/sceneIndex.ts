@@ -7,7 +7,7 @@
 // packages' names are only known on the install that exported them — the
 // Cobblestone scene's is in no file this repo tracks. Plain names pass through
 // untouched, so a mount that predates the index still shows them.
-import { getAssetOrigin, withAssetVersion } from "./api";
+import { getAssetOrigin } from "./api";
 
 export interface SceneIndexEntry {
   map: string;
@@ -23,7 +23,13 @@ let index: Promise<SceneIndexEntry[]> | null = null;
 
 /** The mount's scene list; empty when the step has not written one. */
 export function sceneIndex(): Promise<SceneIndexEntry[]> {
-  index ??= fetch(withAssetVersion(`${getAssetOrigin()}/models/scenes/index.json`))
+  // UNVERSIONED, revalidated: the scene step is a SCOPED run (⚙ → 3D Models →
+  // 3D sceneries) that adds and removes scenes without changing the
+  // extraction version, so a versioned — year-long, immutable — copy of this
+  // list kept a new scene (Anubis, 2026-12-08) out of the picker until the
+  // next full extraction. The server answers the bare URL `no-cache` with an
+  // ETag: one small revalidation per page load.
+  index ??= fetch(`${getAssetOrigin()}/models/scenes/index.json`, { cache: "no-cache" })
     .then((r) => (r.ok ? r.json() : { scenes: [] }))
     .then((j: { scenes?: SceneIndexEntry[] }) => (Array.isArray(j?.scenes) ? j.scenes : []))
     .catch(() => {
