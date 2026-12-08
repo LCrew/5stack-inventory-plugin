@@ -29,6 +29,7 @@ import {
   TooltipContent,
   TooltipProvider,
 } from "reka-ui";
+import { Z } from "../zLayers";
 
 withDefaults(
   defineProps<{
@@ -54,8 +55,13 @@ withDefaults(
         <TooltipContent
           :side="side"
           :side-offset="sideOffset"
-          class="relative z-[1100] max-w-xs animate-pop-in overflow-hidden rounded-md border border-border py-1.5 pl-3 pr-3 text-f11 leading-snug text-foreground"
-          style="background: hsl(var(--card) / 0.97); backdrop-filter: blur(6px); box-shadow: 0 8px 24px -8px hsl(var(--background) / 0.8)"
+          class="relative max-w-xs animate-pop-in overflow-hidden rounded-md border border-border py-1.5 pl-3 pr-3 text-f11 leading-snug text-foreground"
+          :style="{
+            zIndex: Z.tooltip,
+            background: 'hsl(var(--card) / 0.97)',
+            backdropFilter: 'blur(6px)',
+            boxShadow: '0 8px 24px -8px hsl(var(--background) / 0.8)',
+          }"
         >
           <span
             class="absolute inset-y-0 left-0 w-0.5"

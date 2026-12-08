@@ -61,7 +61,12 @@ const kindOf = (c: CaseSummary) => (/terminal/i.test(c.name) ? "Terminal" : /pac
 </script>
 
 <template>
-  <div class="relative flex min-h-0 flex-1 flex-col">
+  <!-- `isolate`: the opening below covers this tab at Z.previewStage, and
+       without its own stacking context that 1400 competed with the whole page —
+       it drew over the tab bar's tooltips, the gear panel and share menu
+       (Z.popover) and the panel's own menus (user, 2026-12-08). Kept in here,
+       it covers this tab and nothing else, like the loadout half in App.vue. -->
+  <div class="relative isolate flex min-h-0 flex-1 flex-col">
     <!-- The inventory's toolbar, minus what a shelf of cases has no use for. -->
     <div class="flex min-h-[53px] flex-none flex-nowrap items-center gap-2.5 border-b border-border py-2.5" :class="compact ? 'px-3' : 'px-6'">
       <div class="relative w-[240px] min-w-[110px] shrink">

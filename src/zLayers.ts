@@ -45,6 +45,13 @@ export const Z = {
    * — but it is exactly the kind of thing that stops being latent quietly.
    */
   confirm: 1500,
+  /**
+   * Tooltips (Tooltip.vue), over everything. They sat at 1100, which put the
+   * ones raised inside the picker (1300) and any 3D preview (1400) behind the
+   * thing they label. A tooltip is a hover hint that closes on the next press,
+   * so there is nothing it should ever be under.
+   */
+  tooltip: 1600,
 } as const;
 
 export type ZLayer = keyof typeof Z;

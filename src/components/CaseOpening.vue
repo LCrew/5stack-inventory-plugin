@@ -49,6 +49,7 @@ import {
 } from "../caseAssets";
 import { mountCaseStage, type CaseStageHandle } from "../caseStage";
 import { useViewerMount } from "../composables/useViewerMount";
+import { prefetchView } from "../prefetch";
 import { resolveViewerModel } from "../viewerModel";
 import { RARITY_META, rarityName, wearTier } from "../itemVisuals";
 import { Z } from "../zLayers";
@@ -295,6 +296,7 @@ async function unlock() {
   }
   result.value = { ...res, skin: skinFor(res.roll.itemId) };
   buildReel(result.value.skin, res.roll);
+  warmReveal();
   const reelAt = in3d.value ? 2000 : 100;
   await sleep(Math.max(0, reelAt - (performance.now() - started)));
   reelShown.value = true;
@@ -303,6 +305,7 @@ async function unlock() {
   await sleep(100);
   scrolling.value = true;
   startTicks();
+  later(PREBUILD_BY_MS, () => void buildReveal());
   later(6000, reveal);
 }
 
@@ -323,6 +326,9 @@ function startTicks() {
   const slot = tw + 2 * m;
   // The track's own x under the marker (the pane's centre) at translate 0.
   const c0 = paneW.value / 2;
+  // The winner's slot, from the left (see layer): the reel stops inside it,
+  // so crossing into it is the last tick.
+  const winSlot = N_TILES - 1 - WIN_INDEX;
   let passed = Math.floor(c0 / slot);
   let lastPlay = -1e9;
   const step = (now: number) => {
@@ -335,6 +341,8 @@ function startTicks() {
         lastPlay = now;
         void playCaseSound("tick", 0.6);
       }
+      // No tick left to keep in step: the reveal's model can build now.
+      if (k >= winSlot) void buildReveal();
     }
     tickRaf = requestAnimationFrame(step);
   };
@@ -357,6 +365,13 @@ const revealViewer = useViewerMount({
 async function reveal() {
   const r = result.value;
   if (!r) return;
+  // Built during the reel: back to drawing, and resetCamera starts the
+  // turntable's wait over (it would otherwise count from the build).
+  const ready = revealViewer.current();
+  if (ready) {
+    ready.setSuspended(false);
+    ready.resetCamera();
+  }
   phase.value = "reveal";
   reelShown.value = false;
   scrolling.value = false;
@@ -366,32 +381,80 @@ async function reveal() {
   const type = r.item.item?.type ?? r.skin?.type;
   later(250, () => void playCaseSound(type === "melee" ? "inspect_knife" : type === "glove" ? "inspect_gloves" : "inspect_weapon", 0.8));
   markOpened();
-  await nextTick();
-  const skin = r.skin;
-  const t = skin ? await resolveViewerModel(skin) : null;
-  if (!t || !skin) return;
-  revealLoading.value = true;
-  await revealViewer.mount(
-    t.model,
-    () => ({
-    kind: t.kind,
-    paintMaterial: skin.paintMaterial,
-    legacyPaint: skin.legacyPaint,
-    wear: r.item.wear ?? undefined,
-    seed: r.item.seed ?? undefined,
-    stattrak: r.item.stattrak ? { count: r.item.stattrak_count ?? 0 } : null,
-    // Full-pane, so zooming in never clips, but FITTED to the picture's box
-    // (frameBox) the way the econ art fills its frame — the model takes over at
-    // the size the picture had. Lighting, no scene behind it.
-    frame: "fit",
-    frameBox: { ...revealBoxPx.value },
-    noBackdrop: true,
-    }),
-    () => {
-      revealReady.value = phase.value === "reveal";
-      revealLoading.value = false;
-    },
-  );
+  // Still building (its files are slow), or not started: the picture and the
+  // loading pill stand in until it is up, as before.
+  await buildReveal();
+}
+
+/**
+ * THE WON ITEM, READY BY THE REVEAL. The server's answer, and with it the item,
+ * its float and its pattern, comes back ~0.1-0.3s after Unlock; the reveal is
+ * ~8s later. What the 3D view needs follows from the item alone, so:
+ *
+ *   at the roll   its files are fetched (prefetchView, as pressing View in 3D
+ *                 does: the GLB, its textures, the paint, the composite's
+ *                 sources for this float and pattern) — network only, nothing
+ *                 the lid or the reel can feel;
+ *   last tick     once the reel has crossed into the winning tile (startTicks),
+ *                 or PREBUILD_BY_MS into the scroll at the latest, the viewer
+ *                 builds out of sight (parse, composite, uploads), draws its
+ *                 first frame and stops drawing until the reveal shows it.
+ *
+ * Not built straight away: the build is main-thread and GPU work with tasks of
+ * 50-270ms (Chromium, M-series Mac), and the reel's ticks are played from the
+ * main thread's frames as tiles cross (startTicks). Built from the roll on,
+ * those frames were held up to 270ms in the fast part of the reel; from the
+ * last tile there is nothing left to keep in step. (The reel itself is a CSS
+ * transition the compositor runs.) The last tile comes ~3.4-5s into the 6s
+ * scroll, later the smaller the random stop offset, and the build there took
+ * ~1s. Measured in a cold browser on the dev backend's files: the model was up
+ * 0.0-0.1s after the reveal, against 3.4-3.5s (Chromium) and 6.4-7.2s (WebKit)
+ * when the reveal started all of it (user, 2026-12-08: "the outcome is already
+ * known before the animation has even started playing").
+ */
+const PREBUILD_BY_MS = 4500;
+
+function warmReveal() {
+  const r = result.value;
+  if (r?.skin) prefetchView({ item: r.skin, wear: r.item.wear, seed: r.item.seed }, "open");
+}
+
+let revealBuild: Promise<void> | null = null;
+function buildReveal(): Promise<void> {
+  const r = result.value;
+  if (!r) return Promise.resolve();
+  if (revealBuild) return revealBuild;
+  revealBuild = (async () => {
+    const skin = r.skin;
+    const t = skin ? await resolveViewerModel(skin) : null;
+    if (!t || !skin || result.value !== r) return;
+    revealLoading.value = true;
+    await revealViewer.mount(
+      t.model,
+      () => ({
+      kind: t.kind,
+      paintMaterial: skin.paintMaterial,
+      legacyPaint: skin.legacyPaint,
+      wear: r.item.wear ?? undefined,
+      seed: r.item.seed ?? undefined,
+      stattrak: r.item.stattrak ? { count: r.item.stattrak_count ?? 0 } : null,
+      // Full-pane, so zooming in never clips, but FITTED to the picture's box
+      // (frameBox) the way the econ art fills its frame — the model takes over at
+      // the size the picture had. Lighting, no scene behind it.
+      frame: "fit",
+      frameBox: { ...revealBoxPx.value },
+      noBackdrop: true,
+      }),
+      (h) => {
+        revealReady.value = true;
+        revealLoading.value = false;
+        // Built ahead of the reveal: its first frame is drawn (the uploads and
+        // programs are done); hold it there until the reveal shows it.
+        if (phase.value !== "reveal") h.setSuspended(true);
+      },
+    );
+  })();
+  return revealBuild;
 }
 /** "Loading 3D model…" while the reveal's model builds — Spotlight's pill. */
 const revealLoading = ref(false);
@@ -417,6 +480,7 @@ function markOpened() {
 
 function again() {
   revealViewer.teardown();
+  revealBuild = null;
   revealReady.value = false;
   revealLoading.value = false;
   result.value = null;
@@ -649,7 +713,9 @@ function toggleMute() {
     <!-- The picture sits in a box in the middle; the model fills the whole pane
          (so zooming never clips) but starts fitted to that box, with no scene
          behind it, so the 3D takes over at the size the picture had. -->
-    <div v-if="phase === 'reveal' && result" class="case-reveal absolute inset-0 z-[6]">
+    <!-- In the DOM from the moment the roll is known, out of sight until the
+         reveal: the model builds into it while the reel runs (buildReveal). -->
+    <div v-if="result" class="case-reveal absolute inset-0 z-[6]" :class="phase === 'reveal' ? 'case-reveal--on' : 'case-reveal--waiting'">
       <div class="absolute inset-0" :style="{ background: `radial-gradient(55% 50% at 50% 50%, color-mix(in srgb, ${wonRarity} 22%, transparent), transparent 70%)` }" />
       <!-- The model: the whole pane, framed to the picture's box. -->
       <div ref="revealEl" class="absolute inset-0 transition-opacity duration-500" :style="{ opacity: revealReady ? 1 : 0 }" />
@@ -929,6 +995,13 @@ function toggleMute() {
 }
 .case-reveal {
   background: linear-gradient(180deg, #14171c 0%, #0b0d10 100%);
+}
+/* Hidden, not removed: still laid out, so the viewer building into it has its
+   real size. Hidden elements take no clicks. */
+.case-reveal--waiting {
+  visibility: hidden;
+}
+.case-reveal--on {
   animation: case-reveal-in 0.35s ease-out both;
 }
 @keyframes case-reveal-in {
