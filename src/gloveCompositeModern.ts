@@ -74,6 +74,7 @@ import type * as ThreeNS from "three";
 import { paintFetch, paintTextureUrl, gloveRolled, type GloveRoll } from "./paintShared";
 import { inputBudget, TextureLru } from "./textureBudget";
 import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
+import { prefetchedUrl } from "./prefetchStore";
 
 type Three = typeof ThreeNS;
 
@@ -973,7 +974,10 @@ function loadTex(THREE: Three, path: string, srgb: boolean): Promise<ThreeNS.Tex
   if (!hit) {
     // Decoded off the main thread where that gives the same pixels
     // (bitmapTexture.ts); TextureLoader where it does not.
-    hit = loadTextureOffThread(THREE, paintTextureUrl(path), { flipY: false })
+    // prefetchedUrl: the bytes src/prefetch.ts warmed (warmGlovePaint), or
+    // the warm still in flight, rather than a second download beside it.
+    hit = prefetchedUrl(paintTextureUrl(path))
+      .then((src) => loadTextureOffThread(THREE, src, { flipY: false }))
       .then((t) => {
         t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         t.wrapS = t.wrapT = THREE.RepeatWrapping;
