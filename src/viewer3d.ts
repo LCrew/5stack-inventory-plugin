@@ -15574,7 +15574,16 @@ async function buildViewer(
       delete container.dataset.weather;
       return;
     }
-    void Promise.all([want.rain ? loadDropletTexture(THREE) : null, want.frost ? loadFrostTexture(THREE) : null]).then(([drops, frost]) => {
+    // The weathered programs compile while the textures download (a
+    // running viewer; one still opening warms them before its first frame).
+    if (loopStarted) void warmItemPrograms(r);
+    void Promise.all([want.rain ? loadDropletTexture(THREE) : null, want.frost ? loadFrostTexture(THREE) : null]).then(async ([drops, frost]) => {
+      if (disposed || weatherNow !== want) return;
+      // ...and the weather comes on only once they are linked and drawn: on
+      // the frame it came on, the frosted paint shader used to be linked
+      // with the frame waiting on it — 1.1 s in WebKit, 1.0 s in Chromium,
+      // mid-wireframe (2026-12-09).
+      await warmItemPrograms(r);
       if (disposed || weatherNow !== want) return;
       if (drops) {
         u.uRainDrops.value = drops;
@@ -15588,8 +15597,6 @@ async function buildViewer(
       weather.setActive(true);
       // For a test rig to wait on.
       container.dataset.weather = [want.rain && "rain", want.frost && "frost"].filter(Boolean).join("+");
-      // The shader the weather makes, ready for the scene it comes with.
-      if (r.vanity && vanityBg && loopStarted) void warmItemForScenes();
     });
   }
   /** `linger`: see releaseVanity — a closing viewer lingers, a switch does not. */
@@ -15709,7 +15716,7 @@ async function buildViewer(
       return;
     }
     vanityHeld = want;
-    if (loopStarted) void warmItemForScenes();
+    if (loopStarted) void warmItemPrograms(r);
     // A pattern (`*cbble*vanity`) names the map only once the mount's scene
     // index says which one it has; `vanityHeld` keeps the pattern, so a
     // switch away still releases what this acquired.
@@ -15763,56 +15770,94 @@ async function buildViewer(
    */
   /** Set as the render loop starts: before it, the first-frame setup warms. */
   let loopStarted = false;
-  /** The weather states (rain, frost) the item has been warmed for. */
+  /** The (weather, scene) states the item has been warmed for. */
   const warmedFor = new Set<string>();
   /**
-   * THE ITEM'S GPU PIPELINES FOR A 3D SCENE, long before the scene arrives.
-   * A linked program is not all of a first draw: WebKit's Metal backend
-   * builds a pipeline for each program and target format on the first draw
-   * that needs one, and the weapon's frosted paint shader under a scene's
-   * reflections took ~250 ms of the frame that showed Cobblestone
-   * (2026-12-09; 27 ms without frost). A program is the same for any
-   * reflections of the same size, so the item is compiled — and drawn once,
-   * into a 4×4 target of the composite's own format (msaaScenePass: HalfFloat,
-   * COMPOSER_MSAA samples) — under a black stand-in of a scene probe's size
-   * (cubeUvStandIn). Done before the first frame when the viewer opens on a 3D
-   * scenery (behind the spinner), when the weather that changes the shader
-   * comes on, and as one is picked in an open viewer; once per weather state.
+   * THE ITEM'S PROGRAMS AND GPU PIPELINES FOR WHAT IS COMING, before it comes.
+   *
+   * Two things change the item's shaders mid-view, and each used to be
+   * compiled, linked and first drawn in the frame that needed it, with the
+   * frame waiting (2026-12-09, measured with frame gaps and the GL calls in
+   * them):
+   * - WEATHER: rain or frost swaps the weapon's materials for weather twins
+   *   (weaponWeather.ts) as its textures arrive — the frosted paint shader's
+   *   link held that frame 1.1 s in WebKit, 1.0 s in Chromium, while the
+   *   wireframe was up. The twins' code does not depend on the textures, so
+   *   they are compiled before the textures are in.
+   * - A 3D SCENE's reflections (its probe's size is part of every lit
+   *   program), and WebKit's Metal backend builds a pipeline per program and
+   *   target format on the first draw that needs one: ~250 ms for the frosted
+   *   weapon in the frame that showed Cobblestone. Compiled under a black
+   *   stand-in of a probe's size (cubeUvStandIn) — the same programs.
+   * Compiled under the composite's target (msaaScenePass: HalfFloat,
+   * COMPOSER_MSAA samples), waited on without blocking (programsReady), then
+   * drawn once into a 4×4 target of that format so the pipelines exist. Before
+   * the first frame when a viewer opens (behind the spinner), as weather or a
+   * scene is picked in an open one; once per state. The weather comes on only
+   * after this (applyWeather).
    */
-  async function warmItemForScenes() {
+  async function warmItemPrograms(r: ViewerEnvironment, opening = false) {
     if (disposed || opts?.still || !gradeWanted) return;
-    const key = `${weatherNow.rain ? "r" : ""}${weatherNow.frost ? "f" : ""}|${!!weather?.uniforms.uFrostTex.value}`;
-    if (warmedFor.has(key)) return;
-    warmedFor.add(key);
-    const standIn = cubeUvStandIn(THREE, renderer);
+    const wet = !!weather && !!(weatherNow.rain || weatherNow.frost);
+    const inScene = !!r.vanity && !!vanityBg && !opts?.noBackdrop;
+    // A plain viewer opens as it always did: waiting on links before the
+    // first frame would show the model later than the forced compile does
+    // (see the first-frame note at the end of buildViewer).
+    if (!wet && !inScene) return;
+    // Only the looks it is about to be drawn in — each is a pipeline build of
+    // the whole paint shader (~250 ms of the GPU process for the frosted one
+    // in WebKit), and anything else needing the GPU waits behind them: wet
+    // (as the weather comes on, then under the scene) when weather is
+    // coming, dry under the scene otherwise. Dry as it is now is the opening
+    // composite's (the off-screen composer render before this).
+    const weatherSig = `${weatherNow.rain ? "r" : ""}${weatherNow.frost ? "f" : ""}`;
+    const variants: { twins: boolean; standIn: boolean; key: string }[] = [];
+    for (const twins of [wet]) {
+      for (const standIn of inScene ? (wet ? [false, true] : [true]) : [false]) {
+        const key = `${twins ? weatherSig : "dry"}|${standIn ? "probe" : (scene.environment?.uuid ?? "-")}`;
+        if (!warmedFor.has(key)) variants.push({ twins, standIn, key });
+      }
+    }
+    if (!variants.length) return;
+    for (const v of variants) warmedFor.add(v.key);
+    const standIn = variants.some((v) => v.standIn) ? cubeUvStandIn(THREE, renderer) : null;
     const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: COMPOSER_MSAA });
     const programsBefore = new Set<unknown>(renderer.info.programs ?? []);
-    const under = (fn: () => void) => {
-      const env = scene.environment;
+    /** `fn` with the item as `v` draws it — weather twins on or off, the
+     *  scene's stand-in reflections or the ones it has — all put back after. */
+    const as = (v: (typeof variants)[number], fn: () => void) => {
+      const prevEnv = scene.environment;
       const target = renderer.getRenderTarget();
+      const wasActive = !!weather?.active;
       try {
-        scene.environment = standIn.texture;
+        if (weather && v.twins !== wasActive) weather.setActive(v.twins);
+        if (v.standIn && standIn) scene.environment = standIn.texture;
+        renderer.setRenderTarget(rt);
         fn();
       } catch {
-        // The scene's first frame builds them, as it always did.
+        // The first frame that needs them builds them, as it always did.
       } finally {
-        scene.environment = env;
+        scene.environment = prevEnv;
+        if (weather && weather.active !== wasActive) weather.setActive(wasActive);
         renderer.setRenderTarget(target);
       }
     };
-    under(() => {
-      renderer.setRenderTarget(rt);
-      renderer.compile(scene, camera);
-    });
+    for (const v of variants) as(v, () => renderer.compile(scene, camera));
     await programsReady(renderer, programsBefore, 3000);
-    if (!disposed) {
-      under(() => {
-        renderer.setRenderTarget(rt);
-        renderer.render(scene, camera);
-      });
+    if (!disposed) for (const v of variants) as(v, () => renderer.render(scene, camera));
+    // Opening: wait here, behind the spinner, until the GPU has built them —
+    // one texel read back on a fence, so the page is not blocked meanwhile —
+    // so the first frames shown are not queued behind that work (any link in
+    // them waited ~400 ms, 2026-12-09).
+    if (opening && !disposed) {
+      try {
+        await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1, new Uint16Array(4));
+      } catch {
+        /* a target that cannot be read back: the frames wait instead */
+      }
     }
     rt.dispose();
-    standIn.dispose();
+    standIn?.dispose();
   }
   async function primeForScene(v: VanityScene) {
     if (scene.environment === v.env) return;
@@ -18079,7 +18124,34 @@ async function buildViewer(
     }
     // A viewer opening on a 3D scenery: the item's pipelines for it now,
     // behind the spinner, not in the frame that shows the scene.
-    if (rig.vanity && vanityBg && !opts?.noBackdrop) await warmItemForScenes();
+    // THE COMPOSER, BUILT AND RUN ONCE OFF SCREEN NOW: it is otherwise built
+    // in the first composited frame, whose ten-odd pass programs (grade,
+    // bloom chain, output) were linked inside it — with the item's warm-up
+    // below queued ahead of them in the GPU process, a ~400-550 ms first
+    // frame (Chromium and WebKit, 2026-12-09). Linked here first, they are
+    // out of that queue's way, and the item's composite-target programs with
+    // them.
+    if (bloomOn || gradeWanted) {
+      try {
+        sizeRenderer();
+        const c = (composer ??= buildComposer());
+        const sized = composerSized as { c: unknown; w: number; h: number } | null;
+        if (sized?.c !== c || sized.w !== cssW || sized.h !== cssH) {
+          c.setSize(cssW, cssH);
+          composerSized = { c, w: cssW, h: cssH };
+        }
+        const toScreen = c.renderToScreen;
+        c.renderToScreen = false;
+        try {
+          c.render();
+        } finally {
+          c.renderToScreen = toScreen;
+        }
+      } catch {
+        // The first frame builds it, as it always did.
+      }
+    }
+    await warmItemPrograms(rig, true);
     mt.mark("tex");
     // The caller may have moved on while the driver worked — a 2D/3D flip, a
     // slot change. The viewer is fully built by now, so it has to go through

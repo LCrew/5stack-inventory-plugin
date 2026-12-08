@@ -296,10 +296,31 @@ export async function uploadAcrossFrames(
  * once — or `capMs` has passed.
  */
 export async function programsReady(renderer: import("three").WebGLRenderer, since: ReadonlySet<unknown>, capMs = 4000): Promise<void> {
-  const fresh = ((renderer.info.programs ?? []) as unknown as { isReady?: () => boolean }[]).filter((p) => !since.has(p));
+  type Program = { isReady?: () => boolean; getUniforms?: () => unknown; getAttributes?: () => unknown };
+  const fresh = ((renderer.info.programs ?? []) as unknown as Program[]).filter((p) => !since.has(p));
   const t0 = performance.now();
   while (fresh.some((p) => p.isReady && !p.isReady()) && performance.now() - t0 < capMs) {
     await new Promise((r) => setTimeout(r, 16));
+  }
+  // THE FIRST USE NOW, while nothing is queued: three's first use of a
+  // program reads its logs, uniforms and attributes back from the GPU process
+  // — synchronous calls, which wait behind whatever that process is doing.
+  // Left to the first draw, each one waited behind the pipeline the draw
+  // before it was building (WebKit: 240-410 ms a warm-up, 2026-12-09).
+  // A few to a frame: each uniform's location is its own round trip (~1 ms
+  // in WebKit; a scene's twenty programs were 101 of them in one frame).
+  let slice = performance.now();
+  for (const p of fresh) {
+    try {
+      p.getUniforms?.();
+      p.getAttributes?.();
+    } catch {
+      /* a program that failed to link: its first draw reports it, as before */
+    }
+    if (performance.now() - slice > 6) {
+      await nextFrame();
+      slice = performance.now();
+    }
   }
 }
 
