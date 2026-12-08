@@ -90,6 +90,10 @@ export interface VanityPick {
    *  per use — `case` for the case spot). Only that cut: a missing one is
    *  "no scene here", never the whole map's (Warehouse's is ~230 MB). */
   cut?: string;
+  /** Nobody shows this scene's wireframe stand-in (the case room: the case
+   *  stage waits for the room itself), so none is parsed — a second parse of
+   *  the whole cut, 57 MB for Warehouse's, at the moment memory peaks. */
+  noPreview?: boolean;
 }
 
 /**
@@ -291,7 +295,10 @@ export function acquireVanity(
     let settlePreview: (p: VanityPreview | null) => void = () => {};
     const preview = new Promise<VanityPreview | null>((r) => (settlePreview = r));
     const holder: Entry = { promise: Promise.resolve(null), preview, settlePreview, refs: 0, value: null, dispose: () => {}, renderer };
-    holder.promise = loadVanity(bundle, renderer, map, holder, pick).catch((err) => {
+    holder.promise = loadVanity(bundle, renderer, map, holder, pick).then((v) => {
+      if (v) releaseDecodedImages(renderer, v.scene);
+      return v;
+    }).catch((err) => {
       console.warn(`[vanity] ${key}: ${(err as Error).message} — keeping the photographed backdrop`);
       holder.settlePreview(null);
       if (cache.get(key) === holder) cache.delete(key);
@@ -303,6 +310,97 @@ export function acquireVanity(
   e.refs++;
   clearTimeout(e.timer);
   return e.promise;
+}
+
+/** A phone (coarse pointer): see shrinkSceneTextures. */
+const SHRINK_SCENE_TEXTURES = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
+
+/**
+ * HALF-SIZE SCENE TEXTURES ON A PHONE, before they are uploaded: every one
+ * over 512 px on its longer side, halved (a quarter of the memory). A cut's
+ * textures are sized for a desktop pane (scene-lite's SCREEN_H, ~250 MB with
+ * mips), and on WebKit/ANGLE-Metal a scene measured ~600 MB of the GPU
+ * process — the inventory's last scenery plus the case room was what an
+ * iPhone 15 Pro Max reloaded the tab over (user, 2026-12-09). Halved this way:
+ * Warehouse's case room ~209 → ~77 MB, Ancient (night) ~280 → ~115 MB; the
+ * 512 px and smaller ones, most of what is near the camera, are untouched.
+ * Per picture (two textures may share one); a bitmap that will not resize is
+ * left as it was.
+ */
+async function shrinkSceneTextures(textures: Iterable<ThreeNS.Texture>): Promise<void> {
+  if (typeof createImageBitmap === "undefined") return;
+  const sources = new Set<ThreeNS.Texture["source"]>();
+  for (const t of textures) if (t?.isTexture && t.source) sources.add(t.source);
+  await Promise.all(
+    [...sources].map(async (source) => {
+      const img = source.data as (ImageBitmap & { close?: () => void }) | null;
+      if (!img || typeof img.close !== "function" || Math.max(img.width, img.height) <= 512) return;
+      try {
+        const small = await createImageBitmap(img, {
+          resizeWidth: Math.max(1, img.width >> 1),
+          resizeHeight: Math.max(1, img.height >> 1),
+          resizeQuality: "high",
+          premultiplyAlpha: "none",
+        });
+        source.data = small;
+        img.close();
+      } catch {
+        /* kept at full size */
+      }
+    }),
+  );
+}
+
+/**
+ * THE DECODED PICTURES GO ONCE THE GPU HAS THEM. three keeps every texture's
+ * image so that it could upload it again; a scene's are all uploaded before
+ * its load resolves (uploadAcrossFrames), and nothing re-uploads them — a
+ * scene is dropped with its context. On WebKit (Safari 17+) GLTFLoader
+ * decodes to ImageBitmaps, and each one is the whole picture again in the web
+ * process: ~160 MB for the case room's 211 MB of textures, held on top of
+ * the GPU's copy for as long as the room is cached — on an iPhone, alongside
+ * a lingering 3D scenery, what the tab is killed over (user, 2026-12-09).
+ *
+ * Per SOURCE, and only when every texture seen using it has been uploaded at
+ * its current version: two textures may share one picture (a sampler apiece),
+ * and one not uploaded yet would draw black without it.
+ */
+function releaseDecodedImages(renderer: ThreeNS.WebGLRenderer, root: ThreeNS.Object3D) {
+  const bySource = new Map<ThreeNS.Texture["source"], ThreeNS.Texture[]>();
+  const see = (v: unknown) => {
+    const t = v as ThreeNS.Texture | null;
+    if (!t?.isTexture || (t as { isRenderTargetTexture?: boolean }).isRenderTargetTexture || !t.source) return;
+    const list = bySource.get(t.source) ?? [];
+    if (!list.includes(t)) list.push(t);
+    bySource.set(t.source, list);
+  };
+  root.traverse((o) => {
+    const mesh = o as ThreeNS.Mesh;
+    if (!mesh.material) return;
+    for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+      for (const v of Object.values(m)) see(v);
+      const u = (m as ThreeNS.ShaderMaterial).uniforms;
+      if (u) for (const k of Object.keys(u)) see(u[k]?.value);
+    }
+  });
+  let freed = 0;
+  for (const [source, users] of bySource) {
+    const img = source.data as (ImageBitmap | HTMLImageElement | null) & { close?: () => void };
+    if (!img || !(typeof img.close === "function" || (typeof HTMLImageElement !== "undefined" && img instanceof HTMLImageElement))) continue;
+    const up = users.every((t) => {
+      const p = renderer.properties.get(t) as { __version?: number };
+      return t.version > 0 && p.__version === t.version;
+    });
+    if (!up) continue;
+    freed += (img.width || 0) * (img.height || 0) * 4;
+    source.data = null;
+    try {
+      img.close?.();
+    } catch {
+      /* already closed */
+    }
+  }
+  if (freed) console.info(`[vanity] ${Math.round(freed / 1048576)} MB of decoded textures let go (on the GPU already)`);
 }
 
 /**
@@ -338,6 +436,22 @@ export function releaseVanity(map: string, linger = 0) {
   };
   if (linger > 0) e.timer = setTimeout(drop, linger);
   else drop();
+}
+
+/**
+ * Let go NOW of every scene nobody is showing — the ones lingering after
+ * their viewer closed (releaseVanity's `linger`) or warmed ahead of one —
+ * except those in `keep`'s context. A phone opening a case calls it: the
+ * inventory's last 3D scenery (~250 MB of textures in the viewers' context)
+ * would otherwise sit beside the case room in the case stage's.
+ */
+export function evictIdleVanity(keep?: ThreeNS.WebGLRenderer) {
+  for (const [key, e] of cache) {
+    if (e.refs > 0 || (keep && e.renderer === keep)) continue;
+    clearTimeout(e.timer);
+    cache.delete(key);
+    void e.promise.then(() => e.dispose());
+  }
 }
 
 /** A context died (or is being let go of): every texture and program in it
@@ -707,7 +821,8 @@ async function loadVanity(
   const buf = await res.arrayBuffer();
   // The wireframe first: geometry only, so it is up while the textures load.
   let preview: (VanityPreview & { dispose: () => void }) | null = null;
-  void buildPreview(THREE, GLTFLoader, buf, base, map, pick)
+  if (pick?.noPreview) holder.settlePreview(null);
+  else void buildPreview(THREE, GLTFLoader, buf, base, map, pick)
     .then((p) => {
       preview = p;
       // The scene proper already up: nobody will show this one.
@@ -847,6 +962,7 @@ async function loadVanity(
   // stall the user saw as the scene arrived. Spread over frames here, while
   // the wireframe stand-in is still animating, the first frame has nothing
   // left to upload.
+  if (SHRINK_SCENE_TEXTURES) await shrinkSceneTextures(textures);
   await uploadAcrossFrames(renderer, textures);
   if (lighting.sky) scene.add(lighting.sky);
   scene.add(root);
