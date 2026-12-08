@@ -354,6 +354,8 @@ async function loadVanity(
   const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
   const ents = (vanity?.entities ?? []) as Entity[];
   if (!((vanity?.overlayLift ?? 0) >= 2)) settleOverlays(root);
+  const snapped = snapFloatingOverlays(THREE, root);
+  if (snapped) console.info(`[vanity] ${map}: ${snapped} overlay sheet(s) laid back on their surfaces`);
   // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
   // `?scenelight=0` shows the scene without it, for comparing.
   const baked = vanity?.light && new URLSearchParams(location.search).get("scenelight") !== "0" ? stationaryLights(vanity.light, ents) : null;
@@ -1132,6 +1134,91 @@ const OLD_OVERLAY_LIFT_M = 0.3977 - 0.004;
 /** A cut from before that fix (no `overlayLift` 2 in its extras): its
  *  overlays — the Warehouse's paper litter, Italy's signs and ivy stems — stand
  *  40 cm off the floor and walls; put them back on. */
+/**
+ * OVERLAYS THAT FLOAT, laid back on what they are painted on.
+ *
+ * An overlay (csgo_static_overlay) is a sheet over a surface: road markings,
+ * signs, grime. Train's came out of the export 0.40 m above the asphalt — the
+ * "05" and the yellow hatching by the tracks — so as the backdrop swayed with
+ * the orbit they slid over the ground like a second layer (user, 2026-12-08).
+ * The cut's own 4 mm lift is right (scene-lite, OVERLAY_LIFT_VERSION 2); the
+ * offset is in the sheets as exported.
+ *
+ * Per sheet: a few of its vertices are cast back along their normal onto the
+ * other geometry near it; where they agree (within 5 cm of each other) that
+ * the sheet stands clear of a surface by 3-80 cm, the whole sheet is moved
+ * back by that much, less the 4 mm that keeps it from z-fighting. A sheet on
+ * its surface, or one the casts disagree about (it overhangs an edge), is
+ * left as it is.
+ */
+const OVERLAY_GAP_M = 0.004;
+function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): number {
+  root.updateMatrixWorld(true);
+  const isOverlay = (m: ThreeNS.Mesh) =>
+    ((Array.isArray(m.material) ? m.material : [m.material]) as ThreeNS.Material[]).some(
+      (x) => (x?.userData as { overlay?: boolean } | undefined)?.overlay,
+    );
+  const overlays: ThreeNS.Mesh[] = [];
+  const solids: ThreeNS.Mesh[] = [];
+  root.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    if (m.isMesh) (isOverlay(m) ? overlays : solids).push(m);
+  });
+  if (!overlays.length) return 0;
+  const ray = new THREE.Raycaster();
+  const box = new THREE.Box3();
+  const other = new THREE.Box3();
+  const from = new THREE.Vector3();
+  const dir = new THREE.Vector3();
+  const normalMatrix = new THREE.Matrix3();
+  let moved = 0;
+  for (const mesh of overlays) {
+    const g = mesh.geometry;
+    const p = g.getAttribute("position");
+    const n = g.getAttribute("normal");
+    if (!p || !n || g.userData.overlaySnapped) continue;
+    box.setFromObject(mesh).expandByScalar(1);
+    const near = solids.filter((s) => {
+      if (!s.geometry.boundingBox) s.geometry.computeBoundingBox();
+      return other.copy(s.geometry.boundingBox!).applyMatrix4(s.matrixWorld).intersectsBox(box);
+    });
+    if (!near.length) continue;
+    normalMatrix.getNormalMatrix(mesh.matrixWorld);
+    const samples = Math.min(9, p.count);
+    const step = Math.max(1, Math.floor(p.count / samples));
+    const offs: number[] = [];
+    for (let i = 0; i < p.count && offs.length < samples; i += step) {
+      from.fromBufferAttribute(p, i).applyMatrix4(mesh.matrixWorld);
+      dir.fromBufferAttribute(n, i).applyMatrix3(normalMatrix).normalize();
+      // From just in front of the sheet, back through it.
+      from.addScaledVector(dir, 0.02);
+      ray.set(from, dir.negate());
+      ray.far = 1;
+      const hit = ray.intersectObjects(near, false)[0];
+      if (hit) offs.push(hit.distance - 0.02);
+    }
+    if (offs.length < Math.max(3, Math.ceil(samples * 0.6))) continue;
+    offs.sort((a, b) => a - b);
+    const median = offs[offs.length >> 1];
+    const agree = offs.filter((x) => Math.abs(x - median) < 0.05).length;
+    if (median < 0.03 || median > 0.8 || agree < offs.length * 0.6) continue;
+    const k = median - OVERLAY_GAP_M;
+    for (let i = 0; i < p.count; i++) {
+      const nx = n.getX(i);
+      const ny = n.getY(i);
+      const nz = n.getZ(i);
+      const l = Math.hypot(nx, ny, nz) || 1;
+      p.setXYZ(i, p.getX(i) - (nx / l) * k, p.getY(i) - (ny / l) * k, p.getZ(i) - (nz / l) * k);
+    }
+    p.needsUpdate = true;
+    g.computeBoundingBox();
+    g.computeBoundingSphere();
+    g.userData.overlaySnapped = true;
+    moved++;
+  }
+  return moved;
+}
+
 function settleOverlays(root: ThreeNS.Object3D) {
   root.traverse((o) => {
     const mesh = o as ThreeNS.Mesh;
