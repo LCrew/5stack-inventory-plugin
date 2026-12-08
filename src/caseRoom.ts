@@ -48,18 +48,25 @@ export const CASE_PICK: VanityPick = {
   viewOnly: Object.values(CAM_NAMES),
   // The marker is the floor under the case: reflections from its middle.
   probeLift: 0.2,
+  // The stage waits for the room itself; no wireframe stand-in is shown.
+  noPreview: true,
 };
 
 let warmed = false;
 /**
  * THE ROOM'S FILES INTO THE BROWSER'S CACHE, before anyone opens a case: the
- * case cut's GLB (~23 MB gzipped), then its textures, a few at a time — the
- * same URLs acquireVanity and GLTFLoader will ask for (the GLB's own, and
- * `models/` + each image's uri, stamped), so the stage's load then only
- * revalidates them. No GPU and no parse beyond the GLB's JSON header. Called
- * when the Cases page opens: a first opening used to wait 4s for the room,
- * give up, and drop the case into an empty stage (user, 2026-12-05). Once per
- * page.
+ * case cut's GLB (~23 MB gzipped) and, alongside it, its textures and baked
+ * lighting, a few at a time — the same URLs acquireVanity, GLTFLoader and the
+ * scene lighting will ask for (the GLB's own, and `models/` + each uri,
+ * stamped and tagged), so the stage's load then only revalidates them. No GPU
+ * and no parse beyond the GLB's JSON header. Called when the Cases page opens:
+ * a first opening used to wait 4s for the room, give up, and drop the case
+ * into an empty stage (user, 2026-12-05). Once per page.
+ *
+ * The textures start as soon as the JSON header has STREAMED in — it is the
+ * first ~100 kB of the file — rather than after the whole GLB: on a phone's
+ * connection the 105 small files then download under the big one instead of
+ * after it (user: "it loads a long time on the cases", 2026-12-09).
  */
 export function warmCaseRoom(): void {
   if (warmed) return;
@@ -71,29 +78,77 @@ export function warmCaseRoom(): void {
   warmed = true;
   const base = `${getAssetOrigin()}/models/`;
   let tag = "";
+  let files: Promise<unknown> | null = null;
+  const fetchFiles = (json: GltfHead) => {
+    const uris = [...new Set([...(json.images ?? []).map((i) => i.uri), ...lightUris(json)])].filter(
+      (u): u is string => !!u && !/^(data|blob):|^[a-z]+:\/\//i.test(u),
+    );
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < uris.length) {
+        const uri = uris[next++];
+        await fetch(withCutTag(withAssetVersion(base + uri), tag))
+          .then((r) => r.blob())
+          .catch(() => null);
+      }
+    };
+    files = Promise.all([worker(), worker(), worker(), worker()]);
+  };
   void sceneCutTag(CASE_SCENE, CASE_PICK.cut)
     .then((t) => fetch(withCutTag(withAssetVersion(`${base}scenes/${CASE_SCENE}.${CASE_PICK.cut}.view.glb`), (tag = t))))
-    .then((r) => (r.ok ? r.arrayBuffer() : null))
-    .then((buf) => {
-      if (!buf || buf.byteLength < 20) return;
-      const dv = new DataView(buf);
-      if (dv.getUint32(0, true) !== 0x46546c67) return; // "glTF"
-      const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, dv.getUint32(12, true)))) as { images?: { uri?: string }[] };
-      const uris = (json.images ?? []).map((i) => i.uri).filter((u): u is string => !!u && !/^(data|blob):|^[a-z]+:\/\//i.test(u));
-      let next = 0;
-      const worker = async (): Promise<void> => {
-        while (next < uris.length) {
-          const uri = uris[next++];
-          await fetch(withCutTag(withAssetVersion(base + uri), tag))
-            .then((r) => r.blob())
-            .catch(() => null);
+    .then(async (r) => {
+      if (!r.ok || !r.body) return;
+      // Read to the end (that is what puts it in the cache), looking at the
+      // first bytes only for the header.
+      const reader = r.body.getReader();
+      let head: Uint8Array | null = new Uint8Array(0);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!head || !value) continue;
+        const h: Uint8Array = new Uint8Array(head.length + value.length);
+        h.set(head);
+        h.set(value, head.length);
+        head = h;
+        if (h.length < 20) continue;
+        const dv = new DataView(h.buffer, h.byteOffset, h.byteLength);
+        if (dv.getUint32(0, true) !== 0x46546c67) {
+          head = null; // not a GLB: nothing to start
+          continue;
         }
-      };
-      return Promise.all([worker(), worker(), worker(), worker()]);
+        const len = dv.getUint32(12, true);
+        if (h.length < 20 + len) continue;
+        try {
+          fetchFiles(JSON.parse(new TextDecoder().decode(h.subarray(20, 20 + len))) as GltfHead);
+        } catch {
+          /* a header that will not parse: the GLB alone is warmed */
+        }
+        head = null;
+      }
+      await files;
     })
     .catch(() => {
       warmed = false;
     });
+}
+
+type GltfHead = {
+  images?: { uri?: string }[];
+  scenes?: { extras?: { vanity?: { light?: unknown } } }[];
+  nodes?: { extras?: { vanity?: { light?: unknown } } }[];
+};
+/** The baked lighting's files (lightmaps, sky) the cut's extras name. */
+function lightUris(json: GltfHead): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, depth: number) => {
+    if (!v || typeof v !== "object" || depth > 4) return;
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+      if (k === "uri" && typeof x === "string") out.push(x);
+      else walk(x, depth + 1);
+    }
+  };
+  for (const holder of [...(json.scenes ?? []), ...(json.nodes ?? [])]) walk(holder?.extras?.vanity?.light, 0);
+  return out;
 }
 
 export interface CaseCam {

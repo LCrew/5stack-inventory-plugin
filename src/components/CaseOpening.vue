@@ -301,6 +301,10 @@ async function unlock() {
   await sleep(Math.max(0, reelAt - (performance.now() - started)));
   reelShown.value = true;
   phase.value = "rolling";
+  // A phone gives the room's memory back as the reel covers it (a still
+  // stands in): the reveal's model builds next, and the two together were
+  // what reloaded the tab on an iPhone (user, 2026-12-09).
+  stage?.freeze();
   await nextTick();
   await sleep(100);
   scrolling.value = true;

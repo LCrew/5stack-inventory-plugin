@@ -35,7 +35,7 @@
 import { getAssetOrigin, withAssetVersion } from "./api";
 import { caseManifest, playCaseSoundAt } from "./caseAssets";
 import { CASE_SCENE, openCaseRoom, type CaseCam, type CaseRoom } from "./caseRoom";
-import { dropVanityCache } from "./vanityScene";
+import { dropVanityCache, evictIdleVanity } from "./vanityScene";
 import { loadCaseModel } from "./viewer3dLazy";
 
 export interface CaseStageHandle {
@@ -46,6 +46,14 @@ export interface CaseStageHandle {
   /** Pixels at the bottom covered by something (the contents panel): the case
    *  is framed in the space above them, easing there when it changes. */
   setInset(px: number): void;
+  /**
+   * ON A PHONE: put a still of the picture where the canvas was and give the
+   * context — the room and the case in it — back NOW, not GL_LINGER_MS after
+   * the reveal. Called as the reel covers the stage (dimmed and blurred, the
+   * camera already on its mark): the reveal's model then builds with the
+   * room's ~0.5 GB gone instead of beside it. No-op on a desktop.
+   */
+  freeze(): void;
   dispose(): void;
 }
 
@@ -92,8 +100,13 @@ interface CaseGL {
   owner: object | null;
   dead: boolean;
 }
-/** How long the context (and the room in it) outlives the last stage. */
-const GL_LINGER_MS = 60_000;
+/** A phone (coarse pointer): its memory is what the tab is killed over. */
+const COARSE = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
+/** How long the context (and the room in it) outlives the last stage: a
+ *  minute on a desktop; on a phone 15s — "Open another" re-holds it at once,
+ *  and otherwise the room's ~270 MB would sit beside the reveal and whatever
+ *  the inventory opens next (user's iPhone crashing, 2026-12-09). */
+const GL_LINGER_MS = COARSE ? 15_000 : 60_000;
 let caseGL: CaseGL | null = null;
 
 function holdGL(THREE: Three): CaseGL {
@@ -120,7 +133,7 @@ function holdGL(THREE: Three): CaseGL {
   return (caseGL = gl);
 }
 
-function releaseGL(gl: CaseGL) {
+function releaseGL(gl: CaseGL, linger = GL_LINGER_MS) {
   if (--gl.users > 0) return;
   const free = () => {
     if (gl.users > 0) return;
@@ -130,8 +143,8 @@ function releaseGL(gl: CaseGL) {
     if (!gl.dead) gl.renderer.forceContextLoss();
     gl.dead = true;
   };
-  if (gl.dead || caseGL !== gl) free();
-  else gl.timer = setTimeout(free, GL_LINGER_MS);
+  if (gl.dead || caseGL !== gl || linger <= 0) free();
+  else gl.timer = setTimeout(free, linger);
 }
 
 /**
@@ -154,6 +167,9 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   const [THREE, { GLTFLoader }] = await Promise.all([import("three"), import("three/examples/jsm/loaders/GLTFLoader.js")]);
   const gl = holdGL(THREE);
   const renderer = gl.renderer;
+  // On a phone the room comes in beside nothing it doesn't need: the 3D
+  // scenery the inventory's viewers left lingering is let go first.
+  if (COARSE) evictIdleVanity(renderer);
   const roomLoad = roomWanted() ? openCaseRoom({ THREE, GLTFLoader }, renderer) : null;
   // `releaseModel`: the stage holds the shared parse until dispose() — the glTF
   // cache frees a parse only when nobody does (viewer3d's leaseGltf).
@@ -399,6 +415,8 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   let raf = 0;
   let parked = false;
   let disposed = false;
+  /** freeze()'s still, standing in for the canvas until dispose(). */
+  let stillEl: HTMLCanvasElement | null = null;
   let last = performance.now() / 1000;
   /** Unlock's timer has not started the lid's clip yet. */
   let lidPending = false;
@@ -734,27 +752,52 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
       insetTarget = next;
       if (parked) run();
     },
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      cancelAnimationFrame(raf);
-      ro.disconnect();
-      mixer.stopAllAction();
-      envTex?.dispose();
-      pmrem?.dispose();
-      for (const o of owned) o.dispose();
-      // The context stays (holdGL); only the stage that put the canvas in its
-      // host takes it out — a stale mount being dropped must not pull it from
-      // under the current one.
-      if (gl.owner === token) {
-        gl.owner = null;
-        canvas.remove();
+    freeze() {
+      if (!COARSE || disposed || gl.owner !== token) return;
+      // One more frame, and its pixels copied before the browser presents it
+      // (no preserveDrawingBuffer): the still is the picture as it stands.
+      frame();
+      const still = document.createElement("canvas");
+      still.width = Math.max(1, Math.round(W));
+      still.height = Math.max(1, Math.round(H));
+      try {
+        still.getContext("2d")?.drawImage(canvas, 0, 0, still.width, still.height);
+      } catch {
+        /* a blank still: the reel covers it */
       }
-      roomLoad?.release(GL_LINGER_MS);
-      releaseGL(gl);
-      releaseModel();
+      still.style.cssText = canvas.style.cssText;
+      host.appendChild(still);
+      stillEl = still;
+      teardown(0);
+    },
+    dispose() {
+      if (stillEl) {
+        stillEl.remove();
+        stillEl = null;
+      }
+      teardown(GL_LINGER_MS);
     },
   };
+  function teardown(linger: number) {
+    if (disposed) return;
+    disposed = true;
+    cancelAnimationFrame(raf);
+    ro.disconnect();
+    mixer.stopAllAction();
+    envTex?.dispose();
+    pmrem?.dispose();
+    for (const o of owned) o.dispose();
+    // The context stays (holdGL); only the stage that put the canvas in its
+    // host takes it out — a stale mount being dropped must not pull it from
+    // under the current one.
+    if (gl.owner === token) {
+      gl.owner = null;
+      canvas.remove();
+    }
+    roomLoad?.release(linger);
+    releaseGL(gl, linger);
+    releaseModel();
+  }
 }
 
 /**
