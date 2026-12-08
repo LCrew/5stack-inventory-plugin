@@ -980,6 +980,25 @@ ignores `-near_lossless` under `-exact`, so a texture with texels under alpha
   accident upstream. Leave it alone so merges stay clean.
 - **`BAKE_ENVIRONMENT`** in `src/viewerEnvironments.ts` must stay `"studio"` in
   commits; switch it only for local bake experiments.
+- **Live viewers grade like the game; cards do not.** A live viewer always
+  draws through the composer (bloom on or off) and its last pass is
+  `createGradePass` in `src/viewer3d.ts`: the scene's CS2 tone curve and colour
+  correction (`CS2_GRADES` in `src/viewerEnvironments.ts`, read from the game's
+  `.vpost` files), or three's Neutral where the rig has none. A card bake draws
+  straight to the canvas under Neutral. `?cs2grade=0` (sticky, or "Game colour
+  grading" in the gear menu) puts a live viewer back on Neutral for an A/B.
+  Backdrops write alpha 0 into the composer so the pass keeps them on Neutral:
+  a backdrop that suddenly looks graded means something wrote alpha 1 over it.
+- **The composer multisamples the scene in its own target** (`msaaScenePass`),
+  then blits it in. Never put `samples` on the composer's own targets:
+  UnrealBloomPass draws back into its input, and three discards a multisampled
+  target's samples after resolving it (black frames on Apple GPUs).
+  `?composermsaa=0` turns it off for a comparison.
+- **A still viewer draws one frame in four.** After half a second with nothing
+  moving (see `quietNow` in `src/viewer3d.ts`), the render loop skips frames;
+  any pointer, wheel or key over the viewer wakes it. Something that animates
+  by the clock and is not in `quietNow` will step at 15 fps when the camera is
+  still: add it there.
 - **The default live rig never touches the studio HDRI.** CS2 lights by its own
   painted sky, so a live `mount.html` shot tests the HDRI only with `&env=studio`
   (or another studio rig). A still (`still=1`, the default) always uses the

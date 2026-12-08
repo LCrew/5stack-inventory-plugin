@@ -131,6 +131,16 @@ export const FLAGS: DevFlag[] = [
     audience: "user",
   },
   {
+    name: "cs2grade",
+    label: "Game colour grading",
+    hint: "CS2's own tone curve and colour grading for each scene, read from the game's files: the darks the game keeps and its softer highlights. Off: a neutral curve. Item cards are always rendered without it.",
+    dflt: true,
+    // Live, like Bloom: the viewer reads it every frame through its composer.
+    remount: false,
+    group: "3D viewer",
+    audience: "user",
+  },
+  {
     name: "directgl",
     label: "Draw straight to screen",
     hint: "Show the 3D view's own canvas instead of copying every frame into the page. On by default in Safari, where that copy is slow (12-20fps against a steady 60 on an M3 Pro); off elsewhere, where it costs nothing. Reopen the item after switching it.",

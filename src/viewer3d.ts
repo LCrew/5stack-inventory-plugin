@@ -19,7 +19,14 @@ import { buildArms, buildTwistSolver, weaponSeat, type ArmsRig, type Hand, type 
 import { buildPropClip, buildViewmodelClip, INSPECTS, loadViewmodelClip, viewmodelActions, viewmodelAssetUrl, type ClipAction, type ClipCue } from "./viewmodelClip";
 import { buildMuzzleFlash, type MuzzleFlash } from "./muzzleFlash";
 import { CHOICES, FLAGS, NUMBERS, choicesVersion, choiceValue, flagValue, flagsVersion, numberIsSet, numberValue, numbersVersion, setChoice, setFlag, setNumber } from "./devFlags";
-import { BAKE_ENVIRONMENT, presetWeather, viewerEnvironment, type ViewerEnvironment } from "./viewerEnvironments";
+import {
+  BAKE_ENVIRONMENT,
+  CS2_GRADES,
+  presetWeather,
+  viewerEnvironment,
+  type Grade,
+  type ViewerEnvironment,
+} from "./viewerEnvironments";
 import { compositePaint, dropCompositeCache, loadPaintDef, loadWeaponInputs, paintTextureUrl } from "./paintComposite";
 import { type CharmShading, dressCharm, loadCharmTintMasks, tuneCharmShading } from "./charmMaterial";
 import { tickCharmLiquid } from "./charmLiquid";
@@ -128,7 +135,9 @@ export type ThreeBundle = {
   EffectComposer: typeof import("three/examples/jsm/postprocessing/EffectComposer.js").EffectComposer;
   RenderPass: typeof import("three/examples/jsm/postprocessing/RenderPass.js").RenderPass;
   UnrealBloomPass: typeof import("three/examples/jsm/postprocessing/UnrealBloomPass.js").UnrealBloomPass;
-  OutputPass: typeof import("three/examples/jsm/postprocessing/OutputPass.js").OutputPass;
+  /** The base of the composer's passes, and its full-screen triangle — for the grade pass. */
+  Pass: typeof import("three/examples/jsm/postprocessing/Pass.js").Pass;
+  FullScreenQuad: typeof import("three/examples/jsm/postprocessing/Pass.js").FullScreenQuad;
 };
 
 /**
@@ -241,8 +250,8 @@ function loadThree(): Promise<ThreeBundle> {
     import("three/examples/jsm/postprocessing/EffectComposer.js"),
     import("three/examples/jsm/postprocessing/RenderPass.js"),
     import("three/examples/jsm/postprocessing/UnrealBloomPass.js"),
-    import("three/examples/jsm/postprocessing/OutputPass.js"),
-  ]).then(async ([THREE, gltf, orbit, decal, env, skel, rgbe, comp, rp, bloom, out]) => ({
+    import("three/examples/jsm/postprocessing/Pass.js"),
+  ]).then(async ([THREE, gltf, orbit, decal, env, skel, rgbe, comp, rp, bloom, pass]) => ({
     THREE,
     GLTFLoader: gltf.GLTFLoader,
     OrbitControls: orbit.OrbitControls,
@@ -254,7 +263,8 @@ function loadThree(): Promise<ThreeBundle> {
     EffectComposer: comp.EffectComposer,
     RenderPass: rp.RenderPass,
     UnrealBloomPass: bloom.UnrealBloomPass,
-    OutputPass: out.OutputPass,
+    Pass: pass.Pass,
+    FullScreenQuad: pass.FullScreenQuad,
   }));
   return threePromise;
 }
@@ -627,8 +637,14 @@ function getSharedGL(THREE: ThreeBundle["THREE"]): SharedGL {
    * every specular edge on a gun barrel aliases. Rendering at 1.5x and letting
    * the browser downsample is the cheapest antialiasing there is, and it is why
    * their frames look resolved on a laptop screen where ours crawl.
+   *
+   * THE CAP IS 2 ON A PHONE (coarse pointer). A 3x phone is ~460 ppi, where a
+   * third pixel per point is past what an eye resolves at arm's length, and it
+   * is 2.25x the fill of 2x through every pass of the half-float composer —
+   * paid in heat and battery on the device that has least of both. The
+   * composer's own multisampling (COMPOSER_MSAA) covers the edges instead.
    */
-  renderer.setPixelRatio(Math.max(1.5, Math.min(window.devicePixelRatio, 3)));
+  renderer.setPixelRatio(Math.max(1.5, Math.min(window.devicePixelRatio, COARSE_POINTER ? 2 : 3)));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   // Khronos PBR-neutral: color-accurate product rendering (ACES pushes
   // saturated skin colors toward orange/teal — wrong for a skin inspector).
@@ -934,6 +950,41 @@ function registerGltfLods(
   }
 }
 
+/**
+ * Anisotropic filtering for every texture a model's own GLB carries.
+ *
+ * GLTFLoader leaves them at 1, and everything else the viewer samples (the
+ * composites, the paint's normal map, the backdrops, the scenes) was already
+ * raised. So a weapon's own normal map, and every vanilla knife, glove and
+ * agent texture, went to a blurred mip wherever the surface turns away — the
+ * sides of a barrel, a scope tube, a knife's spine — exactly the grazing
+ * angles an inspect turns through. The game filters its weapons anisotropically.
+ *
+ * 8, not the device's maximum: past 8 the difference is invisible at the angles
+ * a viewer shows and the sampling cost keeps growing. three clamps it to what
+ * the GPU offers at upload. The textureLod swap (src/textureLod.ts) replaces a
+ * texture's SOURCE in place, so the original inherits this too.
+ */
+const GLTF_ANISOTROPY = 8;
+/** OrbitControls' damping per 60th of a second — renderLoop scales it to the frame. */
+const CONTROLS_DAMPING = 0.08;
+/** The idle throttle: frames of stillness before it starts, and 1 in how many it draws. */
+const QUIET_AFTER = 30;
+const QUIET_EVERY = 4;
+function anisotropicGltf(gltf: Gltf) {
+  for (const scene of gltf.scenes?.length ? gltf.scenes : [gltf.scene]) {
+    scene?.traverse((o) => {
+      const mats = (o as import("three").Mesh).material;
+      for (const m of Array.isArray(mats) ? mats : mats ? [mats] : []) {
+        for (const v of Object.values(m as unknown as Record<string, unknown>)) {
+          const tex = v as import("three").Texture | null;
+          if (tex?.isTexture && tex.anisotropy < GLTF_ANISOTROPY) tex.anisotropy = GLTF_ANISOTROPY;
+        }
+      }
+    });
+  }
+}
+
 const COARSE_POINTER = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
 
 // Parsed-GLTF LRU (the heavy part — geometry + textures). Keyed by model AND
@@ -1048,6 +1099,7 @@ function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promis
         return parse();
       }
       if (json) registerGltfLods(THREE, gltf, json, copies);
+      anisotropicGltf(gltf);
       return gltf;
     };
     return parse();
@@ -1261,6 +1313,244 @@ const UV_DECAL = debugFlag("uvdecal", true);
  *  syncLiveSettings, so this module-level read no longer decides anything past
  *  the first frame — see setBloom for why it could not stay the only read. */
 const BLOOM = debugFlag("bloom", true);
+
+type ComposerParts = {
+  composer: import("three/examples/jsm/postprocessing/EffectComposer.js").EffectComposer;
+  scenePass: import("three/examples/jsm/postprocessing/RenderPass.js").RenderPass;
+  bloom: import("three/examples/jsm/postprocessing/UnrealBloomPass.js").UnrealBloomPass;
+  grade: GradePass;
+};
+/** Composers whose viewer has gone, parked per renderer with their programs
+ *  still compiled — see disposeComposer. Keyed weakly: a lost context's renderer
+ *  takes its spares with it, and their programs died with the context anyway. */
+const composerSpares = new WeakMap<import("three").WebGLRenderer, ComposerParts[]>();
+const composerParts = new WeakMap<object, ComposerParts>();
+/** Two: the focus view and a modal over it are the most this app has live. */
+const COMPOSER_SPARES = 2;
+/** `?composermsaa=N` (0 turns it off) — the scene pass's multisampling. */
+const COMPOSER_MSAA = (() => {
+  try {
+    const q = new URLSearchParams(location.search).get("composermsaa");
+    if (q !== null && Number.isFinite(Number(q))) return Math.max(0, Math.round(Number(q)));
+  } catch {
+    /* no location: the default */
+  }
+  return typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches ? 2 : 4;
+})();
+const msaaTargets = new WeakMap<object, import("three").WebGLRenderTarget>();
+
+/**
+ * ANTIALIASING FOR THE BLOOM PATH — the scene pass draws into its own
+ * multisampled target, and the resolved picture is blitted into the composer.
+ *
+ * Bloom is on by default, and a composer draws the scene into a render target,
+ * where the canvas's `antialias: true` never reaches: every frame anyone saw
+ * was drawn without multisampling. On a 2x display that is native resolution
+ * with nothing on the edges — barrels stair-stepped and highlights crawled as
+ * the weapon turned.
+ *
+ * NOT `samples` on the composer's own target, which is the obvious way and is
+ * wrong here: UnrealBloomPass composites its glow back INTO the buffer it read
+ * the scene from, and three INVALIDATES a multisampled target's samples once it
+ * has resolved them (WebGLTextures.updateMultisampleRenderTarget). On a tile
+ * GPU — every Apple one — that second draw would land on discarded samples and
+ * resolve as the glow over black. A target only the scene ever draws into, and
+ * a framebuffer blit out of it, keeps the composer's buffers single-sampled.
+ */
+function msaaScenePass(
+  THREE: typeof import("three"),
+  renderer: import("three").WebGLRenderer,
+  pass: import("three/examples/jsm/postprocessing/RenderPass.js").RenderPass,
+) {
+  if (!COMPOSER_MSAA) return;
+  const msaa = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: COMPOSER_MSAA });
+  msaaTargets.set(pass, msaa);
+  const draw = pass.render.bind(pass);
+  pass.render = (r, writeBuffer, readBuffer, deltaTime, maskActive) => {
+    if (msaa.width !== readBuffer.width || msaa.height !== readBuffer.height) msaa.setSize(readBuffer.width, readBuffer.height);
+    draw(r, writeBuffer, msaa, deltaTime, maskActive);
+    // The blit needs the destination's storage, which three only creates the
+    // first time a target is bound.
+    renderer.initRenderTarget(readBuffer);
+    renderer.copyTextureToTexture(msaa.texture, readBuffer.texture);
+  };
+  const free = pass.dispose.bind(pass);
+  pass.dispose = () => {
+    msaa.dispose();
+    free();
+  };
+}
+/** A parked composer's multisampled target back to 1x1 — its memory freed. */
+function parkMsaa(pass: object) {
+  msaaTargets.get(pass)?.setSize(1, 1);
+}
+
+/**
+ * THE LAST PASS: the frame from linear light to the screen, the way the game
+ * does it for the scene on show — CS2's own tone curve and colour correction
+ * (viewerEnvironments.ts, CS2_GRADES) — or three's Neutral curve where the
+ * rig has none, exactly as the OutputPass it replaces drew it.
+ *
+ * BACKDROPS KEEP NEUTRAL. A picture scenery is the game's own screenshot and
+ * the CS2 rig's haze was measured off one, both calibrated under Neutral; the
+ * game graded them once already. So the backdrop writes alpha 0 into the
+ * composer's buffer (its shader's uMark), and here that alpha says how much of a
+ * pixel is backdrop: those pixels go through Neutral as before and the frame
+ * is written opaque. The item, its decals, and a 3D scene (which the game
+ * grades like everything else in the map) write alpha 1 and take the grade.
+ * Antialiased edges blend the two by their coverage. Without a backdrop the
+ * canvas is transparent and alpha passes through untouched.
+ *
+ * Dithered by half a level: the blurred backdrops and Ancient's night
+ * gradients band in 8 bits (the game dithers its output too).
+ */
+type GradeSource = () => { grade: Grade | null; mark: boolean };
+type GradePass = { pass: import("three/examples/jsm/postprocessing/Pass.js").Pass; bind: (src: GradeSource) => void };
+const gradeLuts = new Map<Grade, import("three").DataTexture>();
+function gradeLut(THREE: typeof import("three"), grade: Grade): import("three").DataTexture | null {
+  if (!grade.lut) return null;
+  const hit = gradeLuts.get(grade);
+  if (hit) return hit;
+  const rows = (Array.isArray(grade.lut[0]) ? grade.lut : [grade.lut, grade.lut, grade.lut]) as number[][];
+  const data = new Uint8Array(32 * 4);
+  for (let i = 0; i < 32; i++) {
+    for (let c = 0; c < 3; c++) data[i * 4 + c] = rows[c][i];
+    data[i * 4 + 3] = 255;
+  }
+  const t = new THREE.DataTexture(data, 32, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearFilter;
+  t.generateMipmaps = false;
+  t.needsUpdate = true;
+  gradeLuts.set(grade, t);
+  return t;
+}
+/** H(x), the game's filmic curve, on the CPU — for its white point's value. */
+function gradeCurve(g: Grade, x: number): number {
+  const [A, B, C, D, E, F] = g.curve;
+  return (x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F) - E / F;
+}
+function createGradePass(three: Pick<ThreeBundle, "THREE" | "Pass" | "FullScreenQuad">): GradePass {
+  const { THREE, Pass, FullScreenQuad } = three;
+  const uniforms = {
+    tDiffuse: { value: null as import("three").Texture | null },
+    uExposure: { value: 1 },
+    uGrade: { value: 0 },
+    uGain: { value: 1 },
+    uCurve0: { value: new THREE.Vector4() },
+    uCurve1: { value: new THREE.Vector4() },
+    tLut: { value: null as import("three").Texture | null },
+    uLut: { value: 0 },
+    uMark: { value: 0 },
+  };
+  const material = new THREE.ShaderMaterial({
+    name: "CS2GradeShader",
+    uniforms,
+    depthTest: false,
+    depthWrite: false,
+    // Self-contained: three prepends its own tone-mapping functions to a
+    // ShaderMaterial only when it would tone map (to the screen, this flag on),
+    // so neither including them nor relying on them is safe. Ours are below.
+    toneMapped: false,
+    vertexShader: "varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
+    fragmentShader: /* glsl */ `
+      uniform sampler2D tDiffuse;
+      uniform float uExposure;
+      uniform float uGrade;
+      uniform float uGain;
+      uniform vec4 uCurve0;
+      uniform vec4 uCurve1;
+      uniform sampler2D tLut;
+      uniform float uLut;
+      uniform float uMark;
+      varying vec2 vUv;
+      vec3 encode(vec3 c) {
+        c = clamp(c, 0.0, 1.0);
+        return mix(pow(c, vec3(0.41666)) * 1.055 - vec3(0.055), c * 12.92, vec3(lessThanEqual(c, vec3(0.0031308))));
+      }
+      // three's NeutralToneMapping (Khronos PBR Neutral), as OutputPass ran it.
+      vec3 neutralCurve(vec3 color) {
+        const float startCompression = 0.8 - 0.04;
+        const float desaturation = 0.15;
+        color *= uExposure;
+        float x = min(color.r, min(color.g, color.b));
+        float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+        color -= offset;
+        float peak = max(color.r, max(color.g, color.b));
+        if (peak < startCompression) return color;
+        float d = 1. - startCompression;
+        float newPeak = 1. - d * d / (peak + d - startCompression);
+        color *= newPeak / peak;
+        float g = 1. - 1. / (desaturation * (peak - newPeak) + 1.);
+        return mix(color, vec3(newPeak), g);
+      }
+      // Exposure, x2.8, the white-point clamp, H(x)/H(white): post_processing's
+      // TonemapColor. uCurve0 = A B C D, uCurve1 = E F white 1/H(white).
+      vec3 cs2Curve(vec3 x) {
+        x = min(max(x, 0.0) * (uGain * uExposure), vec3(uCurve1.z));
+        vec3 n = x * (uCurve0.x * x + uCurve0.z * uCurve0.y) + uCurve1.x * uCurve0.w;
+        vec3 d = x * (uCurve0.x * x + uCurve0.y) + uCurve1.y * uCurve0.w;
+        return (n / d - uCurve1.x / uCurve1.y) * uCurve1.w;
+      }
+      void main() {
+        vec4 texel = texture2D(tDiffuse, vUv);
+        vec3 neutral = encode(neutralCurve(texel.rgb));
+        vec3 graded = neutral;
+        if (uGrade > 0.5) {
+          graded = encode(cs2Curve(texel.rgb));
+          if (uLut > 0.5) {
+            // ApplyColorCorrection's range: texel centres of a 32-entry table.
+            vec3 u = graded * (31.0 / 32.0) + 0.5 / 32.0;
+            graded = vec3(texture2D(tLut, vec2(u.r, 0.5)).r, texture2D(tLut, vec2(u.g, 0.5)).g, texture2D(tLut, vec2(u.b, 0.5)).b);
+          }
+        }
+        float item = uMark > 0.5 ? smoothstep(0.0, 0.5, texel.a) : 1.0;
+        vec3 c = mix(neutral, graded, item);
+        float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+        if (uMark > 0.5) {
+          gl_FragColor = vec4(c + noise / 255.0, 1.0);
+        } else {
+          // A transparent canvas: nothing may be added where nothing was drawn
+          // (a LUT's lifted black, the dither) — the page shows through there.
+          c = texel.a > 0.0 ? c + noise * texel.a / 255.0 : texel.rgb;
+          gl_FragColor = vec4(c, texel.a);
+        }
+      }`,
+  });
+  const quad = new FullScreenQuad(material);
+  let source: GradeSource = () => ({ grade: null, mark: false });
+  const pass = new Pass();
+  pass.render = (renderer, writeBuffer, readBuffer) => {
+    const { grade, mark } = source();
+    uniforms.tDiffuse.value = readBuffer.texture;
+    uniforms.uExposure.value = renderer.toneMappingExposure;
+    uniforms.uMark.value = mark ? 1 : 0;
+    uniforms.uGrade.value = grade ? 1 : 0;
+    if (grade) {
+      const [A, B, C, D, E, F] = grade.curve;
+      const white = Math.pow(2, grade.whiteStops);
+      uniforms.uGain.value = grade.gain * Math.pow(2, grade.bias) * 2.8;
+      uniforms.uCurve0.value.set(A, B, C, D);
+      uniforms.uCurve1.value.set(E, F, white, 1 / gradeCurve(grade, white));
+      const lut = gradeLut(THREE, grade);
+      uniforms.tLut.value = lut;
+      uniforms.uLut.value = lut ? 1 : 0;
+    }
+    if (pass.renderToScreen) {
+      renderer.setRenderTarget(null);
+      quad.render(renderer);
+    } else {
+      renderer.setRenderTarget(writeBuffer);
+      if (pass.clear) renderer.clear(renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil);
+      quad.render(renderer);
+    }
+  };
+  pass.dispose = () => {
+    material.dispose();
+    quad.dispose();
+  };
+  return { pass, bind: (src) => (source = src) };
+}
 
 /**
  * Force a specific clip by name — `?inspectclip=some_clip`.
@@ -1810,6 +2100,9 @@ function loadStickerTexture(url: string) {
           tex = new THREE.CanvasTexture(square);
         }
         tex.colorSpace = THREE.SRGBColorSpace;
+        // A sticker sits on a curved receiver and is read at an angle half the
+        // turn: without this its lettering smears into the next mip.
+        tex.anisotropy = GLTF_ANISOTROPY;
         // Rides the texture so the stickerReady sync path (a drag rebuild
         // never re-awaits the loader) keeps the expansion flag with the map.
         tex.userData.stkRealStickerArt = realStickerArt;
@@ -4284,7 +4577,7 @@ async function buildViewer(
   // it arrives alongside three and the GLB instead of after them.
   if (rigUsesStudioEnv(mountRig(opts))) void loadStudioHdr();
   const { THREE, GLTFLoader, OrbitControls, DecalGeometry, RoomEnvironment, cloneSkeleton,
-    EffectComposer, RenderPass, UnrealBloomPass, OutputPass } = await loadThree();
+    EffectComposer, RenderPass, UnrealBloomPass, Pass, FullScreenQuad } = await loadThree();
   mt.mark("three");
   throwIfAborted(signal);
   // Set by the paint build below when a texture the skin names wasn't on the
@@ -4482,6 +4775,12 @@ async function buildViewer(
     scene.environment = envTex = await getStudioEnv(THREE, RoomEnvironment, gl);
   }
   let exposureNow = rig.exposure ?? BASE_EXPOSURE;
+  /** The game's own grade for this rig (CS2_GRADES), and whether the user
+   *  wants it ("Game colour grading") — read by the composer's last pass. A
+   *  card bake never grades: it draws straight to the canvas under Neutral. */
+  let gradeNow: Grade | null = rig.grade ? CS2_GRADES[rig.grade] : null;
+  let gradeWanted = !opts?.still && debugFlag("cs2grade", true);
+  const gradeState: GradeSource = () => ({ grade: gradeWanted ? gradeNow : null, mark: !!backdrop?.visible });
   scene.environmentIntensity = L.env;
   // Theirs too: the HDRI is a real place, so which way it faces decides where the
   // sun and the bright sky sit in every reflection. 3.8 rad is what csgoskins use.
@@ -6000,7 +6299,7 @@ async function buildViewer(
   };
   mounted.undo.push(disposeControls);
   controls.enableDamping = true;
-  controls.dampingFactor = 0.08;
+  controls.dampingFactor = CONTROLS_DAMPING;
   // autoRotate is NOT set here: it depends on whether this model turned out to
   // have an inspect clip, which is not known until the animator is built near
   // the render loop. syncIdleSpin() owns it, and is called from there and from
@@ -14872,6 +15171,8 @@ async function buildViewer(
             uPlate: { value: 0 },
             /** The plate's own aspect, for the cover fit. */
             uPlateAspect: { value: 16 / 9 },
+            /** 1 = write alpha 0: the grade pass's mark for "backdrop" (drawFrame). */
+            uMark: { value: 0 },
           },
           vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 1.0, 1.0); }",
           fragmentShader: `
@@ -14883,6 +15184,7 @@ async function buildViewer(
             uniform float uBlur;
             uniform float uPlate;
             uniform float uPlateAspect;
+            uniform float uMark;
             #define PI 3.14159265359
             void main() {
               // A ray through this pixel, as a perspective camera would have
@@ -14910,6 +15212,7 @@ async function buildViewer(
               // in material ends with.
               #include <tonemapping_fragment>
               #include <colorspace_fragment>
+              gl_FragColor.a = 1.0 - uMark;
             }`,
         }),
       );
@@ -15300,6 +15603,7 @@ async function buildViewer(
     spot.intensity = lit.spot;
     colourLamps(next);
     exposureNow = next.exposure ?? BASE_EXPOSURE;
+    gradeNow = next.grade ? CS2_GRADES[next.grade] : null;
     // BOTH the live rotation and the rest pose the motion restores to. Writing
     // only the first would hold for one frame and then be undone by the next
     // clearInspect, which is the animated viewer quietly reverting to the old
@@ -15793,13 +16097,27 @@ async function buildViewer(
     // highlight becomes the same white, the 0.06 threshold catches most of the
     // frame, and the additive composite washes the whole render out. With HDR the
     // threshold separates real highlights from lit surfaces again.
+    //
+    // A parked composer from a viewer that has gone (see disposeComposer) is
+    // taken over rather than built: its bloom and output programs are still
+    // compiled, so the first frame of the next open does not pay for them.
+    const spare = composerSpares.get(renderer)?.pop();
+    if (spare) {
+      spare.scenePass.scene = scene;
+      spare.scenePass.camera = activeCamera();
+      spare.grade.bind(gradeState);
+      bloomPass = spare.bloom;
+      return spare.composer;
+    }
     const rt = new THREE.WebGLRenderTarget(cssW, cssH, { type: THREE.HalfFloatType });
     const c = new EffectComposer(renderer, rt);
     // activeCamera(), not `camera`: first person renders through a perspective
     // camera and the composer is built lazily, so a viewer that turns bloom on
     // while in first person would otherwise bake the ORTHOGRAPHIC view into the
     // pass and draw the item view with the arms nowhere in it.
-    c.addPass(new RenderPass(scene, activeCamera()));
+    const scenePass = new RenderPass(scene, activeCamera());
+    msaaScenePass(THREE, renderer, scenePass);
+    c.addPass(scenePass);
     // THEIR NUMBERS DO NOT TRANSFER, and it is worth knowing why before reaching
     // for them again. csgoskins use strength 1.2 / radius 1 / threshold 0.06, and
     // 0.06 washes our render to white: three forces NoToneMapping when rendering
@@ -15827,9 +16145,18 @@ async function buildViewer(
     cm.transparent = true;
     cm.needsUpdate = true;
     c.addPass(bloom);
-    c.addPass(new OutputPass());
+    // In OutputPass's place: tone mapping and the sRGB encode, with the game's
+    // own grade where the rig has one — see createGradePass.
+    const grade = createGradePass({ THREE, Pass, FullScreenQuad });
+    grade.bind(gradeState);
+    c.addPass(grade.pass);
+    composerParts.set(c, { composer: c, scenePass, bloom, grade });
     return c;
   };
+  /** The size the composer was last given — setSize is not free (UnrealBloomPass
+   *  allocates and resizes thirteen targets' worth of bookkeeping every call),
+   *  and the pane changes size a handful of times a session, not every frame. */
+  let composerSized: { c: unknown; w: number; h: number } | null = null;
   /**
    * THE PASSES TOO. EffectComposer.dispose() frees its own two targets and its
    * copy pass and nothing else: the passes that were added to it are left to
@@ -15840,10 +16167,29 @@ async function buildViewer(
    */
   const disposeComposer = () => {
     if (!composer) return;
-    for (const pass of composer.passes) pass.dispose();
-    composer.dispose();
+    // PARKED, NOT FREED, while there is room: the targets go back to 1x1 (which
+    // frees their GPU memory — a pass's targets are reallocated at the next
+    // setSize), the scene is let go, and the compiled programs stay. Freeing
+    // the materials released them, so every open recompiled the bloom chain and
+    // the output pass inside its first frame (after the warm-up compile, which
+    // never sees a lazily built composer).
+    const parts = composerParts.get(composer);
+    const spares = composerSpares.get(renderer) ?? [];
+    if (parts && spares.length < COMPOSER_SPARES) {
+      // Let go of this viewer's scene graph: a parked pass must not keep it alive.
+      parts.scenePass.scene = null as unknown as import("three").Scene;
+      parts.scenePass.camera = null as unknown as import("three").Camera;
+      composer.setSize(1, 1);
+      parkMsaa(parts.scenePass);
+      spares.push(parts);
+      composerSpares.set(renderer, spares);
+    } else {
+      for (const pass of composer.passes) pass.dispose();
+      composer.dispose();
+    }
     composer = null;
     bloomPass = null;
+    composerSized = null;
   };
   /**
    * Whether this viewer composites, resolved ONCE and then only by setBloom.
@@ -15873,7 +16219,8 @@ async function buildViewer(
   function setBloom(on: boolean) {
     if (opts?.still || opts?.bloom !== undefined || on === bloomOn) return;
     bloomOn = on;
-    if (on) return;
+    // The composer stays while it still grades — the bloom pass just stops.
+    if (on || gradeWanted) return;
     disposeComposer();
   }
   /**
@@ -16102,8 +16449,15 @@ async function buildViewer(
     renderer.toneMappingExposure = exposureNow;
     // Only the pane's shape. The backdrop's DIRECTION is deliberately fixed —
     // see setBackdrop.
+    // Through the composer whenever it blooms or grades (and so is
+    // multisampled — see msaaScenePass); straight to the canvas otherwise.
+    const composited = bloomOn || gradeWanted;
     if (backdrop?.visible) {
-      (backdrop.material as import("three").ShaderMaterial).uniforms.uAspect.value = cssW / Math.max(1, cssH);
+      const u = (backdrop.material as import("three").ShaderMaterial).uniforms;
+      u.uAspect.value = cssW / Math.max(1, cssH);
+      // Alpha 0 marks the backdrop's pixels for the grade pass — never on the
+      // canvas itself, where it would be a hole in the page.
+      u.uMark.value = composited ? 1 : 0;
     }
     // Letterbox first person. SCISSOR as well as viewport: without it the bars
     // keep whatever the last frame drew there, which reads as the model
@@ -16121,16 +16475,20 @@ async function buildViewer(
     } else {
       renderer.setScissorTest(false);
     }
-    if (bloomOn) {
+    if (composited) {
       const c = (composer ??= buildComposer());
       if (bloomPass) {
+        bloomPass.enabled = bloomOn;
         // Live, so the HUD sliders move the picture as they are dragged.
         const p = bloomParams();
         bloomPass.strength = p.strength;
         bloomPass.radius = p.radius;
         bloomPass.threshold = p.threshold;
       }
-      c.setSize(cssW, cssH);
+      if (composerSized?.c !== c || composerSized.w !== cssW || composerSized.h !== cssH) {
+        c.setSize(cssW, cssH);
+        composerSized = { c, w: cssW, h: cssH };
+      }
       c.render();
     } else {
       renderer.render(scene, activeCamera());
@@ -16190,6 +16548,10 @@ async function buildViewer(
     sceneBlur = debugNumber("sceneblur", 1);
     setInspectMotion(debugFlag("inspectanim", true));
     setBloom(debugFlag("bloom", true));
+    if (!opts?.still) {
+      gradeWanted = debugFlag("cs2grade", true);
+      if (!gradeWanted && !bloomOn) disposeComposer();
+    }
     // Numbers joined this gate for the first-person dials. Bloom's three read
     // themselves every frame inside drawFrame instead, which predates the gate
     // and is left alone — they are only read when bloom is actually on.
@@ -16209,14 +16571,74 @@ async function buildViewer(
    * everything and costs nothing while it is stopped.
    */
   let suspended = false;
+  /** When renderLoop last stepped the controls — their time step. */
+  let lastControlsAt = 0;
+  /** Frames in a row with nothing moving — see the throttle in renderLoop. */
+  let quietFrames = 0;
+  /** Everything that moves by the clock rather than by the camera. Errs towards
+   *  "moving": a viewer with any of these draws every frame, as it always did. */
+  const quietNow = () =>
+    !controls.autoRotate &&
+    !camFlight &&
+    !inspectPlaying &&
+    !weather?.active &&
+    !liveMixer &&
+    !weaponMixer &&
+    !arms &&
+    !flash &&
+    !fpvCamera &&
+    !charm &&
+    kind !== "charm" &&
+    kind !== "agent" &&
+    !decalFade.size &&
+    !charmFadeAt &&
+    !petAdjustTargets.size;
+  {
+    const wake = () => {
+      quietFrames = 0;
+    };
+    for (const type of ["pointermove", "pointerdown", "wheel", "keydown"] as const) {
+      container.addEventListener(type, wake, { passive: true, capture: true, signal: hostListeners.signal });
+    }
+  }
   const renderLoop = () => {
     if (disposed || suspended) return;
+    let moved = true;
     const t0 = perfHud ? performance.now() : 0;
     // Before anything reads the rig or the clip this frame — a preset applied
     // between applyInspect and clearInspect would be reverted by the latter.
     syncLiveSettings();
     stepCamFlight();
-    controls.update();
+    // BY THE CLOCK, NOT BY THE FRAME. Called bare, OrbitControls turns the
+    // idle spin a fixed angle per call and decays the drag's inertia a fixed
+    // share per call — so on a 120 or 144 Hz display (Chrome runs rAF at the
+    // panel's rate; Safari holds 60) the turntable went round 2-2.4x faster and
+    // a flick died 2-2.4x sooner than on 60. Damping as a per-second rate: the
+    // 0.08 it was tuned at, per 60th of a second. The step is capped so a
+    // frame after a stall (a tab switch, a long task) cannot jump the turn.
+    {
+      const now = performance.now();
+      const dt = Math.min(0.1, Math.max(0, (now - (lastControlsAt || now)) / 1000));
+      lastControlsAt = now;
+      controls.dampingFactor = 1 - Math.pow(1 - CONTROLS_DAMPING, dt * 60);
+      moved = controls.update(dt);
+    }
+    // A STILL PICTURE IS NOT REDRAWN 60-144 TIMES A SECOND. Nothing moving —
+    // no spin, no drag or inertia, no clip, rain, charm, pet, arms, flight or
+    // fade — for half a second, and only every QUIET_EVERY-th frame is drawn:
+    // the idle spin's six-second wait after every open and every drag, and the
+    // whole of an editing session, used to cost the full scene, bloom chain and
+    // blit on every refresh for a picture that did not change. The frames that
+    // still draw are the backstop for a change nothing announces (a composite
+    // or a full-size texture landing, a setter): at most ~4 frames late. Any
+    // pointer, wheel or key over the viewer wakes it at once, and any camera
+    // move is seen by controls.update() above.
+    if (firstFrameDone && !moved && quietNow()) {
+      if (++quietFrames > QUIET_AFTER && quietFrames % QUIET_EVERY !== 0) {
+        raf = requestAnimationFrame(renderLoop);
+        return;
+      }
+    } else quietFrames = 0;
     // The arms, if there are any. BEFORE stepInspect and the charm: the weapon
     // is parented to a hand bone in this mode, so its world transform for this
     // frame is not settled until the clip has been advanced — and the charm

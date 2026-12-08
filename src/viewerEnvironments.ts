@@ -79,6 +79,14 @@ export interface ViewerEnvironment {
   /** Tone-mapping exposure. Absent = the renderer's calibrated 0.75. */
   exposure?: number;
   /**
+   * CS2's OWN COLOUR GRADING for this scene (CS2_GRADES): the map's tone
+   * curve and colour correction, applied to the item — and to a 3D scene —
+   * in place of three's Neutral curve. Absent (the studio rigs) = Neutral.
+   * A live-viewer setting only ("Game colour grading"); card bakes keep
+   * Neutral, so a grid never mixes the two.
+   */
+  grade?: GradeKey;
+  /**
    * Lamp colours, 0xRRGGBB. Absent = the csgoskins-calibrated set: a peach key,
    * a cool rim and a pink overhead spot (see the rig in viewer3d.ts).
    */
@@ -251,11 +259,97 @@ export const BAKE_ENVIRONMENT = "studio";
  */
 export const DEFAULT_ENVIRONMENT = "cs2-italy";
 
+/**
+ * CS2's POST-PROCESSING, per scene — the last step between the game's linear
+ * light and the screen, read out of the game's own files.
+ *
+ * The inventory inspect is drawn in the main menu's vanity map
+ * (panorama/scripts/inspect.vts loads `<ui_inspect_bkgnd_map>_vanity` into a
+ * MapItemPreviewPanel), so the item is graded by that map's master
+ * post_processing_volume. Its .vpost is three layers, in this order (as
+ * ValveResourceFormat's renderer runs them, post_processing.frag.slang):
+ *
+ *   1. exposure × 2^bias, then × 2.8, clamped at the white point (2^whiteStops);
+ *   2. the "Uncharted" filmic curve, H(x) = (x(Ax + CB) + DE) / (x(Ax + B) + DF) − E/F,
+ *      over H(white) — `curve` is [A shoulder, B linear strength, C linear
+ *      angle, D toe strength, E toe numerator, F toe denominator];
+ *   3. sRGB encode, then a 32³ colour-correction LUT on the encoded value.
+ *
+ * THE LUTS ARE PER-CHANNEL CURVES. Measured over all 32³ entries: Italy's is
+ * exactly one curve applied to R, G and B alike; Ancient's is within 0.9 of
+ * a level on average (5 at worst); Cobblestone's within 1 (its three curves
+ * differ — a faint cool tint). So `lut` is the cube's grey diagonal: 32 values
+ * (one curve for all three channels) or three rows of 32 — a hundred numbers
+ * instead of a 96 kB cube, and the shader reads a 32-texel strip.
+ *
+ * `gain` IS OURS, NOT THE GAME'S. The rigs' lamps are not in the game's light
+ * units, and every exposure in this file was dialled in under three's Neutral
+ * curve against in-game screenshots. `gain` scales the viewer's exposure so
+ * mid-grey (18%) lands where Neutral put it — a weighted least-squares fit
+ * around mid-grey, sRGB levels — so those calibrations hold and only the
+ * curve's SHAPE changes: darks the game keeps (Neutral's toe crushes them —
+ * 0.03 linear reads 33-43 in the game, 17 under Neutral), and the highlights'
+ * roll-off (Italy: 0.7 → 189 against 212; the inspect curve clips instead).
+ */
+export type GradeKey = "inspect" | "italy" | "ancient" | "cobble";
+export interface Grade {
+  curve: [number, number, number, number, number, number];
+  whiteStops: number;
+  bias: number;
+  gain: number;
+  /** 32 sRGB levels for all three channels, or one row of 32 per channel; null = identity. */
+  lut: number[] | [number[], number[], number[]] | null;
+}
+export const CS2_GRADES: Record<GradeKey, Grade> = {
+  /** lighting/postprocessing/inpsect_weapon.vpost (sic) and basepostprocess.vpost: near-linear, a hard clip at the white point; identity LUT. */
+  inspect: {
+    curve: [0, 0.001, 0.001, 1, 1, 1],
+    whiteStops: 1.5,
+    bias: 0,
+    gain: 0.8247,
+    lut: null,
+  },
+  /** lighting/postprocessing/cs_italy_s2_prefab/cs_italy_vanity_postprocess.vpost — cs_italy_vanity's master volume (auto exposure 0.85-1.2). */
+  italy: {
+    curve: [0.15, 0.5, 0.1, 0.2, 0.02, 0.3],
+    whiteStops: 4,
+    bias: 0,
+    gain: 0.8566,
+    lut: [0, 0, 0, 1, 16, 29, 40, 52, 63, 73, 84, 94, 104, 114, 124, 134, 143, 153, 162, 172, 181, 190, 199, 208, 217, 226, 235, 244, 253, 255, 255, 255],
+  },
+  /** lighting/postprocessing/de_ancient_prefab/de_ancient_vanity_postprocess_v2.vpost — de_ancient(_night)_vanity's master volume (exposure 1.0). */
+  ancient: {
+    curve: [0.15, 0.5, 0.1, 0.2, 0.02, 0.3],
+    whiteStops: 4,
+    bias: 0,
+    gain: 1.1173,
+    lut: [
+      [0, 0, 7, 14, 22, 29, 37, 45, 54, 62, 70, 79, 88, 97, 106, 115, 125, 134, 144, 153, 162, 172, 181, 190, 199, 208, 217, 225, 234, 243, 251, 255],
+      [0, 0, 7, 14, 22, 30, 37, 45, 54, 62, 70, 79, 88, 97, 106, 115, 125, 134, 144, 153, 162, 172, 181, 190, 199, 208, 217, 225, 234, 243, 251, 255],
+      [0, 0, 7, 14, 22, 30, 37, 45, 54, 62, 70, 79, 88, 97, 106, 115, 125, 134, 144, 153, 162, 172, 181, 190, 199, 208, 217, 225, 234, 243, 251, 255],
+    ],
+  },
+  /** lighting/postprocessing/de_cbble_prefab.vpost — de_cbble's own (no Cobblestone vanity map yet); exposure bias -0.4288. */
+  cobble: {
+    curve: [0.3136, 0.4364, 0.0765, 0.4165, 0, 0.3704],
+    whiteStops: 4.100305,
+    bias: -0.4288,
+    gain: 1.0253,
+    lut: [
+      [3, 12, 20, 29, 37, 46, 54, 62, 70, 78, 86, 94, 101, 109, 116, 124, 131, 138, 145, 153, 160, 168, 175, 182, 190, 198, 206, 214, 222, 230, 239, 249],
+      [3, 11, 19, 28, 36, 44, 52, 60, 67, 75, 83, 90, 97, 105, 112, 119, 126, 133, 140, 147, 154, 161, 168, 175, 182, 190, 197, 205, 212, 220, 227, 236],
+      [3, 12, 21, 30, 38, 47, 55, 64, 72, 80, 88, 96, 104, 112, 119, 127, 134, 142, 149, 157, 165, 172, 180, 188, 196, 204, 212, 220, 229, 238, 249, 255],
+    ],
+  },
+};
+
 /** The CS2 rig's lamps, exposure and colours — shared by its scene variants. */
 const CS2_LIGHT = {
   lighting: { env: 2.1, key: 0.8, rim: 0.35, ambient: 0.28, spot: 0.35 },
   envRotation: 0,
   exposure: 1.25,
+  // The inspect's own post (inpsect_weapon.vpost): near-linear, hard clip.
+  grade: "inspect" as GradeKey,
   colors: { key: 0xfff5ec, rim: 0xe8eeff, spot: 0xffffff },
 };
 
@@ -276,7 +370,7 @@ const CS2_LIGHT = {
  * and stands behind it until the scene is up, and is what the pane shows
  * before the canvas paints.
  */
-type SceneTuneOpts = Partial<Pick<ViewerEnvironment, "exposure" | "colors" | "weather">> & {
+type SceneTuneOpts = Partial<Pick<ViewerEnvironment, "exposure" | "colors" | "weather" | "grade">> & {
   lighting?: Partial<ViewerEnvironment["lighting"]>;
   /** The photograph's mip blur (ViewerEnvironment.backdrop.blur); 0.8 when unset. */
   blur?: number;
@@ -295,6 +389,7 @@ function cs2Scene(
     ...CS2_LIGHT,
     lighting: { ...CS2_LIGHT.lighting, ...tune.lighting },
     exposure: tune.exposure ?? CS2_LIGHT.exposure,
+    grade: tune.grade ?? CS2_LIGHT.grade,
     colors: { ...CS2_LIGHT.colors, ...tune.colors },
     ...(image ? { backdrop: { image: bundled(image), blur: tune.blur ?? 0.8 } } : { daylight: tune.haze ?? true }),
     ...(tune.vanity ? { vanity: tune.vanity } : {}),
@@ -331,6 +426,7 @@ export const ANCIENT_NIGHT_VIEW: SceneView = { yaw: 84.5, pitch: -5.7, dist: 1, 
 const PLATE_BLUR = 0.35;
 
 const ANCIENT_NIGHT_LIGHT = {
+  grade: "ancient" as GradeKey,
   // Lifted for the game's own night screenshot (darker than the render it
   // replaced, and the reflections are built from it): the skin still reads,
   // the scene stays night.
@@ -343,6 +439,7 @@ const ANCIENT_NIGHT_LIGHT = {
  *  street to the corner house. */
 export const ITALY_VIEW: SceneView = { yaw: -1.8, pitch: -8.9, dist: 0.3, lift: 0 };
 const ITALY_LIGHT = {
+  grade: "italy" as GradeKey,
   lighting: { env: 2.7, key: 1.0, ambient: 0.34 },
   exposure: 1.4,
   colors: { key: 0xffe9d6 },
@@ -350,6 +447,7 @@ const ITALY_LIGHT = {
 /** Cobblestone's winter dusk (its screenshot): a low sun warming the stone
  *  pink, the snow and the shade under a pale blue sky — a warm key, a cool rim. */
 const COBBLESTONE_LIGHT = {
+  grade: "cobble" as GradeKey,
   lighting: { env: 2.2, ambient: 0.3 },
   exposure: 1.25,
   colors: { key: 0xffe8df, rim: 0xd6e2ff, spot: 0xfff2ee },
@@ -407,7 +505,7 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     "A shaded archway and stairs — soft indirect light, green plaster and warm stone.",
     italyAlley,
     // Shade: softer than the street — less sun, more bounce.
-    { lighting: { env: 2.5, key: 0.6, ambient: 0.32 }, exposure: 1.35 },
+    { lighting: { env: 2.5, key: 0.6, ambient: 0.32 }, exposure: 1.35, grade: "italy" },
   ),
   {
     key: "studio",
