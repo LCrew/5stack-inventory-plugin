@@ -108,7 +108,7 @@ case "${1:-install}" in
     #   sudo VANITY_REUSE_EXPORT=1 ./scripts/dev-backend.sh step vanity-scenes
     # re-cuts the scenes from the export already on the mount.
     pass=(ONLY_STEPS="$steps")
-    for v in VANITY_REUSE_EXPORT VANITY_MAPS VANITY_KEEP_OTHERS VANITY_SOURCES SCENE_MAX_CUT_MB SCENE_CASE_ONLY; do
+    for v in VANITY_REUSE_EXPORT VANITY_MAPS VANITY_KEEP_OTHERS VANITY_SOURCES SCENE_MAX_CUT_MB SCENE_CASE_ONLY SCENE_SPOT; do
       if [[ -n "${!v:-}" ]]; then
         pass+=("$v=${!v}")
         say "  passing $v=${!v}"

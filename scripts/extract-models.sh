@@ -1997,7 +1997,7 @@ CLI="$CLI" CS2_DIR="$CS2_DIR" VPK="$VPK" DEST="$DEST" SCENE_RAW="$WORK/raw_scene
 # VANITY_SOURCES=0 skips all three. VANITY_REUSE_EXPORT=1 keeps the world GLB
 # and entity lumps already on the mount (the slow, memory-hungry part) and
 # only re-does the sources and the cuts — what a change to scene-lite needs.
-import collections, fnmatch, glob, json, os, re, shutil, struct, subprocess, threading, time
+import collections, fnmatch, glob, json, math, os, re, shutil, struct, subprocess, threading, time
 
 CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SCENE_RAW"))
 PAK = os.environ.get("VPK") or os.path.join(CS2_DIR, "game", "csgo", "pak01_dir.vpk")
@@ -2292,6 +2292,92 @@ def scene_sources(name, vpk, paths, raw, entity_text, glb):
     info["decodedLight"] = light or None
     return (extra_dir if os.path.isdir(extra_dir) else None, light_dir if light else None, info)
 
+def parse_ents(text):
+    """Entities from a lump as the CLI writes it: KV3 `values = { ... }`
+    blocks, or the `====N====` key/value form."""
+    out = []
+    def val(v):
+        v = v.strip()
+        if v.startswith("["):
+            try:
+                return [float(x) for x in v.strip("[]").split(",")]
+            except ValueError:
+                return v
+        m = re.match(r'^(?:resource_name:)?"(.*)"$', v)
+        return m.group(1) if m else v
+    if re.search(r"values\s*=\s*\{", text):
+        for m in re.finditer(r"values\s*=\s*\{([^{}]*)\}", text):
+            e = {}
+            for line in m.group(1).split("\n"):
+                kv = re.match(r"^\s*([A-Za-z0-9_.:]+)\s*=\s*(.*?)\s*$", line)
+                if kv:
+                    e[kv.group(1)] = val(kv.group(2))
+            out.append(e)
+    else:
+        for block in re.split(r"====\d+====", text):
+            e = {}
+            for line in block.split("\n"):
+                kv = re.match(r"^\s*([A-Za-z0-9_.:]+)\s+(.*?)\s*$", line)
+                if kv:
+                    e[kv.group(1)] = val(kv.group(2))
+            if e.get("classname"):
+                out.append(e)
+    return out
+
+SYNTH_SPOT_LUMP = "synthetic/inspect_spot.vents"
+# Which screenshot camera a map's slot is made from: the one CS2 shot the
+# map's play-menu picture from (de_cbble: `[PR#]screenshot`, the snowy
+# courtyard of panorama/images/map_icons/screenshots/1080p/de_cbble.png).
+SYNTH_SPOT_DEFAULTS = {"de_cbble": "screenshot"}
+
+def synth_spot(name, texts):
+    """An inspect slot for a map that has none: `[PR#]item` and a level, 35°
+    `[PR#]cam_default` behind it, looking the way one of the map's own
+    screenshot cameras (`point_camera` `[PR#]screenshot*`) looks. Which one:
+    SCENE_SPOT (`de_cbble=screenshot_3`, optionally `/<lift>` in inches, `+`
+    up), else SYNTH_SPOT_DEFAULTS, else the most level. The item stands 48
+    inches (1.2 m, an inspect camera's distance) in front of the camera, at
+    its height plus the lift, side-on as every vanity slot's item is. None
+    for a map with a slot of its own."""
+    ents = [e for t in texts.values() for e in parse_ents(t)]
+    if any(e.get("classname") == "csgo_item_previewmodel" for e in ents):
+        return None
+    cams = [e for e in ents if e.get("classname") in ("point_camera", "point_camera_vertical_fov")
+            and isinstance(e.get("origin"), list) and len(e["origin"]) == 3
+            and isinstance(e.get("angles"), list) and len(e["angles"]) == 3
+            and str(e.get("targetname", "")).startswith("[PR#]screenshot")]
+    if not cams:
+        print(f"!!   {name}: no inspect slot and no screenshot camera to make one from")
+        return None
+    spec = dict(kv.split("=", 1) for kv in os.environ.get("SCENE_SPOT", "").split(",") if "=" in kv).get(name) \
+        or SYNTH_SPOT_DEFAULTS.get(name, "")
+    want, _, lift = spec.partition("/")
+    try:
+        lift = float(lift or 0)
+    except ValueError:
+        lift = 0.0
+    pick = next((c for c in cams if want and c["targetname"] == f"[PR#]{want}"), None) \
+        or min(cams, key=lambda c: abs(c["angles"][0]))
+    ox, oy, oz = pick["origin"]
+    oz += lift
+    yaw = pick["angles"][1]
+    fx, fy = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    ix, iy = ox + fx * 48, oy + fy * 48
+    print(f"---   {name}: no inspect slot; made one from {pick['targetname']} at ({ox:.0f}, {oy:.0f}, {oz:.0f}), yaw {yaw:.1f}")
+    return (
+        "====900001====\n"
+        "classname csgo_item_previewmodel\n"
+        'targetname "[PR#]item"\n'
+        f"origin [ {ix:.3f}, {iy:.3f}, {oz:.3f} ]\n"
+        f"angles [ 0.0, {(yaw + 90) % 360:.3f}, 0.0 ]\n"
+        "====900002====\n"
+        "classname point_camera_vertical_fov\n"
+        'targetname "[PR#]cam_default"\n'
+        f"origin [ {ox:.3f}, {oy:.3f}, {oz:.3f} ]\n"
+        f"angles [ 0.0, {yaw:.3f}, 0.0 ]\n"
+        "VerticalFOV 35.0\n"
+    )
+
 for name in MAPS:
     report = {"map": name, "trial": True, "memAvailableMB": mem_available_mb()}
     try:
@@ -2420,6 +2506,20 @@ for name in MAPS:
     # a map that has the case spot (warehouse_vanity: `[PR#]item6`, cameras
     # cam_case*) -> <map>.case.view.glb. Each keeps only the room round its
     # spot and what its cameras see; the textures are shared (scenes/<map>/).
+    # A PLAYABLE MAP HAS NO INSPECT SLOT (LCrew fork): Cobblestone ships no
+    # vanity scene, so its cut is made from de_cbble itself (user, 2026-12-08),
+    # round a slot and camera made here from one of the map's own screenshot
+    # cameras (synth_spot). Made afresh each run, VANITY_REUSE_EXPORT=1 ones
+    # included, so SCENE_SPOT can move it without a new export.
+    ents = dict(report.get("entities") or {})
+    ents.pop(SYNTH_SPOT_LUMP, None)
+    spot = synth_spot(name, ents)
+    if spot:
+        ents[SYNTH_SPOT_LUMP] = spot
+        report["syntheticSpot"] = True
+    report["entities"] = ents
+    save()
+
     if "textured" in report.get("glb", {}):
         lite_dir = os.path.join(SCENES, name)
         shutil.rmtree(lite_dir, ignore_errors=True)

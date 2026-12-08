@@ -570,7 +570,9 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
       haze: "winter",
       // A pattern: the package's exact name is only known once a build that
       // has it is exported (src/sceneIndex.ts).
-      vanity: { map: "*cbble*vanity", frost: true, env: 1.3 },
+      // Either a vanity scene a later build ships, or the one cut from the map
+      // itself (de_cbble, the scene step's synth_spot) — the first found.
+      vanity: { map: "*cbble*", frost: true, env: 1.3 },
     },
   ),
   cs2Scene(

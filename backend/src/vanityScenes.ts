@@ -41,12 +41,21 @@ export const MAX_SELECTION = 64;
 export function vanityPackages(files: string[]): string[] {
   const out = new Set<string>();
   for (const f of files) {
-    if (!f.endsWith(".vpk") || !f.includes("vanity")) continue;
+    if (!f.endsWith(".vpk")) continue;
     if (/_(dir|\d{3})\.vpk$/.test(f)) continue;
-    out.add(f.slice(0, -".vpk".length));
+    const name = f.slice(0, -".vpk".length);
+    if (f.includes("vanity") || MAP_SCENES.includes(name)) out.add(name);
   }
   return [...out].sort();
 }
+
+/**
+ * PLAYABLE MAPS CUT INTO SCENES — maps CS2 ships no vanity scene for, made
+ * from the map itself around one of its screenshot cameras (the scene step's
+ * synth_spot). Cobblestone has none (user, 2026-12-08); listed here so the
+ * pick can hold it, and a scene run does not remove it as unlisted.
+ */
+export const MAP_SCENES = ["de_cbble"];
 
 /** fnmatch's `*` and `?`, case-insensitive — what the script's fnmatch does
  *  on these names. */

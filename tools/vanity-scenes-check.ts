@@ -32,14 +32,15 @@ const LISTING = [
   "warehouse_vanity.vpk",
   "cs_italy_vanity.vpk",
   "de_mirage.vpk",
+  "de_cbble.vpk",
   "de_cbble_vanity.vpk",
   "de_ancient_night_vanity.vpk.bak",
   "vanity_notes.txt",
 ];
 const HERE = vanityPackages(LISTING);
 
-ok("packages: every *vanity*.vpk, without split parts or other files, sorted", () => {
-  assert.deepEqual(HERE, ["cs_italy_vanity", "de_ancient_night_vanity", "de_anubis_vanity", "de_cbble_vanity", "de_dust2_vanity", "warehouse_vanity"]);
+ok("packages: every *vanity*.vpk and the playable maps cut into scenes (MAP_SCENES), without split parts or other files, sorted", () => {
+  assert.deepEqual(HERE, ["cs_italy_vanity", "de_ancient_night_vanity", "de_anubis_vanity", "de_cbble", "de_cbble_vanity", "de_dust2_vanity", "warehouse_vanity"]);
 });
 
 ok("patterns: fnmatch * and ?, case-insensitive; plain names exact", () => {
