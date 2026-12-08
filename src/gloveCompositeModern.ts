@@ -329,6 +329,13 @@ const BOOL = (v: unknown) => NUM(v, 0) !== 0;
  * Resolve a glove finish to the substrate/surface parameter set, or null if it
  * belongs to the other generation.
  */
+/** Every texture slot compositeGloveModern loads — prefetch.ts warms the same set. */
+const GLOVE_MODERN_TEX_NAMES: string[] = [...SINGLES, ...FAMILIES.flatMap((f) => LAYERS.map((i) => `${f}${i}`))];
+/** The URLs compositeGloveModern will fetch for this finish — for a warm ahead of the open. */
+export function gloveModernTextureUrls(def: GloveModernDef): string[] {
+  return [...new Set(GLOVE_MODERN_TEX_NAMES.flatMap((n) => (def.tex[n] ? [paintTextureUrl(def.tex[n])] : [])))];
+}
+
 export async function loadGloveModernDef(material: string): Promise<GloveModernDef | null> {
   // Same vcompmat indirection as the legacy path, and the same two shapes. The
   // 22 finishes on this generation are precisely the ones that use the second:
@@ -1004,7 +1011,7 @@ async function compositeGloveModernNow(
   const place = glovePlacement(def, opts.seed);
   const rad = (deg: number) => (deg * Math.PI) / 180;
 
-  const names = [...SINGLES, ...FAMILIES.flatMap((f) => LAYERS.map((i) => `${f}${i}`))];
+  const names = GLOVE_MODERN_TEX_NAMES;
   const loaded = new Map<string, ThreeNS.Texture | null>();
   await Promise.all(
     names.map(async (n) => {

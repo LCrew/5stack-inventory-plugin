@@ -220,6 +220,10 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent) {
     if (weaponPaint) jobs.push(warmPaint(target.model, weaponPaint, legacy, s, reason, intent));
     if (s.charm?.image) jobs.push(warmCharm(s.charm.image, lane, intent));
   }
+  // A glove's finish composites from its own textures (no store): until this,
+  // only its GLB was warmed and the paint chain started a second after the
+  // click — measured, 1.16s into a cold Sport Gloves open.
+  if (target.kind === "glove" && item.paintMaterial) jobs.push(warmGlovePaint(item.paintMaterial, lane, intent));
   await Promise.all(jobs);
   plog("plan done", reason, target.model, `${(performance.now() - t0).toFixed(0)}ms`, prefetchStats());
 }
@@ -342,6 +346,29 @@ async function warmPaint(
     // The big ones. Only when someone pressed for this item, never on a hover.
     ...(press ? inputs.map((u) => warmFresh(u, URGENT, intent, mark, Infinity)) : []),
   ]);
+}
+
+/**
+ * A glove's paint chain: its definition (one of the two generations — the
+ * viewer tries the legacy one first, then the modern one, and so does this)
+ * and every texture its compositor will load. Not on an idle warm: it is
+ * ~10-20MB, the size of what a hover spends on a weapon's paint.
+ */
+async function warmGlovePaint(material: string, lane: Lane, intent: Intent) {
+  const mark = useMark();
+  const v = await viewer3d();
+  if (intent.cancelled || lane === LANE.idle) return;
+  await warmCall(`glovepaint:${material}`, lane, intent, () => v.loadGlovePaintDef(material));
+  const legacy = await v.loadGlovePaintDef(material);
+  let urls: string[] = [];
+  if (legacy) urls = v.gloveTextureUrls(legacy);
+  else {
+    await warmCall(`glovemodern:${material}`, lane, intent, () => v.loadGloveModernDef(material));
+    const modern = await v.loadGloveModernDef(material);
+    if (modern) urls = v.gloveModernTextureUrls(modern);
+  }
+  if (intent.cancelled) return;
+  await Promise.all(urls.map((u) => warmFresh(u, lane, intent, mark, Infinity)));
 }
 
 /**

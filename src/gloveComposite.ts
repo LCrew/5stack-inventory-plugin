@@ -163,6 +163,16 @@ const NUM = (v: unknown, d: number) => {
  * a glove's material names all 21 textures itself, including the layer mask and
  * the surface map. So there is no second fetch and no bundle to match.
  */
+/** Every texture slot compositeGlove loads, in one list — prefetch.ts warms the same set. */
+const GLOVE_TEX_NAMES = [
+  "g_tLayerMask", "g_tSurface", "g_tNormal", "g_tNoise", "g_tPattern",
+  ...[1, 2, 3, 4].flatMap((i) => [`g_tDetail${i}`, `g_tGrunge${i}`, `g_tDetailNormal${i}`, `g_tDamageNormal${i}`]),
+];
+/** The URLs compositeGlove will fetch for this finish — for a warm ahead of the open. */
+export function gloveTextureUrls(def: GlovePaintDef): string[] {
+  return [...new Set(GLOVE_TEX_NAMES.flatMap((n) => (def.tex[n] ? [paintTextureUrl(def.tex[n])] : [])))];
+}
+
 export async function loadGlovePaintDef(material: string): Promise<GlovePaintDef | null> {
   // cs2-lib gives a glove finish its VCOMPMAT, the composite document — the same
   // indirection weapons have. Resolve it to the actual paint vmat.
@@ -759,10 +769,7 @@ async function compositeGloveNow(
   const need = (n: string) => def.tex[n];
   if (!need("g_tLayerMask") || !need("g_tSurface")) return null;
 
-  const names = [
-    "g_tLayerMask", "g_tSurface", "g_tNormal", "g_tNoise", "g_tPattern",
-    ...[1, 2, 3, 4].flatMap((i) => [`g_tDetail${i}`, `g_tGrunge${i}`, `g_tDetailNormal${i}`, `g_tDamageNormal${i}`]),
-  ];
+  const names = GLOVE_TEX_NAMES;
   const loaded = new Map<string, ThreeNS.Texture | null>();
   await Promise.all(
     names.map(async (n) => {
