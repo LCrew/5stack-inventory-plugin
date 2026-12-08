@@ -15,8 +15,10 @@ export interface SceneIndexEntry {
    *  Warehouse's weapon cut is too big to publish; its case cut is not). */
   view?: string;
   bytes?: number;
+  /** When the cut was made (seconds), from the step (older indexes: absent). */
+  rev?: number;
   /** Other spots' cuts, by name (`case`). */
-  cuts?: Record<string, { view: string; bytes: number }>;
+  cuts?: Record<string, { view: string; bytes: number; rev?: number }>;
 }
 
 let index: Promise<SceneIndexEntry[]> | null = null;
@@ -37,6 +39,26 @@ export function sceneIndex(): Promise<SceneIndexEntry[]> {
       return [];
     });
   return index;
+}
+
+/**
+ * A CUT'S OWN TAG for its URLs (the GLB and its textures): when it was made,
+ * or failing that its size. A versioned asset URL is immutable for a year —
+ * in the browser and at Cloudflare — and a scoped scene run (⚙ → 3D Models →
+ * 3D sceneries) re-cuts a map without changing the extraction version, so a
+ * re-cut Cobblestone kept loading the old cut after every reload (user,
+ * 2026-12-09). "" when the index does not list it.
+ */
+export async function sceneCutTag(map: string, cut?: string): Promise<string> {
+  const e = (await sceneIndex()).find((s) => s.map === map);
+  const c = cut ? e?.cuts?.[cut] : e;
+  const t = c?.rev ?? c?.bytes;
+  return t ? String(t) : "";
+}
+
+/** `url` with a cut's tag (sceneCutTag) as `c=`. */
+export function withCutTag(url: string, tag: string): string {
+  return tag ? `${url}${url.includes("?") ? "&" : "?"}c=${tag}` : url;
 }
 
 /** fnmatch's `*` and `?` (no classes — the presets do not use them). */

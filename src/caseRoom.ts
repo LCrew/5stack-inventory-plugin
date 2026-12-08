@@ -22,6 +22,7 @@
 import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { getAssetOrigin, withAssetVersion } from "./api";
+import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { SCENE_TUNE, acquireVanity, forwardOf, fromSource, releaseVanity, vanityKey, type Entity, type VanityPick, type VanityScene } from "./vanityScene";
 
 type Three = typeof ThreeNS;
@@ -69,7 +70,9 @@ export function warmCaseRoom(): void {
   }
   warmed = true;
   const base = `${getAssetOrigin()}/models/`;
-  void fetch(withAssetVersion(`${base}scenes/${CASE_SCENE}.${CASE_PICK.cut}.view.glb`))
+  let tag = "";
+  void sceneCutTag(CASE_SCENE, CASE_PICK.cut)
+    .then((t) => fetch(withCutTag(withAssetVersion(`${base}scenes/${CASE_SCENE}.${CASE_PICK.cut}.view.glb`), (tag = t))))
     .then((r) => (r.ok ? r.arrayBuffer() : null))
     .then((buf) => {
       if (!buf || buf.byteLength < 20) return;
@@ -81,7 +84,7 @@ export function warmCaseRoom(): void {
       const worker = async (): Promise<void> => {
         while (next < uris.length) {
           const uri = uris[next++];
-          await fetch(withAssetVersion(base + uri))
+          await fetch(withCutTag(withAssetVersion(base + uri), tag))
             .then((r) => r.blob())
             .catch(() => null);
         }

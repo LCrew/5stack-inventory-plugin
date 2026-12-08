@@ -2706,11 +2706,15 @@ index = []
 for f in sorted(glob.glob(os.path.join(SCENES, "*.json"))):
     name = os.path.basename(f)[: -len(".json")]
     entry = {"map": name}
+    # `rev`: when the cut was made. A scoped run re-cuts without changing the
+    # extraction version, so the viewer tags the cut's URLs with this rather
+    # than trusting the version stamp alone (src/sceneIndex.ts sceneCutTag).
     if os.path.exists(os.path.join(SCENES, name + ".view.glb")):
-        entry.update(view=f"models/scenes/{name}.view.glb", bytes=os.path.getsize(os.path.join(SCENES, name + ".view.glb")))
+        view = os.path.join(SCENES, name + ".view.glb")
+        entry.update(view=f"models/scenes/{name}.view.glb", bytes=os.path.getsize(view), rev=int(os.path.getmtime(view)))
     case = os.path.join(SCENES, name + ".case.view.glb")
     if os.path.exists(case):
-        entry["cuts"] = {"case": {"view": f"models/scenes/{name}.case.view.glb", "bytes": os.path.getsize(case)}}
+        entry["cuts"] = {"case": {"view": f"models/scenes/{name}.case.view.glb", "bytes": os.path.getsize(case), "rev": int(os.path.getmtime(case))}}
     if "view" in entry or "cuts" in entry:
         index.append(entry)
 json.dump({"scenes": index}, open(os.path.join(SCENES, "index.json"), "w"), indent=1)

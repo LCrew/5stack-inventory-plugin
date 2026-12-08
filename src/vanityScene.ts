@@ -44,6 +44,7 @@
 import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { getAssetOrigin, withAssetVersion } from "./api";
+import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
 import { uploadAcrossFrames } from "./bitmapTexture";
 
@@ -569,7 +570,8 @@ async function loadVanity(
   pick?: VanityPick,
 ): Promise<VanityScene | null> {
   const base = `${getAssetOrigin()}/models/`;
-  const res = await fetch(withAssetVersion(`${base}scenes/${map}${pick?.cut ? `.${pick.cut}` : ""}.view.glb`));
+  const tag = await sceneCutTag(map, pick?.cut);
+  const res = await fetch(withCutTag(withAssetVersion(`${base}scenes/${map}${pick?.cut ? `.${pick.cut}` : ""}.view.glb`), tag));
   if (!res.ok) throw new Error(`no viewer scene (HTTP ${res.status}) — run the vanity-scenes extraction step`);
   const buf = await res.arrayBuffer();
   // The wireframe first: geometry only, so it is up while the textures load.
@@ -588,7 +590,8 @@ async function loadVanity(
   // A loader-local manager (see loadGltf): the textures carry the extraction
   // stamp like every other model's.
   const manager = new THREE.LoadingManager();
-  manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withAssetVersion(url)));
+  // And the cut's own tag (sceneCutTag): a re-cut may keep a texture's name.
+  manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withCutTag(withAssetVersion(url), tag)));
   const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
   const root = gltf.scene;
   const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
