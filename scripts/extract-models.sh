@@ -458,7 +458,7 @@ export PROGRESS_FILE
 # previous step, which reads as a hang. (model-textures was added in v9 and did
 # exactly that for one run: several minutes of texture compression with the UI
 # still showing "Mapping models to catalog keys" as the last thing that moved.)
-STEPS=(decompile-models rename-models pet-models case-assets weather-assets scenery-shots vanity-scenes model-textures composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims texture-sidecars precompress stamp)
+STEPS=(decompile-models rename-models pet-models case-assets weather-assets scenery-shots vanity-scenes model-textures composite-inputs inputs-2048 inputs-webp charm-anchors sticker-markup sticker-masks stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art music-audio viewmodel-anims texture-sidecars precompress stamp)
 
 # Read-modify-write via python: the file is shared with the embedded python
 # steps, and hand-rolling JSON in shell got the quoting wrong the first time.
@@ -555,6 +555,9 @@ cs2_changed() {
 #                                          GLBs' PNGs into webp; it touches no
 #                                          GLB that already references webp)
 #   ONLY_STEPS=inputs-2048    ~0s once made   the 2048 composite-input copies
+#   ONLY_STEPS=inputs-webp    ~0s once made, ~10-20 min the first time (niced,
+#                             three at a time)   exact lossless WebP copies of
+#                             the composite inputs (meta.json `webp`)
 #   ONLY_STEPS=texture-sidecars  ~0s once made, 15-40 min the first time (niced,
 #                                three textures at a time)   the viewer's 2048
 #                                copies of the 4096 model textures and paint
@@ -3196,6 +3199,25 @@ if step_if "inputs-2048"; then
   # is what they did before this step existed.
   if ! node "$(dirname "$0")/lighten-assets.mjs" inputs-2048 --models "$DEST" --step inputs-2048; then
     echo "!! 2048 composite inputs failed — clients load the full-size inputs."
+  fi
+fi
+
+# ---- 3b4. LCrew fork: the composite inputs again, as exact lossless WebP -------
+# <name>.webp beside every input PNG and every .2048.png copy (so AFTER
+# inputs-2048), listed in meta.json `webp` — a field older clients ignore;
+# `textures`, `textures2048` and every PNG stay as they were, so the installed
+# plugin, which shares this mount, loads exactly what it always did. Each copy
+# is decoded back and compared with its PNG byte for byte (RGB under zero alpha
+# included) and listed only if it matches. ~33% fewer bytes (an HD AK-47's
+# bundle 46MB -> 31MB). Clients take a copy only where their WebP decode is
+# exact: inputs with an alpha channel stay PNG in Safari. Incremental (sources
+# fingerprinted in <dir>/webp-src.json): the first run is a few seconds a
+# texture, niced, three at a time; after that it stats the files and exits.
+# No version bump: a scoped run (ONLY_STEPS=inputs-webp) is all it needs.
+if step_if "inputs-webp"; then
+  # Not fatal: without the copies every client loads the PNGs, as before.
+  if ! node "$(dirname "$0")/lighten-assets.mjs" inputs-webp --models "$DEST" --step inputs-webp; then
+    echo "!! WebP composite inputs failed — clients load the PNG inputs."
   fi
 fi
 

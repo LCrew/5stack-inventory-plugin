@@ -49,8 +49,19 @@
 //                and every paint normal map, that is larger — listed in
 //                <root>/lod2k/manifest.json. See "texture-sidecars" below.
 //
-// No dependencies beyond node itself (zlib); texture-sidecars also runs
-// dwebp and cwebp, which the image has for the other texture steps.
+// A fourth, LCrew fork (no version bump: it only adds files and a meta.json
+// field older clients ignore):
+//
+//   node scripts/lighten-assets.mjs inputs-webp --models /cs2-models/models
+//
+//   inputs-webp  <key>.inputs[.hd]/<name>.webp beside every composite input PNG
+//                and every .2048.png copy: lossless WebP that decodes to the
+//                PNG's exact RGBA (RGB under zero alpha included, -exact), each
+//                one decoded back and compared byte for byte before it is
+//                listed — in meta.json `webp`. See "inputs-webp" below.
+//
+// No dependencies beyond node itself (zlib); texture-sidecars and inputs-webp
+// also run dwebp and cwebp, which the image has for the other texture steps.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -474,6 +485,199 @@ async function cmdInputs2048() {
     `--- 2048 composite inputs: ${tally.made} made, ${tally.kept} already current` +
       `${tally.failed ? `, ${tally.failed} unreadable` : ""} — ${mb(tally.full)} of >2048 inputs` +
       ` have ${mb(tally.small)} of 2048 copies`,
+  );
+}
+
+// ==== inputs-webp ===============================================================
+// THE SAME PIXELS IN FEWER BYTES, for the compositor's sources. Every composite
+// input is an 8-bit PNG the CLI wrote (and inputs-2048's copies are PNGs this
+// file wrote), and PNG's deflate is a poor fit for them: lossless WebP stores
+// the same texels 20-36% smaller (an HD AK-47's color.png 20.4MB -> 13.0MB).
+//
+// EXACT OR NOT AT ALL. The inputs are data, not pictures: ao's alpha is
+// noPaint, masks carries its regions in RGB under an alpha of 0, and the wear
+// curve reads both to the level. So each copy is made with `-exact` (keep RGB
+// where alpha is 0 — plain lossless WebP is free to zero it) and then decoded
+// back with dwebp and compared with the PNG's own decode, every byte of RGBA.
+// Only a copy that matches is listed. One that does not is deleted and said
+// so; the client reads the PNG, as before.
+//
+// LISTED IN A NEW FIELD, meta.json `webp`: { "<png name>": { file, alpha } }.
+// `textures` and `textures2048` are untouched and every PNG stays, so a client
+// that predates this (or the installed plugin, which shares the mount) loads
+// exactly what it always did. `alpha` says whether any texel is under 255:
+// such a file is exact only where the browser's WebP decode keeps
+// unpremultiplied RGB (src/bitmapTexture.ts webpExactness) — not WebKit — and
+// the client keeps the PNG there. An opaque one is exact everywhere.
+//
+// INCREMENTAL, like inputs-2048: composite-inputs copies every PNG afresh and
+// rewrites meta.json on each run, so a copy's source is fingerprinted (size and
+// CRC of the PNG) in <dir>/webp-src.json, and a re-run re-encodes only what
+// changed. Written to a temp name and renamed; meta.json only when the listing
+// changes. -z 6: measured on an HD AK-47, within 1% of -z 9's size at a third
+// of its time (color.png 7.6s against 22.4s on an M3 Pro).
+const INPUTS_WEBP_REV = 1;
+const INPUTS_WEBP_Z = 6;
+const WEBP_SRC = "webp-src.json";
+
+/** One input PNG -> its WebP copy, verified. Returns `{ file, alpha }`, or null
+ *  to list none. */
+async function webpCopy(dir, file, prev, next, run, tally) {
+  const src = path.join(MODELS, dir, file);
+  let buf;
+  try {
+    buf = fs.readFileSync(src);
+  } catch {
+    return null;
+  }
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
+  const outName = file.replace(/\.png$/i, ".webp");
+  const out = path.join(MODELS, dir, outName);
+  const fp = `w${INPUTS_WEBP_REV}z${INPUTS_WEBP_Z}:${buf.length}:${crc32(buf).toString(16)}`;
+  const had = prev[outName];
+  if (had && had.src === fp && typeof had.alpha === "boolean") {
+    try {
+      const size = fs.statSync(out).size;
+      if (size === had.bytes) {
+        next[outName] = had;
+        tally.kept++;
+        tally.png += buf.length;
+        tally.webp += size;
+        return { file: outName, alpha: had.alpha };
+      }
+    } catch {
+      /* the copy went missing: made again below */
+    }
+  }
+  const img = await decodePng(buf);
+  if (!img) {
+    console.log(`!!   ${dir}/${file}: not an 8-bit PNG this pass can read — no WebP copy`);
+    tally.failed++;
+    return null;
+  }
+  let alpha = false;
+  for (let i = 3; i < img.data.length; i += 4) {
+    if (img.data[i] !== 255) {
+      alpha = true;
+      break;
+    }
+  }
+  const tmp = `${out}${TMP_SUFFIX}${process.pid}`;
+  const pam = `${tmp}.pam`;
+  try {
+    await run("cwebp", ["-quiet", "-lossless", "-exact", "-z", String(INPUTS_WEBP_Z), src, "-o", tmp], { maxBuffer: 1 << 20 });
+    await run("dwebp", ["-quiet", "-pam", tmp, "-o", pam], { maxBuffer: 1 << 20 });
+    const back = parsePam(fs.readFileSync(pam));
+    const size = fs.statSync(tmp).size;
+    const want = Buffer.from(img.data.buffer, img.data.byteOffset, img.data.length);
+    if (!back || back.width !== img.width || back.height !== img.height || !Buffer.from(back.data.buffer, back.data.byteOffset, want.length).equals(want)) {
+      console.log(`!!   ${dir}/${file}: the WebP does not decode to the PNG's pixels — not listed`);
+      tally.inexact++;
+      return null;
+    }
+    if (size >= buf.length) {
+      // Nothing saved: the PNG is the copy.
+      tally.bigger++;
+      return null;
+    }
+    fs.renameSync(tmp, out);
+    next[outName] = { src: fp, alpha, bytes: size };
+    tally.made++;
+    tally.png += buf.length;
+    tally.webp += size;
+    return { file: outName, alpha };
+  } catch (e) {
+    console.log(`!!   ${dir}/${file}: ${String(e.message).split("\n")[0]} — no WebP copy`);
+    tally.failed++;
+    return null;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+    fs.rmSync(pam, { force: true });
+  }
+}
+
+async function cmdInputsWebp() {
+  for (const tool of ["dwebp", "cwebp"]) {
+    if (spawnSync(tool, ["-version"], { stdio: "ignore" }).error) {
+      console.log(`!! \`${tool}\` not found — no WebP input copies; clients load the PNGs.`);
+      return;
+    }
+  }
+  const nice = spawnSync("nice", ["-n", "19", "true"], { stdio: "ignore" }).status === 0;
+  const run = (tool, args, opts) => (nice ? execFileP("nice", ["-n", "19", tool, ...args], opts) : execFileP(tool, args, opts));
+  const dirs = fs
+    .readdirSync(MODELS, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && /\.inputs(\.hd)?$/.test(e.name))
+    .map((e) => e.name)
+    .sort();
+  const bundles = new Map();
+  const jobs = [];
+  for (const dir of dirs) {
+    let meta;
+    try {
+      meta = JSON.parse(fs.readFileSync(path.join(MODELS, dir, "meta.json"), "utf8"));
+    } catch {
+      continue; // no bundle here (or a half-written one): nothing to list
+    }
+    let prev = {};
+    try {
+      const p = JSON.parse(fs.readFileSync(path.join(MODELS, dir, WEBP_SRC), "utf8"));
+      if (p && typeof p === "object") prev = p;
+    } catch {
+      /* first run */
+    }
+    const b = { meta, prev, next: {}, listed: {} };
+    bundles.set(dir, b);
+    const files = new Set([...Object.values(meta.textures ?? {}), ...Object.values(meta.textures2048 ?? {})]);
+    for (const file of [...files].sort()) if (typeof file === "string" && /\.png$/i.test(file)) jobs.push({ dir, file });
+  }
+  const tally = { made: 0, kept: 0, failed: 0, inexact: 0, bigger: 0, png: 0, webp: 0 };
+  const t0 = Date.now();
+  let next = 0, done = 0;
+  progress(0, jobs.length, true);
+  const worker = async () => {
+    while (next < jobs.length) {
+      const j = jobs[next++];
+      const b = bundles.get(j.dir);
+      try {
+        const got = await webpCopy(j.dir, j.file, b.prev, b.next, run, tally);
+        if (got) b.listed[j.file] = got;
+      } catch (e) {
+        console.log(`!!   ${j.dir}/${j.file}: ${e.message} — no WebP copy`);
+        tally.failed++;
+      }
+      progress(++done, jobs.length);
+    }
+  };
+  // An encode is a few seconds of one core: the panel's worker count, at most
+  // 3, like texture-sidecars.
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(3, poolSize())) }, worker));
+
+  // In name order, whatever order the encodes finished in: a listing that
+  // has not changed must compare equal, or every run rewrites every meta.json.
+  const sorted = (o) => Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]]));
+  for (const [dir, b] of bundles) {
+    const had = JSON.stringify(b.meta.webp ?? null);
+    if (Object.keys(b.listed).length) b.meta.webp = sorted(b.listed);
+    else delete b.meta.webp;
+    if (JSON.stringify(b.meta.webp ?? null) !== had) writeAtomic(path.join(MODELS, dir, "meta.json"), JSON.stringify(b.meta));
+    const src = JSON.stringify(sorted(b.next));
+    if (!Object.keys(b.next).length) fs.rmSync(path.join(MODELS, dir, WEBP_SRC), { force: true });
+    else if (src !== JSON.stringify(sorted(b.prev))) writeAtomic(path.join(MODELS, dir, WEBP_SRC), src);
+    // A copy no longer listed (its PNG went away, or no longer verifies) is
+    // dead weight — and must not outlive a source it no longer matches.
+    const keep = new Set(Object.values(b.listed).map((l) => l.file));
+    for (const f of fs.readdirSync(path.join(MODELS, dir))) {
+      if (/\.webp$/i.test(f) && !keep.has(f)) fs.rmSync(path.join(MODELS, dir, f), { force: true });
+    }
+  }
+  progress(jobs.length, jobs.length, true);
+  const saved = tally.png ? ` (${Math.round((100 * (tally.png - tally.webp)) / tally.png)}% less)` : "";
+  console.log(
+    `--- WebP composite inputs: ${tally.made} made, ${tally.kept} already current` +
+      `${tally.failed ? `, ${tally.failed} failed` : ""}${tally.inexact ? `, ${tally.inexact} NOT EXACT (not listed)` : ""}` +
+      `${tally.bigger ? `, ${tally.bigger} no smaller than the PNG` : ""} — ${mb(tally.png)} of PNG as ${mb(tally.webp)} of WebP${saved}` +
+      ` in ${((Date.now() - t0) / 1000).toFixed(0)}s`,
   );
 }
 
@@ -1026,7 +1230,8 @@ if (!fs.existsSync(MODELS)) {
 if (cmd === "inputs-2048") await cmdInputs2048();
 else if (cmd === "gzip") await cmdGzip();
 else if (cmd === "texture-sidecars") await cmdTextureSidecars();
+else if (cmd === "inputs-webp") await cmdInputsWebp();
 else {
-  console.log("usage: lighten-assets.mjs <inputs-2048|gzip|texture-sidecars> --models <dir> [--paints <dir>] [--step <id>]");
+  console.log("usage: lighten-assets.mjs <inputs-2048|inputs-webp|gzip|texture-sidecars> --models <dir> [--paints <dir>] [--step <id>]");
   process.exit(1);
 }

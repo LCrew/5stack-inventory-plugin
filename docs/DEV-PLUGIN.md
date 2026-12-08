@@ -251,7 +251,7 @@ sudo ./scripts/dev-backend.sh step viewmodel-anims
 `extract-models.sh` inside the dev pod, with the CS2, models and scratch
 folders the running backend was installed with. The ids are the script's
 `STEPS` list: `decompile-models rename-models pet-models model-textures
-composite-inputs inputs-2048 charm-anchors sticker-markup sticker-masks
+composite-inputs inputs-2048 inputs-webp charm-anchors sticker-markup sticker-masks
 stattrak-art charm-models charm-physics econ-icons paint-chain sticker-art
 music-audio viewmodel-anims texture-sidecars precompress stamp`. A scoped run stamps nothing,
 so it never makes either backend think the mount changed version.

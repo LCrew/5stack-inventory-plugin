@@ -58,7 +58,29 @@ let probe: Promise<Exactness> | null = null;
  * context would desync its state cache.
  */
 export function bitmapExactness(): Promise<Exactness> {
-  return (probe ??= (async () => {
+  return (probe ??= probeExactness(OPAQUE_PNG, ALPHA_PNG, "image/png"));
+}
+
+/** The same two texels as OPAQUE_PNG / ALPHA_PNG, as lossless WebP made with
+ *  `cwebp -lossless -exact` (the composite inputs' WebP copies are made the
+ *  same way: scripts/lighten-assets.mjs inputs-webp). */
+const OPAQUE_WEBP = "UklGRhwAAABXRUJQVlA4TA8AAAAvAEAAADgg8hX+h6z/oQIA";
+const ALPHA_WEBP = "UklGRhwAAABXRUJQVlA4TA8AAAAvAEAAEDgg8hX+h2wAQxoA";
+let webpProbe: Promise<Exactness> | null = null;
+/**
+ * bitmapExactness for WebP: whether a lossless WebP comes through the bitmap
+ * path with its bytes — orientation and an opaque texel (`opaque`), and a
+ * half- and a fully transparent texel's RGB too (`alpha`). PNG's answer does
+ * not carry over: it is a different decoder. Measured 2026-12-08: Chromium
+ * opaque+alpha for both; WebKit opaque only, for both (it premultiplies a WebP
+ * with alpha as it does a PNG).
+ */
+export function webpExactness(): Promise<Exactness> {
+  return (webpProbe ??= probeExactness(OPAQUE_WEBP, ALPHA_WEBP, "image/webp"));
+}
+
+function probeExactness(opaqueB64: string, alphaB64: string, type: string): Promise<Exactness> {
+  return (async () => {
     const no = { opaque: false, alpha: false };
     let gl: WebGL2RenderingContext | null = null;
     try {
@@ -73,10 +95,10 @@ export function bitmapExactness(): Promise<Exactness> {
       // is in the bitmap; a browser that also honoured the flag would fail.
       g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
       /** The two texels as uploaded, GL row 0 (the first row sent) first. */
-      const read = async (png: string, flipY: boolean) => {
+      const read = async (b64: string, flipY: boolean) => {
         // A Blob built here rather than fetch()ed from a data: URL, which a
         // host page's connect-src may not allow.
-        const blob = new Blob([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], { type: "image/png" });
+        const blob = new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type });
         const bmp = await createImageBitmap(blob, bitmapOptions(flipY));
         try {
           const tex = g.createTexture();
@@ -92,19 +114,19 @@ export function bitmapExactness(): Promise<Exactness> {
       };
       // Unflipped, the file's top row is sent first; flipped, its bottom row.
       const opaque =
-        (await read(OPAQUE_PNG, false)) === "255,128,0,255,10,200,100,255" &&
-        (await read(OPAQUE_PNG, true)) === "10,200,100,255,255,128,0,255";
+        (await read(opaqueB64, false)) === "255,128,0,255,10,200,100,255" &&
+        (await read(opaqueB64, true)) === "10,200,100,255,255,128,0,255";
       const alpha =
         opaque &&
-        (await read(ALPHA_PNG, false)) === "255,128,0,0,10,200,100,128" &&
-        (await read(ALPHA_PNG, true)) === "10,200,100,128,255,128,0,0";
+        (await read(alphaB64, false)) === "255,128,0,0,10,200,100,128" &&
+        (await read(alphaB64, true)) === "10,200,100,128,255,128,0,0";
       return { opaque, alpha };
     } catch {
       return no;
     } finally {
       gl?.getExtension("WEBGL_lose_context")?.loseContext();
     }
-  })());
+  })();
 }
 
 /**

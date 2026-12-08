@@ -614,6 +614,23 @@ specular sparkles on bare metal. The copies match a numpy reference within 1
 level and keep the RGB under zero alpha: 83% of the AK-47's `color.png` has
 alpha 0 and colour underneath.
 
+**Exact WebP copies of the composite inputs** (step `inputs-webp`, LCrew fork,
+2026-12-08): `<name>.webp` beside every input PNG and `.2048.png` copy, listed
+in meta.json `webp` ({ "<png>": { file, alpha } }) only after dwebp decodes it
+back to the PNG's exact RGBA. 33% fewer bytes on three real bundles (HD AK-47
+46MB -> 31MB). The client (`loadWeaponInputs`) takes a copy only where
+`webpExactness()` and `bitmapExactness()` both hold for it — `alpha: true`
+files need the alpha-exact bitmap path, which WebKit lacks, so Safari loads the
+PNGs for those and the WebP only for the opaque `metalness`. `?webpinputs=0`
+loads the PNGs for an A/B; `tools/inputs-webp-check.mjs` pins the pass. Proof
+it changes nothing: a rig page composited Redline (legacy), Crossfade (HD at
+2048, the `.2048` copies), Predator and Blaze (projected, 4096) from PNG inputs
+and from the WebP listing, hashing the full albedo and rough/metal outputs:
+all four byte-identical in Chromium (which loaded every copy) and in WebKit
+(the metalness copies only), and `?webpinputs=0` / a bundle without the field
+loaded the PNGs. Probes, 2026-12-08: Chromium PNG and WebP opaque+alpha
+exact; WebKit opaque only, for both.
+
 Two candidates were measured and REJECTED:
 
 - **The grunge texture** (`gun_grunge_psd_f3419fed_ca3c5c93.webp`, 7.5MB,

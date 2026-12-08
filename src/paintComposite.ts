@@ -52,7 +52,7 @@ import {
   type CompositeIdentity,
 } from "./compositeStore";
 import { inputBudget, textureBytes, TextureLru } from "./textureBudget";
-import { loadTextureOffThread, uniformTextures, uploadAcrossFrames } from "./bitmapTexture";
+import { bitmapExactness, loadTextureOffThread, uniformTextures, uploadAcrossFrames, webpExactness } from "./bitmapTexture";
 import { paintFetch, paintTextureUrl, seededVisuals } from "./paintShared";
 
 type THREE = typeof import("three");
@@ -783,6 +783,29 @@ export const allCompositeDiagnostics = () => [...diagByModel.values()];
 // the input set has to be picked the same way. This used to be keyed on model
 // alone, which meant every CS2-native finish rendered the HD body against
 // legacy inputs.
+/** `?webpinputs=0`: never the WebP input copies — the A/B against the PNGs. */
+const WEBP_INPUTS = (() => {
+  try {
+    return new URLSearchParams(location.search).get("webpinputs") !== "0";
+  } catch {
+    return true;
+  }
+})();
+/**
+ * Where a WebP input copy reaches the compositor with its exact bytes. Both
+ * probes, because loadTextureOffThread routes a file by the PNG one (an alpha
+ * file takes the bitmap path only where bitmapExactness().alpha holds, an
+ * opaque one where .opaque does) and the WebP one says what the WebP decoder
+ * then delivers on that path.
+ */
+let webpInputsProbe: Promise<{ opaque: boolean; alpha: boolean }> | null = null;
+function webpInputsExact() {
+  return (webpInputsProbe ??= Promise.all([bitmapExactness(), webpExactness()]).then(([png, webp]) => ({
+    opaque: png.opaque && webp.opaque,
+    alpha: png.alpha && webp.alpha,
+  })));
+}
+
 export function loadWeaponInputs(model: string, legacy = false): Promise<WeaponInputs | null> {
   const dir = legacy ? `${model}.inputs` : `${model}.inputs.hd`;
   let cached = weaponInputsCache.get(dir);
@@ -796,9 +819,24 @@ export function loadWeaponInputs(model: string, legacy = false): Promise<WeaponI
         const meta = (await res.json()) as WeaponInputs & {
           textures?: Record<string, string>;
           textures2048?: Record<string, string>;
+          webp?: Record<string, { file?: string; alpha?: boolean }>;
         };
         const base = `${getAssetOrigin()}/models/${encodeURIComponent(d)}/`;
-        const rel = (p?: string) => (p ? withAssetVersion(base + p) : undefined);
+        // THE SAME PIXELS IN FEWER BYTES (meta.json `webp`, extraction step
+        // inputs-webp): a lossless WebP copy of an input PNG, verified there
+        // to decode to its exact RGBA, ~33% smaller. Taken only where THIS
+        // browser's WebP decode is exact for it, by the path loadTex will use
+        // (src/bitmapTexture.ts): a file with alpha needs the alpha-exact
+        // bitmap path, which WebKit does not have (it keeps the PNG, which
+        // rawPng.ts decodes exactly); an opaque one needs only the opaque one.
+        // A mount without the field, or `?webpinputs=0`, loads the PNGs.
+        const webp = meta.webp && WEBP_INPUTS ? meta.webp : null;
+        const exact = webp ? await webpInputsExact() : null;
+        const file = (png?: string) => {
+          const w = png && webp ? webp[png] : undefined;
+          return w?.file && exact && (w.alpha ? exact.alpha : exact.opaque) ? w.file : png;
+        };
+        const rel = (p?: string) => (p ? withAssetVersion(base + file(p)) : undefined);
         // Only the keys that HAVE a copy: compositePaint spreads this over the
         // full set, and an undefined `ao` would erase the real one.
         const small = meta.textures2048 ?? {};
