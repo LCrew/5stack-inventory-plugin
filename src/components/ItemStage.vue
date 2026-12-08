@@ -17,6 +17,7 @@
 // pose tabs, the developer cog and the craft's own rendering badge come in
 // through slots, positioned by the caller in the pane's coordinate space, so
 // this component owns the stage and not the business of either screen.
+import { isIndexedSceneKey } from "../indexedScenes";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { isCompact } from "../responsive";
 import { Camera, Loader2 } from "lucide-vue-next";
@@ -204,6 +205,17 @@ const WINTER_HAZE = "linear-gradient(180deg, #6f7c88 0%, #9ba6af 42%, #9fa6ac 60
 const backdropStyle = computed(() => {
   void choicesVersion.value;
   const env = viewerEnvironment(choiceValue("env"));
+  // A 3D SCENERY OPENS ON BLACK (user, 2026-12-08): the scene's wireframe
+  // rises out of it, then the scene. No photograph first.
+  let stored: string | null = null;
+  try {
+    stored = localStorage.getItem("viewer3d.env");
+  } catch {
+    /* no storage */
+  }
+  // A scene no preset names reads as the default until the scene index has
+  // loaded: its stored key says it is 3D already.
+  if (env.vanity || isIndexedSceneKey(stored)) return { background: "#05070a" };
   // The winter haze (Cobblestone with no scene yet): the cold plate's own
   // stops, so the pane does not jump from the warm haze when the canvas paints.
   if (env.daylight === "winter") return { background: WINTER_HAZE };

@@ -26,12 +26,16 @@ import { choiceValue, choicesVersion, setChoice } from "../devFlags";
 import { SCENERIES, VIEWER_ENVIRONMENTS, pictureOf, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
 import { isScenePattern, resolveSceneMap, sceneIndex } from "../sceneIndex";
 import { loadIndexedScenes } from "../indexedScenes";
+import { sceneryCard } from "../sceneryCards";
 import { sceneCamAdjusting } from "../sceneCam";
 import { isCompact } from "../responsive";
 import { Z } from "../zLayers";
 
 const THUMBS = import.meta.glob("../assets/scenery/*.webp", { eager: true, query: "?url", import: "default" }) as Record<string, string>;
-const thumbOf = (e: ViewerEnvironment): string | null => THUMBS[`../assets/scenery/${e.key}.webp`] ?? e.backdrop?.image ?? null;
+// A scene no card was shipped for: the one this browser shot the first time
+// the scene was up (src/sceneryCards.ts), else the preset's photograph.
+const thumbOf = (e: ViewerEnvironment): string | null =>
+  THUMBS[`../assets/scenery/${e.key}.webp`] ?? sceneryCard(e.key) ?? e.backdrop?.image ?? null;
 
 /** A scenery with no screenshot yet (a scene this build has not shot): its
  *  own key light over the dark card, so the deck has no blank holes. */

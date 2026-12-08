@@ -92,6 +92,7 @@ import {
 } from "./vanityScene";
 import { resolveSceneMap } from "./sceneIndex";
 import { isIndexedSceneKey, loadIndexedScenes } from "./indexedScenes";
+import { hasSceneryCard, saveSceneryCard, SCENERY_CARD } from "./sceneryCards";
 import { activeSceneSpot, onSceneViewChange, sceneView, sceneViewKey } from "./sceneCam";
 import type { SceneView } from "./viewerEnvironments";
 import { createWeaponWeather, FROST_DEFAULTS, FROST_FULL, loadDropletTexture, loadFrostTexture, RAIN_DEFAULTS } from "./weaponWeather";
@@ -1043,6 +1044,10 @@ const GLTF_ANISOTROPY = 8;
 const CONTROLS_DAMPING = 0.08;
 /** The idle throttle: frames of stillness before it starts, and 1 in how many it draws. */
 const QUIET_AFTER = 30;
+/** After a 3D scene is up, when its card is shot: past its rise (WIPE_MS) and the item's settle. */
+const CARD_CAPTURE_DELAY_MS = 3500;
+/** Bloom under a 3D scene: a threshold over white, and two thirds the glow. */
+const SCENE_BLOOM = { threshold: 1.1, strength: 0.65 };
 /** How long the scene's wireframe stand-in takes to rise into view. */
 const PREVIEW_REVEAL_MS = 2200;
 const QUIET_EVERY = 4;
@@ -15352,7 +15357,11 @@ async function buildViewer(
   }
   // The daylight haze stands behind live viewers only — a card is transparent
   // over the grid's own background, whatever lit it.
-  if (rig.daylight && !opts?.still) setBackdrop(getDaylight(THREE, renderer, daylightTone(rig.daylight)).plate, true);
+  // A 3D SCENERY OPENS ON BLACK, then its wireframe, then the scene (user,
+  // 2026-12-08): no photograph or haze in front of it first. They still light
+  // the item until the scene's own reflections arrive; they are only not drawn.
+  const standInHidden = (r: ViewerEnvironment) => !!r.vanity && !opts?.noBackdrop;
+  if (rig.daylight && !opts?.still && !standInHidden(rig)) setBackdrop(getDaylight(THREE, renderer, daylightTone(rig.daylight)).plate, true);
   /**
    * A PHOTOGRAPHED scene: fetched (it ships with the bundle, so it is one cached
    * request), then made both the reflections and — live only — the backdrop.
@@ -15367,12 +15376,12 @@ async function buildViewer(
       // stand-in photograph.
       if (disposed || rigKey !== r.key || !plate || vanityNow) return;
       scene.environment = getBackdropEnv(THREE, renderer, b.image, plate);
-      if (!opts?.still) setBackdrop(plate, true, b.blur);
+      if (!opts?.still && !standInHidden(r)) setBackdrop(plate, true, b.blur);
     });
   }
   // The mount already has the photograph (awaited above); only a live viewer
   // stands it behind the item.
-  if (mountPhoto && rig.backdrop && !opts?.still) setBackdrop(mountPhoto, true, rig.backdrop.blur);
+  if (mountPhoto && rig.backdrop && !opts?.still && !standInHidden(rig)) setBackdrop(mountPhoto, true, rig.backdrop.blur);
 
   // ---- LCrew fork: CS2's inspect scene in 3D, and its rain ----------------------
   /**
@@ -15627,6 +15636,31 @@ async function buildViewer(
     }
     // For a test rig to wait on, and for anyone inspecting the pane.
     container.dataset.vanity = v.map;
+    // A scene no bundled card was shot for gets one from this view — once the
+    // scene has risen in and settled (src/sceneryCards.ts).
+    if (isIndexedSceneKey(r.key) && !hasSceneryCard(r.key) && !opts?.noBackdrop) {
+      const key = r.key;
+      setTimeout(() => captureSceneryCard(key), CARD_CAPTURE_DELAY_MS);
+    }
+  }
+  /** The frame as it stands, cover-cropped to a Scenery card (SCENERY_CARD). */
+  function captureSceneryCard(key: string) {
+    if (disposed || rigKey !== key || !vanityNow || vanityBg?.animating || hasSceneryCard(key) || !view) return;
+    drawFrame(true);
+    const { width: W, height: H } = SCENERY_CARD;
+    const src = view;
+    const scale = Math.max(W / src.width, H / src.height);
+    const sw = W / scale;
+    const sh = H / scale;
+    const c = document.createElement("canvas");
+    c.width = W;
+    c.height = H;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(src, (src.width - sw) / 2, (src.height - sh) / 2, sw, sh, 0, 0, W, H);
+    const url = c.toDataURL("image/webp", 0.82);
+    // A browser that cannot write WebP hands back a PNG: still a card.
+    if (url.startsWith("data:image/")) saveSceneryCard(key, url);
   }
   /**
    * THE WIREFRAME WHILE THE SCENE LOADS: the scene's own geometry, at the slot
@@ -15646,11 +15680,21 @@ async function buildViewer(
   }
   /** The scene did not come: the photograph or haze stands in again. */
   function dropVanityPreview(r: ViewerEnvironment) {
-    if (!vanityPreviewNow || !vanityBg) return;
-    vanityPreviewNow = null;
-    vanityBg.setScene(null, vanityOpenDir);
-    if (r.backdrop) applyPhotoBackdrop(r);
-    else if (r.daylight) setBackdrop(getDaylight(THREE, renderer, daylightTone(r.daylight)).plate, true);
+    if (!vanityBg) return;
+    // Whether or not the wireframe got as far as showing: a 3D scenery hides
+    // its stand-in (standInHidden), so a scene that never comes must bring it
+    // back, or the item would stand on black for good.
+    if (vanityPreviewNow) {
+      vanityPreviewNow = null;
+      vanityBg.setScene(null, vanityOpenDir);
+    }
+    if (opts?.noBackdrop) return;
+    if (r.backdrop) {
+      const b = r.backdrop;
+      void loadPlate(THREE, b.image).then((plate) => {
+        if (plate && !disposed && rigKey === r.key && !vanityNow) setBackdrop(plate, true, b.blur);
+      });
+    } else if (r.daylight) setBackdrop(getDaylight(THREE, renderer, daylightTone(r.daylight)).plate, true);
   }
   const previewFor = (r: ViewerEnvironment, want: string, map: string, pick?: VanityPick) =>
     void previewVanity(map, pick).then((p) => {
@@ -15742,7 +15786,7 @@ async function buildViewer(
     } else if (next.daylight) {
       const day = getDaylight(THREE, renderer, daylightTone(next.daylight));
       scene.environment = day.env;
-      setBackdrop(day.plate, true);
+      setBackdrop(standInHidden(next) ? null : day.plate, true);
     } else {
       // A studio rig picked on a viewer that opened under another one: the
       // HDRI may not have been fetched yet. Same arrival check as the map rigs.
@@ -16654,9 +16698,16 @@ async function buildViewer(
         bloomPass.enabled = bloomOn;
         // Live, so the HUD sliders move the picture as they are dragged.
         const p = bloomParams();
-        bloomPass.strength = p.strength;
+        // IN A 3D SCENE, ONLY WHAT IS REALLY BRIGHT GLOWS. The bright-pass
+        // reads linear HDR, and a sunlit scene (Mirage, Anubis, Train's sky)
+        // is over the usual 0.18 across most of the frame, so the whole
+        // backdrop hazed (user, 2026-12-08). CS2's own maps bloom from well
+        // above white (Italy's threshold 3.0, Ancient's 1.14): the item's
+        // specular highlights still glow, the street does not.
+        const inScene = !!vanityNow;
+        bloomPass.strength = inScene ? p.strength * SCENE_BLOOM.strength : p.strength;
         bloomPass.radius = p.radius;
-        bloomPass.threshold = p.threshold;
+        bloomPass.threshold = inScene ? Math.max(p.threshold, SCENE_BLOOM.threshold) : p.threshold;
       }
       if (composerSized?.c !== c || composerSized.w !== cssW || composerSized.h !== cssH) {
         c.setSize(cssW, cssH);
@@ -16766,7 +16817,8 @@ async function buildViewer(
     !decalFade.size &&
     !charmFadeAt &&
     !petAdjustTargets.size &&
-    !(vanityPreviewNow && performance.now() - previewStart < PREVIEW_REVEAL_MS + 200);
+    !(vanityPreviewNow && performance.now() - previewStart < PREVIEW_REVEAL_MS + 200) &&
+    !vanityBg?.animating;
   {
     const wake = () => {
       quietFrames = 0;

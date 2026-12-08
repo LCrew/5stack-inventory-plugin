@@ -45,6 +45,7 @@ import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { getAssetOrigin, withAssetVersion } from "./api";
 import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
+import { uploadAcrossFrames } from "./bitmapTexture";
 
 type Three = typeof ThreeNS;
 
@@ -481,7 +482,9 @@ async function buildPreview(
         if (shown <= 0.0) discard;
         // A faint blueprint, lit up where the front is passing.
         float edge = 1.0 - smoothstep(0.0, 0.5, abs(vWorld.y - uFront));
-        float near = 1.0 - smoothstep(3.0, 22.0, distance(vWorld.xz, uMarker.xz));
+        // Dimmer with distance, but the far walls stay (Mirage's across the
+        // square were all but gone at the old 22 m).
+        float near = 1.0 - 0.75 * smoothstep(12.0, 90.0, distance(vWorld.xz, uMarker.xz));
         vec3 c = mix(uColor, vec3(1.0), edge * 0.7);
         gl_FragColor = vec4(c * (0.45 + 1.4 * edge), (0.10 + 0.75 * edge) * shown * near);
       }`,
@@ -516,6 +519,46 @@ async function buildPreview(
       material.dispose();
     },
   };
+}
+
+/**
+ * THE SCENE'S PROGRAMS, COMPILED FOR WHERE IT IS DRAWN — a half-float target
+ * (the backdrop's rtScene, the probe's cube) — and a few objects a frame.
+ *
+ * three keys a program on the bound render target (tone mapping and output
+ * colour space differ between a target and the canvas), and compileAsync ran
+ * with none bound: it compiled the canvas's variants nobody draws, and the
+ * backdrop's first frame compiled the real ones all at once. Chrome hides
+ * that behind parallel compilation; Safari stalled 0.7-0.8 s as the scene
+ * arrived (measured, 2026-12-08). Bound to a like target and spread over
+ * frames, the work lands while the wireframe stand-in is still rising.
+ */
+async function compileForBackdrop(THREE: Three, renderer: ThreeNS.WebGLRenderer, scene: ThreeNS.Scene, camera: ThreeNS.Camera) {
+  const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType });
+  const seen = new Set<string>();
+  const objects: ThreeNS.Object3D[] = [];
+  scene.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    if (!m.isMesh || !m.material) return;
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    // One object per material and vertex layout covers every program.
+    const key = `${mats.map((x) => x.uuid).join(",")}|${Object.keys(m.geometry?.attributes ?? {}).sort().join(",")}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    objects.push(o);
+  });
+  let slice = performance.now();
+  for (const o of objects) {
+    const prev = renderer.getRenderTarget();
+    renderer.setRenderTarget(rt);
+    renderer.compile(o, camera, scene);
+    renderer.setRenderTarget(prev);
+    if (performance.now() - slice > 8) {
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+      slice = performance.now();
+    }
+  }
+  rt.dispose();
 }
 
 async function loadVanity(
@@ -665,6 +708,12 @@ async function loadVanity(
     fog: { max: fogMax, exp: fogExp },
   });
   for (const t of lighting.textures) textures.add(t);
+  // ON THE GPU A FEW AT A TIME, before anything draws the scene: ~230 textures
+  // uploaded (and mipmapped) inside the first frame that showed it was the
+  // stall the user saw as the scene arrived. Spread over frames here, while
+  // the wireframe stand-in is still animating, the first frame has nothing
+  // left to upload.
+  await uploadAcrossFrames(renderer, textures);
   if (lighting.sky) scene.add(lighting.sky);
   scene.add(root);
   scene.updateMatrixWorld(true);
@@ -672,7 +721,7 @@ async function loadVanity(
   // ---- Reflections at the marker ----------------------------------------------------
   // Shaders compiled before anything is shown, off the frame that first draws
   // them where the browser can (KHR_parallel_shader_compile).
-  await renderer.compileAsync(scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
+  await compileForBackdrop(THREE, renderer, scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
   // The renderer is shared and other viewers draw between awaits: its state
   // is read and put back within this one synchronous stretch.
   const prevTarget = renderer.getRenderTarget();
@@ -696,7 +745,7 @@ async function loadVanity(
   scene.environment = env;
   scene.environmentIntensity = tune.envSelf;
   // ...which is a new set of programs: compiled now, not on the first frame.
-  await renderer.compileAsync(scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
+  await compileForBackdrop(THREE, renderer, scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
 
   const rainE = ents.find((e) => e.classname === "info_map_parameters");
   const value: VanityScene = {
@@ -1012,6 +1061,9 @@ export interface VanityBackdrop {
   /** Re-render on the next update even if the camera has not moved — for a
    *  scene that animates by itself (the wireframe stand-in's reveal). */
   invalidate(): void;
+  /** The scene is rising in over its wireframe (setScene from a stand-in):
+   *  draw every frame until it is done. */
+  readonly animating: boolean;
   /** The camera's offsets from the game's (src/sceneCam.ts): yaw and lift
    *  move the room under the item here; pitch and distance are the caller's
    *  (they ride the eye it passes to update). */
@@ -1053,6 +1105,8 @@ export interface VanityBackdrop {
  * `rows` rows (scene-lite sizes the textures for the same rows, SCENE_SCREEN_H).
  */
 export const SCENE_RT = { scale: 0.75, rows: 1200, samples: 0 };
+/** How long the scene takes to rise in over its wireframe stand-in. */
+const WIPE_MS = 1100;
 {
   // `?scenemsaa=0`, `?scenerows=900`: a developer comparing costs.
   const q = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
@@ -1074,6 +1128,10 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     dirty = true;
   };
   let renders = 0;
+  /** The wireframe the scene is rising over, its target, and when it began. */
+  let wipeFrom: VanityStage | null = null;
+  let rtPrev: ThreeNS.WebGLRenderTarget | null = null;
+  let wipeStart = 0;
   const frame = new THREE.Group();
   const persp = new THREE.PerspectiveCamera(35, 1, 0.05, 400);
   frame.add(persp);
@@ -1165,13 +1223,25 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   const quadMat = new THREE.ShaderMaterial({
     depthTest: false,
     depthWrite: false,
-    uniforms: { tScene: { value: null } },
+    uniforms: { tScene: { value: null }, tPrev: { value: null }, uWipe: { value: 2 } },
     vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 1.0, 1.0); }",
     fragmentShader: /* glsl */ `
       varying vec2 vUv;
       uniform sampler2D tScene;
+      uniform sampler2D tPrev;
+      uniform float uWipe;
       void main() {
-        gl_FragColor = vec4( texture2D( tScene, vUv ).rgb, 1.0 );
+        vec3 c = texture2D( tScene, vUv ).rgb;
+        // THE SCENE RISING OVER ITS WIREFRAME (WIPE_MS): the textured scene
+        // below a front that climbs the frame, the stand-in above it, and the
+        // same bright band the wireframe's own front has.
+        if (uWipe < 1.5) {
+          float below = 1.0 - smoothstep(uWipe - 0.06, uWipe, vUv.y);
+          c = mix(texture2D( tPrev, vUv ).rgb, c, below);
+          float band = 1.0 - smoothstep(0.0, 0.035, abs(vUv.y - uWipe));
+          c += vec3(0.32, 0.55, 0.85) * band * 0.6;
+        }
+        gl_FragColor = vec4( c, 1.0 );
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
@@ -1210,6 +1280,11 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       return renders;
     },
     setScene(next, viewDir) {
+      // From a wireframe stand-in to the scene it stood in for: rise in.
+      const fromPreview = !!v && "reveal" in v && !!next && !("reveal" in next) && v.map === next.map;
+      wipeFrom = fromPreview ? v : null;
+      wipeStart = performance.now();
+      if (!wipeFrom) quadMat.uniforms.uWipe.value = 2;
       v = next;
       dirty = true;
       mesh.visible = !!next;
@@ -1223,6 +1298,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     },
     invalidate() {
       dirty = true;
+    },
+    get animating() {
+      return !!wipeFrom;
     },
     setView(view) {
       const y = (view.yaw * Math.PI) / 180;
@@ -1261,7 +1339,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       frame.updateMatrixWorld(true);
       const wm = persp.matrixWorld.elements;
       const pm = persp.projectionMatrix.elements;
-      let same = !dirty && blur === lastBlur;
+      // While the scene rises over its wireframe, every frame is a new one.
+      const wipeT = wipeFrom ? Math.min(1, (performance.now() - wipeStart) / WIPE_MS) : 2;
+      let same = !dirty && blur === lastBlur && !wipeFrom;
       for (let i = 0; i < 16 && same; i++) same = wm[i] === lastWorld[i] && pm[i] === lastProj[i];
       if (same) return;
       for (let i = 0; i < 16; i++) {
@@ -1293,11 +1373,30 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       u.uMaxR.value = blur;
       renderer.setRenderTarget(rtBlur);
       renderer.render(dofScene, dofCam);
+      if (wipeFrom && wipeT < 1) {
+        if (!rtPrev || rtPrev.width !== w || rtPrev.height !== h) {
+          rtPrev?.dispose();
+          rtPrev = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType });
+        }
+        renderer.setClearColor(wipeFrom.sky, 1);
+        renderer.setRenderTarget(rtPrev);
+        renderer.render(wipeFrom.scene, persp);
+        quadMat.uniforms.tPrev.value = rtPrev.texture;
+        // Eased, as the wireframe's own front.
+        quadMat.uniforms.uWipe.value = wipeT * wipeT * (3 - 2 * wipeT) * 1.08;
+      } else if (wipeFrom) {
+        wipeFrom = null;
+        quadMat.uniforms.uWipe.value = 2;
+        quadMat.uniforms.tPrev.value = null;
+        rtPrev?.dispose();
+        rtPrev = null;
+      }
       renderer.setRenderTarget(prevTarget);
       renderer.setClearColor(clear, prevAlpha);
       renderer.autoClear = prevAuto;
     },
     dispose() {
+      rtPrev?.dispose();
       rtScene?.depthTexture?.dispose();
       rtScene?.dispose();
       rtBlur?.dispose();
