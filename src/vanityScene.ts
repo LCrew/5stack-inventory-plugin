@@ -46,7 +46,7 @@ import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFL
 import { getAssetOrigin, withAssetVersion } from "./api";
 import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
-import { uploadAcrossFrames } from "./bitmapTexture";
+import { programsReady, uploadAcrossFrames } from "./bitmapTexture";
 
 type Three = typeof ThreeNS;
 
@@ -534,7 +534,83 @@ async function buildPreview(
  * arrived (measured, 2026-12-08). Bound to a like target and spread over
  * frames, the work lands while the wireframe stand-in is still rising.
  */
-async function compileForBackdrop(THREE: Three, renderer: ThreeNS.WebGLRenderer, scene: ThreeNS.Scene, camera: ThreeNS.Camera) {
+/** The reflection probe's cube size; the scene's programs are compiled for an
+ *  environment of exactly this size (see loadVanity). */
+const PROBE_SIZE = 256;
+
+const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+/**
+ * A black stand-in for a PMREM of PROBE_SIZE: an empty render target of the
+ * same size, format and mapping as PMREMGenerator's own output (its
+ * _createRenderTarget), which is all a program's defines read (the image's
+ * height). Allocated, never drawn: WebGL hands it out zeroed.
+ */
+export function cubeUvStandIn(THREE: Three, renderer: ThreeNS.WebGLRenderer): ThreeNS.WebGLRenderTarget {
+  const lodMax = Math.floor(Math.log2(PROBE_SIZE));
+  const size = 2 ** lodMax;
+  const rt = new THREE.WebGLRenderTarget(3 * Math.max(size, 16 * 7), 4 * size, {
+    magFilter: THREE.LinearFilter,
+    minFilter: THREE.LinearFilter,
+    generateMipmaps: false,
+    type: THREE.HalfFloatType,
+    format: THREE.RGBAFormat,
+    colorSpace: THREE.LinearSRGBColorSpace,
+    depthBuffer: false,
+  });
+  rt.texture.mapping = THREE.CubeUVReflectionMapping;
+  rt.texture.name = "PMREM.cubeUv.standIn";
+  keepRendererState(THREE, renderer, () => renderer.initRenderTarget(rt));
+  return rt;
+}
+
+/** `fn`, with the shared renderer's target and clear put back after it: other
+ *  viewers draw between this loader's awaits. */
+function keepRendererState<T>(THREE: Three, renderer: ThreeNS.WebGLRenderer, fn: () => T): T {
+  const target = renderer.getRenderTarget();
+  const face = renderer.getActiveCubeFace();
+  const mip = renderer.getActiveMipmapLevel();
+  const clear = renderer.getClearColor(new THREE.Color());
+  const alpha = renderer.getClearAlpha();
+  try {
+    return fn();
+  } finally {
+    renderer.setRenderTarget(target, face, mip);
+    renderer.setClearColor(clear, alpha);
+  }
+}
+
+/**
+ * CubeCamera.update, ONE FACE A FRAME: the same six renders (and the mipmaps
+ * after the last), each in its own synchronous stretch with the shared
+ * renderer's state put back, so no frame of any viewer draws the cut six times.
+ */
+async function captureCubeAcrossFrames(THREE: Three, renderer: ThreeNS.WebGLRenderer, scene: ThreeNS.Scene, cube: ThreeNS.CubeCamera, clear: ThreeNS.Color) {
+  if (cube.parent === null) cube.updateMatrixWorld();
+  if (cube.coordinateSystem !== renderer.coordinateSystem) {
+    cube.coordinateSystem = renderer.coordinateSystem;
+    cube.updateCoordinateSystem();
+  }
+  const rt = cube.renderTarget;
+  const mipmaps = rt.texture.generateMipmaps;
+  rt.texture.generateMipmaps = false;
+  const cams = cube.children as ThreeNS.Camera[];
+  for (let i = 0; i < 6; i++) {
+    keepRendererState(THREE, renderer, () => {
+      const xr = renderer.xr.enabled;
+      renderer.xr.enabled = false;
+      // Mipmaps are made as the last face's render ends.
+      if (i === 5) rt.texture.generateMipmaps = mipmaps;
+      renderer.setClearColor(clear, 1);
+      renderer.setRenderTarget(rt, i, 0);
+      renderer.render(scene, cams[i]);
+      renderer.xr.enabled = xr;
+    });
+    if (i < 5) await nextFrame();
+  }
+}
+
+async function compileForBackdrop(THREE: Three, renderer: ThreeNS.WebGLRenderer, scene: ThreeNS.Scene, camera: ThreeNS.Camera): Promise<ThreeNS.Object3D[]> {
   const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType });
   const seen = new Set<string>();
   const objects: ThreeNS.Object3D[] = [];
@@ -559,6 +635,61 @@ async function compileForBackdrop(THREE: Three, renderer: ThreeNS.WebGLRenderer,
       slice = performance.now();
     }
   }
+  rt.dispose();
+  return objects;
+}
+
+/** A layer nothing else draws on: warmDraws' private view of the scene. */
+const WARM_LAYER = 31;
+
+/**
+ * ONE DRAW OF EACH PROGRAM (and of every object), before the scene is shown. A linked program is
+ * not the whole first-draw cost: WebKit's Metal backend builds a pipeline per
+ * program and target format on the first draw that needs one, and Cobblestone
+ * (172 materials) spent 279 ms building them in the frame that showed it and
+ * 301 ms in the reflection capture's first face (2026-12-09). So each
+ * object is drawn once, two to a draw and as many draws as fit 8 ms of a
+ * frame, into a 4×4 target of the
+ * backdrop's own formats (VanityBackdrop's rtScene: HalfFloat colour, a depth
+ * texture, no MSAA) — on a private layer, with the scene's lights on it too so
+ * every program is the one the backdrop will use.
+ */
+async function warmDraws(THREE: Three, renderer: ThreeNS.WebGLRenderer, scene: ThreeNS.Scene, objects: ThreeNS.Object3D[]) {
+  const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, depthTexture: new THREE.DepthTexture(4, 4) });
+  const cam = new THREE.PerspectiveCamera(60, 1, 0.05, 400);
+  cam.layers.set(WARM_LAYER);
+  const lights: ThreeNS.Object3D[] = [];
+  scene.traverse((o) => {
+    if ((o as ThreeNS.Light).isLight) lights.push(o);
+  });
+  let slice = performance.now();
+  for (let i = 0; i < objects.length; ) {
+    const batch: [ThreeNS.Object3D, boolean][] = [];
+    while (i < objects.length && batch.length < 2) {
+      const o = objects[i++];
+      batch.push([o, o.frustumCulled]);
+      o.layers.enable(WARM_LAYER);
+      o.frustumCulled = false;
+    }
+    for (const l of lights) l.layers.enable(WARM_LAYER);
+    try {
+      keepRendererState(THREE, renderer, () => {
+        renderer.setRenderTarget(rt);
+        renderer.render(scene, cam);
+      });
+    } finally {
+      for (const [o, culled] of batch) {
+        o.layers.disable(WARM_LAYER);
+        o.frustumCulled = culled;
+      }
+      for (const l of lights) l.layers.disable(WARM_LAYER);
+    }
+    if (performance.now() - slice > 8) {
+      await nextFrame();
+      slice = performance.now();
+    }
+  }
+  rt.depthTexture?.dispose();
   rt.dispose();
 }
 
@@ -722,33 +853,50 @@ async function loadVanity(
   scene.updateMatrixWorld(true);
 
   // ---- Reflections at the marker ----------------------------------------------------
-  // Shaders compiled before anything is shown, off the frame that first draws
-  // them where the browser can (KHR_parallel_shader_compile).
-  await compileForBackdrop(THREE, renderer, scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
-  // The renderer is shared and other viewers draw between awaits: its state
-  // is read and put back within this one synchronous stretch.
-  const prevTarget = renderer.getRenderTarget();
-  const prevClear = renderer.getClearColor(new THREE.Color());
-  const prevAlpha = renderer.getClearAlpha();
-  const cubeRT = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
+  // ONE SET OF PROGRAMS, compiled before anything is shown. The scene's own
+  // wet stone reflects the probe captured below, and an environment's size is
+  // part of every program (CUBEUV_TEXEL_*): compiled without one and then with
+  // it, the scene was compiled twice, the second time in the frames just
+  // before it appeared (WebKit, 2026-12-09: ten links and the capture in one
+  // 120 ms frame). So it stands in a black environment of the probe's own
+  // size (PROBE_SIZE) from the start — black reflects nothing, so the capture
+  // sees what it saw without one — and the probe then replaces it with no
+  // program changing.
+  //
+  // And every program LINKED before anything draws with it: a first draw that
+  // finds one still linking waits for it on the main thread (WebKit: a 757 ms
+  // frame on a cold start). compile() only issues the work; programsReady
+  // waits on KHR_parallel_shader_compile's completion flag without blocking.
+  const before = new Set<unknown>(renderer.info.programs ?? []);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileCubemapShader();
+  const standIn = cubeUvStandIn(THREE, renderer);
+  scene.environment = standIn.texture;
+  scene.environmentIntensity = tune.envSelf;
+  const programmed = await compileForBackdrop(THREE, renderer, scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
+  await programsReady(renderer, before);
+  // The objects that carry a program first (their pipelines), then the rest
+  // (their vertex buffers, which also go up on a first draw: Cobblestone's
+  // 406 meshes put the whole 24 MB cut on the GPU in the frame that showed it).
+  const drawn = new Set(programmed);
+  const rest: ThreeNS.Object3D[] = [];
+  scene.traverse((o) => {
+    if ((o as ThreeNS.Mesh).isMesh && !drawn.has(o)) rest.push(o);
+  });
+  await warmDraws(THREE, renderer, scene, [...programmed, ...rest]);
+  const cubeRT = new THREE.WebGLCubeRenderTarget(PROBE_SIZE, { type: THREE.HalfFloatType });
   const cube = new THREE.CubeCamera(0.05, 400, cubeRT);
   cube.position.copy(marker);
   cube.position.y += pick?.probeLift ?? 0;
-  renderer.setClearColor(sky, 1);
-  cube.update(renderer, scene);
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const env = pmrem.fromCubemap(cubeRT.texture).texture;
+  // A face a frame (six renders of the cut in one frame were most of that
+  // 120 ms), then the filtering in a frame of its own.
+  await captureCubeAcrossFrames(THREE, renderer, scene, cube, sky);
+  await nextFrame();
+  const env = keepRendererState(THREE, renderer, () => pmrem.fromCubemap(cubeRT.texture).texture);
   pmrem.dispose();
   cubeRT.dispose();
-  renderer.setRenderTarget(prevTarget);
-  renderer.setClearColor(prevClear, prevAlpha);
-
-  // The scene's own wet stone reflects the same probe (captured before it
-  // had one, so it reflects the scene once — enough for a sheen).
   scene.environment = env;
-  scene.environmentIntensity = tune.envSelf;
-  // ...which is a new set of programs: compiled now, not on the first frame.
-  await compileForBackdrop(THREE, renderer, scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
+  standIn.dispose();
 
   const rainE = ents.find((e) => e.classname === "info_map_parameters");
   const value: VanityScene = {

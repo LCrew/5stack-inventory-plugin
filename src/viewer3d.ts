@@ -56,7 +56,7 @@ import { hasModel, modelUrlFor } from "./modelAvailability";
 import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrl, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
 import { releaseInputTextures, trimInputTextures } from "./textureBudget";
-import { loadTextureOffThread } from "./bitmapTexture";
+import { loadTextureOffThread, programsReady } from "./bitmapTexture";
 import {
   gltfFullLoader,
   loadAllSidecars,
@@ -79,6 +79,7 @@ import { applyPaintSfx, hasPaintSfx } from "./paintSfx";
 import {
   acquireVanity,
   createVanityBackdrop,
+  cubeUvStandIn,
   dropVanityCache,
   previewVanity,
   releaseVanity,
@@ -15582,6 +15583,8 @@ async function buildViewer(
       weather.setActive(true);
       // For a test rig to wait on.
       container.dataset.weather = [want.rain && "rain", want.frost && "frost"].filter(Boolean).join("+");
+      // The shader the weather makes, ready for the scene it comes with.
+      if (r.vanity && vanityBg && loopStarted) void warmItemForScenes();
     });
   }
   /** `linger`: see releaseVanity — a closing viewer lingers, a switch does not. */
@@ -15701,6 +15704,7 @@ async function buildViewer(
       return;
     }
     vanityHeld = want;
+    if (loopStarted) void warmItemForScenes();
     // A pattern (`*cbble*vanity`) names the map only once the mount's scene
     // index says which one it has; `vanityHeld` keeps the pattern, so a
     // switch away still releases what this acquired.
@@ -15731,11 +15735,103 @@ async function buildViewer(
         previewFor(r, want, map);
         return acquiring;
       })
-      .then((v) => {
+      .then(async (v) => {
         if (disposed || vanityHeld !== want || rigKey !== r.key) return;
         if (!v) return dropVanityPreview(r);
+        await primeForScene(v);
+        if (disposed || vanityHeld !== want || rigKey !== r.key) return;
         showVanity(r, v);
       });
+  }
+  /**
+   * THE ITEM'S PROGRAMS FOR THE SCENE'S REFLECTIONS, before the swap. The
+   * scene brings its own environment (its probe), whose kind and size are
+   * part of every lit program, so the frame that showed the scene used to
+   * relink the weapon's paint shader and its stickers' — the hitch at the
+   * hand-over from the wireframe (WebKit, 2026-12-09: three links, a 176-354
+   * ms frame). Compiled here against the scene's environment, under both
+   * targets the item is drawn to (the composite's HalfFloat target and the
+   * canvas), with the old one put straight back: compile() only issues the
+   * work, the GPU process links in the background while the wireframe keeps
+   * animating, and the swap a few frames later finds the programs linked.
+   * (Not compileAsync: see the first-frame note at the end of buildViewer.)
+   */
+  /** Set as the render loop starts: before it, the first-frame setup warms. */
+  let loopStarted = false;
+  /** The weather states (rain, frost) the item has been warmed for. */
+  const warmedFor = new Set<string>();
+  /**
+   * THE ITEM'S GPU PIPELINES FOR A 3D SCENE, long before the scene arrives.
+   * A linked program is not all of a first draw: WebKit's Metal backend
+   * builds a pipeline for each program and target format on the first draw
+   * that needs one, and the weapon's frosted paint shader under a scene's
+   * reflections took ~250 ms of the frame that showed Cobblestone
+   * (2026-12-09; 27 ms without frost). A program is the same for any
+   * reflections of the same size, so the item is compiled — and drawn once,
+   * into a 4×4 target of the composite's own format (msaaScenePass: HalfFloat,
+   * COMPOSER_MSAA samples) — under a black stand-in of a scene probe's size
+   * (cubeUvStandIn). Done before the first frame when the viewer opens on a 3D
+   * scenery (behind the spinner), when the weather that changes the shader
+   * comes on, and as one is picked in an open viewer; once per weather state.
+   */
+  async function warmItemForScenes() {
+    if (disposed || opts?.still || !gradeWanted) return;
+    const key = `${weatherNow.rain ? "r" : ""}${weatherNow.frost ? "f" : ""}|${!!weather?.uniforms.uFrostTex.value}`;
+    if (warmedFor.has(key)) return;
+    warmedFor.add(key);
+    const standIn = cubeUvStandIn(THREE, renderer);
+    const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: COMPOSER_MSAA });
+    const programsBefore = new Set<unknown>(renderer.info.programs ?? []);
+    const under = (fn: () => void) => {
+      const env = scene.environment;
+      const target = renderer.getRenderTarget();
+      try {
+        scene.environment = standIn.texture;
+        fn();
+      } catch {
+        // The scene's first frame builds them, as it always did.
+      } finally {
+        scene.environment = env;
+        renderer.setRenderTarget(target);
+      }
+    };
+    under(() => {
+      renderer.setRenderTarget(rt);
+      renderer.compile(scene, camera);
+    });
+    await programsReady(renderer, programsBefore, 3000);
+    if (!disposed) {
+      under(() => {
+        renderer.setRenderTarget(rt);
+        renderer.render(scene, camera);
+      });
+    }
+    rt.dispose();
+    standIn.dispose();
+  }
+  async function primeForScene(v: VanityScene) {
+    if (scene.environment === v.env) return;
+    const programsBefore = new Set<unknown>(renderer.info.programs ?? []);
+    const before = scene.environment;
+    const target = renderer.getRenderTarget();
+    const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType });
+    try {
+      scene.environment = v.env;
+      renderer.setRenderTarget(rt);
+      renderer.compile(scene, camera);
+      renderer.setRenderTarget(null);
+      renderer.compile(scene, camera);
+    } catch {
+      // The swap's first frame compiles them, as it always did.
+    } finally {
+      scene.environment = before;
+      renderer.setRenderTarget(target);
+      rt.dispose();
+    }
+    // Linked (KHR_parallel_shader_compile's flag, polled — never the
+    // blocking LINK_STATUS query), at most 2 s; then one frame.
+    await programsReady(renderer, programsBefore, 2000);
+    await new Promise<void>((res) => requestAnimationFrame(() => res()));
   }
   applyVanity(rig);
 
@@ -17976,6 +18072,9 @@ async function buildViewer(
       }
       if (PERF && texLog.length) console.log(`[viewer3d perf] texture uploads at mount:\n  ${texLog.join("\n  ")}`);
     }
+    // A viewer opening on a 3D scenery: the item's pipelines for it now,
+    // behind the spinner, not in the frame that shows the scene.
+    if (rig.vanity && vanityBg && !opts?.noBackdrop) await warmItemForScenes();
     mt.mark("tex");
     // The caller may have moved on while the driver worked — a 2D/3D flip, a
     // slot change. The viewer is fully built by now, so it has to go through
@@ -17983,6 +18082,7 @@ async function buildViewer(
     // liveViewers count all outlive it.
     if (signal.aborted && !disposed) handle.dispose();
     throwIfAborted(signal);
+    loopStarted = true;
     renderLoop();
   }
   // A pet MOUNTS on its idle (see liveClip) and only then moves to the clip it

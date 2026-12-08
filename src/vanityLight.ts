@@ -51,6 +51,7 @@
  */
 import type * as ThreeNS from "three";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { programsReady, uploadAcrossFrames } from "./bitmapTexture";
 
 type Three = typeof ThreeNS;
 
@@ -430,7 +431,16 @@ export async function applySceneLighting(
   let shadowMap: ThreeNS.WebGLRenderTarget | null = null;
   if (sunShadowMap) {
     const size = Math.min(4096, opts.renderer.capabilities.maxTextureSize);
-    shadowMap = new THREE.WebGLRenderTarget(size, size, { depthTexture: new THREE.DepthTexture(size, size, THREE.UnsignedIntType), depthBuffer: true });
+    // Only the depth is read. The colour attachment every target has is one
+    // byte a texel (RedFormat), not four: at 4096² that was 64 MB of GPU
+    // memory per scene nothing looked at (an iPhone's budget, 2026-12-09).
+    shadowMap = new THREE.WebGLRenderTarget(size, size, {
+      depthTexture: new THREE.DepthTexture(size, size, THREE.UnsignedIntType),
+      depthBuffer: true,
+      format: THREE.RedFormat,
+      type: THREE.UnsignedByteType,
+      generateMipmaps: false,
+    });
     shadowMap.texture.minFilter = shadowMap.texture.magFilter = THREE.NearestFilter;
     shadowMap.depthTexture!.minFilter = shadowMap.depthTexture!.magFilter = THREE.NearestFilter;
     const stage = new THREE.Scene();
@@ -477,6 +487,19 @@ export async function applySceneLighting(
       } else mesh.material = solid;
     });
     const r = opts.renderer;
+    // Drawn warm: the cut-outs' leaves on the GPU and the two depth programs
+    // linked before the one frame that renders it. Cold, that frame uploaded
+    // 1-2K textures and linked inside it (WebKit, 2026-12-09: 114 ms, 58 ms)
+    // while the wireframe stand-in was meant to be animating.
+    await uploadAcrossFrames(r, [...cutouts.values()].map((c) => (c as ThreeNS.MeshBasicMaterial).map));
+    {
+      const before = new Set<unknown>(r.info.programs ?? []);
+      const prev = r.getRenderTarget();
+      r.setRenderTarget(shadowMap);
+      r.compile(stage, cam);
+      r.setRenderTarget(prev);
+      await programsReady(r, before);
+    }
     const prevTarget = r.getRenderTarget();
     const prevAuto = r.autoClear;
     r.autoClear = true;

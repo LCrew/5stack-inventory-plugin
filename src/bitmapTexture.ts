@@ -289,6 +289,20 @@ export async function uploadAcrossFrames(
   }
 }
 
+/**
+ * Until every program created since `since` (a snapshot of renderer.info
+ * .programs) has LINKED — KHR_parallel_shader_compile's completion flag,
+ * polled without blocking; without the extension three reports them ready at
+ * once — or `capMs` has passed.
+ */
+export async function programsReady(renderer: import("three").WebGLRenderer, since: ReadonlySet<unknown>, capMs = 4000): Promise<void> {
+  const fresh = ((renderer.info.programs ?? []) as unknown as { isReady?: () => boolean }[]).filter((p) => !since.has(p));
+  const t0 = performance.now();
+  while (fresh.some((p) => p.isReady && !p.isReady()) && performance.now() - t0 < capMs) {
+    await new Promise((r) => setTimeout(r, 16));
+  }
+}
+
 /** Every texture a shader material's uniforms hold. */
 export function uniformTextures(mat: import("three").Material | null | undefined): import("three").Texture[] {
   const u = (mat as import("three").ShaderMaterial | null | undefined)?.uniforms;
