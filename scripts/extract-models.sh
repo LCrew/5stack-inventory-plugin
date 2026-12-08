@@ -2050,9 +2050,10 @@ def rss_mb(pid):
         pass
     return 0
 
-def run(args, budget_mb=None, timeout=3600, cmd=None, extra_env=None):
+def run(args, budget_mb=None, timeout=3600, cmd=None, extra_env=None, done=None):
     """The CLI (or `cmd`, a whole argv), watched: stopped past budget_mb
-    resident, or past timeout."""
+    resident, or past timeout — or, given `done`, as soon as done() says
+    what was wanted is written."""
     t = time.time()
     env = dict(os.environ, **(extra_env or {}))
     if not cmd and budget_mb:
@@ -2060,11 +2061,12 @@ def run(args, budget_mb=None, timeout=3600, cmd=None, extra_env=None):
         # native side (texture decode) under the watchdog's budget.
         env.update(DOTNET_gcServer="0", DOTNET_GCConserveMemory="7",
                    DOTNET_GCHeapHardLimit=hex(int(budget_mb * 0.7) * 1024 * 1024))
+        env.update(extra_env or {})
     p = subprocess.Popen(cmd or [CLI, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
     out = []
     reader = threading.Thread(target=lambda: out.append(p.stdout.read()), daemon=True)
     reader.start()
-    peak, stopped = 0, None
+    peak, stopped, ticks = 0, None, 0
     while p.poll() is None:
         peak = max(peak, rss_mb(p.pid))
         if budget_mb and peak > budget_mb:
@@ -2073,6 +2075,11 @@ def run(args, budget_mb=None, timeout=3600, cmd=None, extra_env=None):
             break
         if time.time() - t > timeout:
             stopped = f"stopped after {timeout}s"
+            p.kill()
+            break
+        ticks += 1
+        if done and ticks % 4 == 0 and done():
+            stopped = f"stopped once its GLB was written, at {peak} MB resident"
             p.kill()
             break
         time.sleep(0.25)
@@ -2095,6 +2102,81 @@ def glb_images(path):
     except Exception:
         return set()
     return {os.path.basename(i.get("uri") or "") for i in doc.get("images", []) or [] if i.get("uri")}
+
+def glb_complete(path):
+    """A GLB written to its end: the length its header states is the file's,
+    and the JSON chunk reads. A killed export can leave one half-written."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+        if len(head) < 12 or head[:4] != b"glTF" or struct.unpack_from("<I", head, 8)[0] != os.path.getsize(path):
+            return False
+        return bool((glb_json(path) or {}).get("meshes"))
+    except Exception:
+        return False
+
+def png_complete(path):
+    """A PNG written to its end (IEND last), not one cut off by a kill."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(-12, 2)
+            return fh.read(12)[4:8] == b"IEND"
+    except OSError:
+        return False
+
+# A WHOLE MAP (de_cbble: no vanity package, see synth_spot) is ten times a
+# vanity scene's export, and its textured export does not fit the box's usual
+# budget: the CLI keeps every texture it has written until it exits (+~7 MB
+# each, 678 for de_cbble), past 8 GB before it is done. Its GLB, though, is
+# complete at ~6-6.5 GB, the textures streaming out alongside. So a whole
+# map's textured export gets a little more room (MAP_MAX_MB, never more than
+# two fifths of what is free) and is STOPPED as soon as its GLB is written;
+# the textures it had not written yet are decoded on their own afterwards
+# (fill_textures), 30 to a CLI run. Frequent small collections (gen0 64 MB)
+# and one core keep the native side from running ahead of the collector.
+MAP_MAX_MB = int(os.environ.get("SCENE_MAP_MAX_MB", "7680"))
+MAP_DOTNET = {"DOTNET_GCgen0size": hex(64 * 1024 * 1024), "DOTNET_PROCESSOR_COUNT": "1",
+              "DOTNET_GCHeapHardLimit": hex(4200 * 1024 * 1024)}
+
+def fill_textures(vpk, doc, raw):
+    """The export images not on the mount after a stopped export, decoded
+    from each material's own .vtex (the export names a colour or normal image
+    by its .vtex's base name; the packed `_orm_` ones it composes are not
+    made — a cut material without one is drawn by constants, see
+    scene-lite's liteMaterial). RGB is the export's to the byte; the alpha
+    is CS2's (the export writes 255 where a material draws opaque), which an
+    opaque material does not read. Returns (names written, names left out)."""
+    by_stem = {}
+    for m in doc.get("materials", []) or []:
+        for v in (((m.get("extras") or {}).get("vmat") or {}).get("TextureParams") or {}).values():
+            if isinstance(v, str) and v.endswith(".vtex"):
+                by_stem.setdefault(os.path.splitext(os.path.basename(v))[0], v)
+    want, left = {}, []
+    for img in doc.get("images", []) or []:
+        base = os.path.basename(img.get("uri") or "")
+        stem = os.path.splitext(base)[0]
+        if not base or (img.get("uri") or "").startswith("data:"):
+            continue
+        if os.path.exists(os.path.join(DEST, base)) or os.path.exists(os.path.join(DEST, stem + ".webp")):
+            continue
+        if stem in by_stem:
+            want[base] = by_stem[stem]
+        else:
+            left.append(base)
+    written = []
+    tmp = os.path.join(raw, "fill_tex")
+    todo = dict(want)
+    for pkg in (PAK, vpk):
+        if not todo or not os.path.exists(pkg):
+            continue
+        cli_decode(pkg, sorted({v + "_c" for v in todo.values()}), tmp)
+        for base, vtex in list(todo.items()):
+            hits = [h for h in decoded(tmp, vtex + "_c") if h.lower().endswith(".png")]
+            if hits and png_complete(hits[0]):
+                shutil.copyfile(hits[0], os.path.join(DEST, base))
+                written.append(base)
+                del todo[base]
+    return written, left + sorted(todo)
 
 # VANITY_KEEP_OTHERS=1: a run for one map leaves the other scenes alone.
 stale = [] if os.environ.get("VANITY_KEEP_OTHERS") == "1" else [
@@ -2456,14 +2538,28 @@ for name in MAPS:
                 break  # the full export worked: no need for the fallback
             out_dir = os.path.join(raw, label)
             os.makedirs(out_dir, exist_ok=True)
-            r = run(["-i", vpk, "-o", out_dir, "-d", "-f", world, *flags], budget, 3600)
+            biggest = lambda: max(glob.glob(os.path.join(out_dir, "**", "*.glb"), recursive=True), key=os.path.getsize, default=None)
+            if label == "textured" and "vanity" not in name:
+                # A whole map: see MAP_MAX_MB.
+                map_budget = min(MAP_MAX_MB, report["memAvailableMB"] * 2 // 5)
+                r = run(["-i", vpk, "-o", out_dir, "-d", "-f", world, *flags], map_budget, 3600, extra_env=MAP_DOTNET,
+                        done=lambda: (lambda g: bool(g) and os.path.getsize(g) > 1e6 and glb_complete(g))(biggest()))
+                r["budgetMB"] = map_budget
+            else:
+                r = run(["-i", vpk, "-o", out_dir, "-d", "-f", world, *flags], budget, 3600)
             glbs = sorted(glob.glob(os.path.join(out_dir, "**", "*.glb"), recursive=True), key=os.path.getsize, reverse=True)
             r["glbs"] = [[os.path.relpath(g, out_dir), os.path.getsize(g)] for g in glbs[:10]]
             report.setdefault("export", {})[label] = r
             save()
             print(f"---   {name} [{label}]: exit {r['exitCode']}, {r['seconds']}s, peak {r['peakMB']} MB"
                   + (f" — {r['stopped']}" if r["stopped"] else "") + (f", GLB {glbs[0] and os.path.getsize(glbs[0]) / 1e6:.1f}MB" if glbs else ", no GLB"))
-            if not glbs or r["stopped"]:
+            # A stopped textured export whose GLB was written to its end is
+            # used: the textures it left out are decoded below.
+            partial = label == "textured" and bool(glbs) and bool(r["stopped"]) and glb_complete(glbs[0])
+            if partial:
+                r["partial"] = True
+                print(f"---   {name} [textured]: the GLB is whole; the textures it had not written are decoded one by one")
+            if not glbs or (r["stopped"] and not partial):
                 continue
             src = glbs[0]
             doc = glb_json(src) or {}
@@ -2481,6 +2577,8 @@ for name in MAPS:
                         continue
                     tgt = os.path.join(DEST, os.path.basename(uri))
                     found = next(iter(glob.glob(os.path.join(out_dir, "**", os.path.basename(uri)), recursive=True)), None)
+                    if found and partial and found.lower().endswith(".png") and not png_complete(found):
+                        found = None  # cut off by the stop: decoded again below
                     if found:
                         tex_bytes += os.path.getsize(found)
                         if not os.path.exists(tgt) and not os.path.exists(tgt[:-4] + ".webp"):
@@ -2489,6 +2587,13 @@ for name in MAPS:
                             copied_names.append(os.path.basename(uri))
                     else:
                         missing += 1
+                if partial:
+                    filled, left = fill_textures(vpk, doc, raw)
+                    copied_names += filled
+                    copied += len(filled)
+                    missing = len(left)
+                    info["filledTextures"] = len(filled)
+                    print(f"---   {name}: decoded {len(filled)} textures the export had not written; {len(left)} left out (packed ORM: constants)")
                 # What this scene ADDED to the mount: the only textures removing
                 # it may take away again.
                 report["copiedTextures"] = copied_names

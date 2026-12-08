@@ -563,7 +563,7 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   cs2Scene(
     "cs2-cobblestone-3d",
     "Cobblestone · 3D",
-    "CS2's own Cobblestone inspect scene, live in 3D, with frost.",
+    "CS2's Cobblestone, live in 3D — the snowy courtyard of the game's own map picture — with frost.",
     null,
     {
       ...COBBLESTONE_LIGHT,
