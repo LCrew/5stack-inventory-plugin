@@ -3,12 +3,11 @@
 // deck of picture cards rather than a line in the settings panel.
 //
 // The same choice as the settings panel's "Lighting" (the `env` dev choice):
-// picking here writes it, so the two never disagree. Two decks: the 3D SCENES
+// picking here writes it, so the two never disagree. One deck: the 3D SCENES
 // (CS2's inspect scenes, live — listed only once this mount has exported
-// them) and, above them, each one's PICTURE (CS2's own screenshot of that map,
-// still behind the item — instant). Nothing else (user, 2026-12-08): CS2's own
-// lighting, and a picture with no 3D scene (Italy (alley); Cobblestone until
-// its scene is exported), are picked in the settings panel. The studio rigs
+// them). The pictures (CS2's own screenshots), CS2's own lighting and the
+// studio rigs left the deck (user, 2026-12-08): the settings panel has them.
+// The studio rigs
 // are not offered anywhere (ViewerEnvironment.scenery). Each card is a screenshot
 // of the same AK-47 under that scenery (src/assets/scenery/<key>.webp, taken
 // from the live viewer), with what the scenery does to an item marked in its
@@ -23,7 +22,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Box, ChevronDown, Droplets, Image as ImageIcon, Move3d, Snowflake } from "lucide-vue-next";
 import { choiceValue, choicesVersion, setChoice } from "../devFlags";
-import { SCENERIES, VIEWER_ENVIRONMENTS, pictureOf, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
+import { SCENERIES, VIEWER_ENVIRONMENTS, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
 import { isScenePattern, resolveSceneMap, sceneIndex } from "../sceneIndex";
 import { loadIndexedScenes } from "../indexedScenes";
 import { sceneryCard } from "../sceneryCards";
@@ -98,20 +97,10 @@ void checkScenes();
 const groups = computed(() => {
   // Re-read when the runtime sceneries land (they bump the choices).
   void choicesVersion.value;
+  // 3D SCENES ONLY (user, 2026-12-08): the pictures — CS2's screenshots — left
+  // the deck; they and CS2's own lighting are still in the settings panel.
   const scenes = SCENERIES.filter((e) => e.scenery === "3d" && (e.key === current.value || onMount.value?.has(e.key)));
-  const paired =
-    onMount.value && !scenes.length
-      ? SCENERIES.filter((e) => e.scenery === "picture")
-      : scenes.map(pictureOf).filter((e): e is ViewerEnvironment => !!e);
-  // The picture in force stays offered even when its 3D scene is not on the
-  // mount (the admin unticked Italy's): a deck that hides the current pick
-  // reads as the setting having been lost, and there would be no way back to it.
-  const cur = currentEnv.value;
-  const pictures = cur.scenery === "picture" && !paired.some((e) => e.key === cur.key) ? [cur, ...paired] : paired;
-  return [
-    { key: "picture", title: "Pictures", note: "CS2's own screenshots · instant", cards: pictures },
-    { key: "3d", title: "3D scenes", note: "CS2's inspect scenes, live · heavier", cards: scenes },
-  ].filter((g) => g.cards.length);
+  return [{ key: "3d", title: "3D scenes", note: "CS2's inspect scenes, live", cards: scenes }].filter((g) => g.cards.length);
 });
 
 const open = ref(false);

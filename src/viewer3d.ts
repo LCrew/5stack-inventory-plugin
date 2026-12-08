@@ -15619,15 +15619,6 @@ async function buildViewer(
     envBase.setFromEuler(scene.environmentRotation);
     vanityViewDefault = r.vanity.view;
     applyVanityView();
-    // A scene no preset was written for (cs2-scene-<map>, an admin's pick)
-    // rains as its own map says — info_map_parameters' envrainstrength, which
-    // Train's sets to 1 — on the weapon too, as the hand-made presets do
-    // (Ancient (night)). Written onto the preset itself, so the Scenery
-    // picker's rain mark shows from here on.
-    if (isIndexedSceneKey(r.key) && r.vanity && !r.vanity.rain && (v.rain?.strength ?? 0) > 0) {
-      r.vanity.rain = true;
-      applyWeather(r);
-    }
     if (weather) {
       weather.uniforms.uRainOrigin.value.copy(v.marker);
       weather.uniforms.uRainSpeed.value = v.rain?.strength || RAIN_DEFAULTS.speed;

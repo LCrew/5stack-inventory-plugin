@@ -637,12 +637,20 @@ export function presetCoversScene(map: string): boolean {
   return VIEWER_ENVIRONMENTS.some((e) => !!e.vanity && mapMatches(e.vanity.map, map));
 }
 
+/**
+ * THE WET MAPS: the scenes whose weapon wears CS2's rain — Ancient (day and
+ * night) and Train (user, 2026-12-08). Decided by name rather than read off a
+ * loaded scene, so the deck's rain mark is right before the scene is opened;
+ * and Anubis, whose map parameters carry wetness for its canals, stays dry.
+ */
+const WET_SCENES = /^de_(ancient|ancient_night|train)_vanity$/;
+
 /** The preset for a scene no preset names. */
 export function indexedScenePreset(map: string): ViewerEnvironment {
   const label = vanityMapLabel(map);
   return cs2Scene(`${INDEXED_SCENE_PREFIX}${map}`, `${label} · 3D`, `CS2's own ${label} inspect scene, live in 3D.`, null, {
     // The reflections a touch over the scene's own, as Ancient's and Italy's.
-    vanity: { map, env: 1.4 },
+    vanity: { map, env: 1.4, ...(WET_SCENES.test(map) ? { rain: true } : {}) },
   });
 }
 
