@@ -2407,10 +2407,17 @@ def parse_ents(text):
     return out
 
 SYNTH_SPOT_LUMP = "synthetic/inspect_spot.vents"
-# Which screenshot camera a map's slot is made from: the one CS2 shot the
-# map's play-menu picture from (de_cbble: `[PR#]screenshot`, the snowy
-# courtyard of panorama/images/map_icons/screenshots/1080p/de_cbble.png).
-SYNTH_SPOT_DEFAULTS = {"de_cbble": "screenshot"}
+# Where a map's slot is made: a screenshot camera's name, or `@x:y:z:yaw:pitch`
+# (Source units and degrees; pitch < 0 looks up). de_cbble: the queen's statue
+# on Bombsite B with the round towers and the gatehouse behind it (user,
+# 2026-12-08), after CS2's own `[PR#]screenshot_1` (-170, -799, -72; yaw 343,
+# pitch -30), which looks up at the statue from the low west side of the
+# plaza. Here 1.3 m south of it, so the flower bed's corner column (-50, -750)
+# is out of frame; ~1.4 m over the floor (-111); turned to yaw 2 so the
+# statue stands right of the weapon; tilted up 21° so it shows whole. The
+# first cut (`screenshot`, the courtyard of the play-menu picture) looked
+# 30 m and more down the map, where a cut breaks buildings up.
+SYNTH_SPOT_DEFAULTS = {"de_cbble": "@-160:-850:-56:2:-21"}
 
 def synth_spot(name, texts):
     """An inspect slot for a map that has none: `[PR#]item` and a level, 35°
@@ -2433,30 +2440,44 @@ def synth_spot(name, texts):
         return None
     spec = dict(kv.split("=", 1) for kv in os.environ.get("SCENE_SPOT", "").split(",") if "=" in kv).get(name) \
         or SYNTH_SPOT_DEFAULTS.get(name, "")
-    want, _, lift = spec.partition("/")
-    try:
-        lift = float(lift or 0)
-    except ValueError:
-        lift = 0.0
-    pick = next((c for c in cams if want and c["targetname"] == f"[PR#]{want}"), None) \
-        or min(cams, key=lambda c: abs(c["angles"][0]))
-    ox, oy, oz = pick["origin"]
-    oz += lift
-    yaw = pick["angles"][1]
-    fx, fy = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
-    ix, iy = ox + fx * 48, oy + fy * 48
-    print(f"---   {name}: no inspect slot; made one from {pick['targetname']} at ({ox:.0f}, {oy:.0f}, {oz:.0f}), yaw {yaw:.1f}")
+    pitch = 0.0
+    if spec.startswith("@"):
+        try:
+            ox, oy, oz, yaw, *rest = [float(v) for v in spec[1:].split(":")]
+            pitch = rest[0] if rest else 0.0
+            label = f"SCENE_SPOT {spec}"
+        except ValueError:
+            print(f"!!   {name}: SCENE_SPOT {spec!r} is not @x:y:z:yaw[:pitch]")
+            return None
+    else:
+        want, _, lift = spec.partition("/")
+        try:
+            lift = float(lift or 0)
+        except ValueError:
+            lift = 0.0
+        pick = next((c for c in cams if want and c["targetname"] == f"[PR#]{want}"), None) \
+            or min(cams, key=lambda c: abs(c["angles"][0]))
+        ox, oy, oz = pick["origin"]
+        oz += lift
+        yaw = pick["angles"][1]
+        label = pick["targetname"]
+    # The item 48 inches along the camera's view, tilt included: the viewer
+    # takes the camera's elevation over the item from where the two stand.
+    cp, sp = math.cos(math.radians(pitch)), math.sin(math.radians(pitch))
+    fx, fy = math.cos(math.radians(yaw)) * cp, math.sin(math.radians(yaw)) * cp
+    ix, iy, iz = ox + fx * 48, oy + fy * 48, oz - sp * 48
+    print(f"---   {name}: no inspect slot; made one from {label} at ({ox:.0f}, {oy:.0f}, {oz:.0f}), yaw {yaw:.1f}, pitch {pitch:.1f}")
     return (
         "====900001====\n"
         "classname csgo_item_previewmodel\n"
         'targetname "[PR#]item"\n'
-        f"origin [ {ix:.3f}, {iy:.3f}, {oz:.3f} ]\n"
+        f"origin [ {ix:.3f}, {iy:.3f}, {iz:.3f} ]\n"
         f"angles [ 0.0, {(yaw + 90) % 360:.3f}, 0.0 ]\n"
         "====900002====\n"
         "classname point_camera_vertical_fov\n"
         'targetname "[PR#]cam_default"\n'
         f"origin [ {ox:.3f}, {oy:.3f}, {oz:.3f} ]\n"
-        f"angles [ 0.0, {yaw:.3f}, 0.0 ]\n"
+        f"angles [ {pitch:.3f}, {yaw:.3f}, 0.0 ]\n"
         "VerticalFOV 35.0\n"
     )
 
