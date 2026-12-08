@@ -430,7 +430,11 @@ export async function applySceneLighting(
   // direction over everything the scene holds; leaves cut out by their alpha.
   let shadowMap: ThreeNS.WebGLRenderTarget | null = null;
   if (sunShadowMap) {
-    const size = Math.min(4096, opts.renderer.capabilities.maxTextureSize);
+    // 2048² on a phone (coarse pointer): 16 MB of depth rather than 64, where
+    // memory is what the tab is killed over; the backdrop is drawn smaller
+    // there too.
+    const coarse = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
+    const size = Math.min(coarse ? 2048 : 4096, opts.renderer.capabilities.maxTextureSize);
     // Only the depth is read. The colour attachment every target has is one
     // byte a texel (RedFormat), not four: at 4096² that was 64 MB of GPU
     // memory per scene nothing looked at (an iPhone's budget, 2026-12-09).

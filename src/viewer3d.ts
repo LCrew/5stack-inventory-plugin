@@ -666,7 +666,12 @@ function loadPlate(THREE: ThreeBundle["THREE"], url: string): Promise<import("th
 
 function getSharedGL(THREE: ThreeBundle["THREE"]): SharedGL {
   if (sharedGL) return sharedGL;
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  // No multisampled drawing buffer on a phone: everything there is drawn
+  // through the composer (grade and bloom are on by default), whose own
+  // multisampled target (COMPOSER_MSAA) does the edges, so the canvas's ~50 MB
+  // of samples at an iPhone's 2x went unused — on the device whose memory the
+  // tab was being killed over (case openings, 2026-12-09).
+  const renderer = new THREE.WebGLRenderer({ antialias: !COARSE_POINTER, alpha: true });
   /**
    * A FLOOR, NOT A CAP — `max(1.5, min(dpr, 3))`.
    *
