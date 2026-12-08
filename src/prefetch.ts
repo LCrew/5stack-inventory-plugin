@@ -63,6 +63,9 @@ import {
 import type { GltfVariant } from "./viewer3d";
 import { viewer3d, viewerStats } from "./viewer3dLazy";
 import { isQuadModel, resolveViewerModel, resolveViewerModelSync } from "./viewerModel";
+import { choiceValue } from "./devFlags";
+import { isIndexedSceneKey } from "./indexedScenes";
+import { viewerEnvironment } from "./viewerEnvironments";
 
 export type WarmReason = "hover" | "open" | "edit" | "idle";
 
@@ -164,6 +167,41 @@ export function hoverPrefetch(subject: () => PrefetchSubject | null | undefined)
  * ~13MB on every first visit over what is often a metered connection; a phone
  * still warms on a press, which is when its owner has asked for the view.
  */
+/**
+ * THE 3D SCENE, BUILT BEFORE THE FIRST ITEM IS OPENED — when the user's
+ * scenery is one (⚙ Lighting / the Scenery picker). A scene is the same
+ * behind every item, and it is the slow half of an open: measured cold on
+ * Train · 3D, the weapon was on screen at 2.4 s and the scene at 12-19 s
+ * (9 MB of scene, 232 textures, then its lighting and reflections). Built at
+ * idle once the inventory is up and kept (viewer3d.ts prewarmScene), the first
+ * open finds it ready. Not on phones, as the other idle warms: it is ~26 MB
+ * and a few hundred MB of GPU memory nobody has asked for yet.
+ */
+export function prefetchScenery() {
+  if (COARSE) return plog("skip", "scenery", "coarse pointer");
+  if (blocked()) return;
+  // A stored scene no preset names (cs2-scene-<map>) is not among the choice's
+  // options until the scene index has loaded, so choiceValue would read it as
+  // the default: take the stored value itself for those (as viewer3d.ts
+  // settleIndexedEnv does).
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem("viewer3d.env");
+  } catch {
+    /* no storage: the choice's own answer */
+  }
+  const env = isIndexedSceneKey(raw) ? raw! : choiceValue("env");
+  if (!isIndexedSceneKey(env) && !viewerEnvironment(env).vanity) return plog("skip", "scenery", `${env} is not a 3D scene`);
+  const go = () => {
+    plog("scenery", env);
+    void viewer3d()
+      .then((v) => v.prewarmScene(env))
+      .catch(() => {});
+  };
+  if (typeof requestIdleCallback === "function") requestIdleCallback(go, { timeout: 4000 });
+  else setTimeout(go, 1500);
+}
+
 export function prefetchEquipped(rows: LoadoutEntry[], inventory: InventoryItem[], team?: string) {
   if (COARSE) return plog("skip", "idle", "coarse pointer");
   if (blocked()) return;

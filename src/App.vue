@@ -203,7 +203,7 @@ import { scrollFade, scrollPanelToTop } from "./dom";
 import { hasModel, hasModelSync } from "./modelAvailability";
 import { INCOMPLETE } from "./viewerSentinel";
 import { snapshotModel, viewersIdle, viewerStats } from "./viewer3dLazy";
-import { prefetchEquipped, prefetchView } from "./prefetch";
+import { prefetchEquipped, prefetchScenery, prefetchView } from "./prefetch";
 import type { AgentMotion, CameraState, ViewerHandle, ViewerKind, StickerPlacement, CharmPlacement } from "./viewer3d";
 import { resolveViewerModel, resolveViewerModelSync, type ViewerTarget } from "./viewerModel";
 import "./style.css";
@@ -9006,6 +9006,8 @@ async function load() {
       queueLoadoutRenders();
       // Idle-time warm of the equipped items' 3D views — see src/prefetch.ts.
       prefetchEquipped(current, inv, team.value);
+      // ...and the 3D scene, if the scenery is one: the slow half of an open.
+      prefetchScenery();
       // Off to the side: the nag dot is the least important thing on screen and
       // must never hold up (or fail) the load it rides along with.
       void loadSteamSyncState();

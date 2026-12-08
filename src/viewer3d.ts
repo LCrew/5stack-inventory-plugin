@@ -742,6 +742,43 @@ function getStudioEnv(
 const contextLostSubscribers = new Set<() => void>();
 
 /**
+ * How long a 3D scene nobody is showing stays built: ten minutes on a desktop
+ * (a scene is the same for every item, and rebuilding it — ~26 MB parsed, its
+ * lighting decoded, its reflections captured — is what made opening the next
+ * item wait for its backdrop again), two on a phone, where its ~100-250 MB of
+ * GPU memory is what reloads the tab.
+ */
+const SCENE_LINGER_MS = (typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches ? 2 : 10) * 60_000;
+/** The early warm a mount starts (buildViewer): long enough to outlast the
+ *  slowest model build, after which the viewer's own reference holds it. */
+const SCENE_EARLY_LINGER_MS = 90_000;
+
+/**
+ * BUILD A 3D SCENE BEFORE ANYTHING SHOWS IT — the one under `envKey`, at the
+ * game's slot for `spot` — and keep it for `linger` ms. A viewer that opens
+ * under it then takes the built scene from the cache (acquireVanity is
+ * keyed by map and slot) instead of downloading and building it while the
+ * weapon already waits on screen. Called by a mount as it starts, and by the
+ * app once the inventory is up (src/prefetch.ts prefetchScenery) so the first
+ * item opened finds its backdrop ready.
+ */
+export async function prewarmScene(envKey: string, spot: VanitySpot = "weapon", linger = SCENE_LINGER_MS): Promise<void> {
+  if (isIndexedSceneKey(envKey)) await loadIndexedScenes();
+  const rig = viewerEnvironment(envKey);
+  if (!rig.vanity) return;
+  const map = await resolveSceneMap(rig.vanity.map);
+  if (!map) return;
+  const { THREE, GLTFLoader } = await loadThree();
+  const renderer = getSharedGL(THREE).renderer;
+  const pick = spot === "weapon" ? undefined : VANITY_SPOT_PICKS[spot];
+  const v = await acquireVanity({ THREE, GLTFLoader }, renderer, map, pick);
+  // A slot this map lacks answers null (and is gone from the cache already);
+  // the viewer falls back to the weapon's, which is worth warming instead.
+  if (!v && pick) return prewarmScene(envKey, "weapon", linger);
+  releaseVanity(vanityKey(map, pick), linger);
+}
+
+/**
  * Per-model geometry measurements, memoised across mounts.
  *
  * `bodySpanL` fires 96 full-mesh raycasts and `uv1Density` walks every triangle
@@ -4610,6 +4647,14 @@ async function buildViewer(
   // it arrives alongside three and the GLB instead of after them.
   await settleIndexedEnv(opts);
   if (rigUsesStudioEnv(mountRig(opts))) void loadStudioHdr();
+  // A 3D SCENE STARTS WITH THE WEAPON, not after it: nothing about the scene
+  // depends on the item, and it used to be asked for only once the model had
+  // been built — measured, a cold Train · 3D open started its 9 MB scene at
+  // 2.4 s, when the weapon was already on screen. Held for SCENE_EARLY_LINGER_MS
+  // so the viewer's own acquire, a moment later, finds it in flight.
+  if (!opts?.still && mountRig(opts).vanity) {
+    void prewarmScene(mountRig(opts).key, vanitySpotFor(opts?.kind ?? "weapon", model), SCENE_EARLY_LINGER_MS).catch(() => {});
+  }
   const { THREE, GLTFLoader, OrbitControls, DecalGeometry, RoomEnvironment, cloneSkeleton,
     EffectComposer, RenderPass, UnrealBloomPass, Pass, FullScreenQuad } = await loadThree();
   mt.mark("three");
@@ -15338,7 +15383,7 @@ async function buildViewer(
    */
   const vanityBg = opts?.still ? null : createVanityBackdrop(THREE);
   /** How long a closed viewer's scene stays loaded for the next one. */
-  const VANITY_LINGER_MS = 120_000;
+  const VANITY_LINGER_MS = SCENE_LINGER_MS;
   if (vanityBg) scene.add(vanityBg.mesh);
   /** The map this viewer holds a reference to, and the scene once it is up. */
   let vanityHeld: string | null = null;

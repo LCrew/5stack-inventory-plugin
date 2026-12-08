@@ -95,10 +95,15 @@ const groups = computed(() => {
   // Re-read when the runtime sceneries land (they bump the choices).
   void choicesVersion.value;
   const scenes = SCENERIES.filter((e) => e.scenery === "3d" && (e.key === current.value || onMount.value?.has(e.key)));
-  const pictures =
+  const paired =
     onMount.value && !scenes.length
       ? SCENERIES.filter((e) => e.scenery === "picture")
       : scenes.map(pictureOf).filter((e): e is ViewerEnvironment => !!e);
+  // The picture in force stays offered even when its 3D scene is not on the
+  // mount (the admin unticked Italy's): a deck that hides the current pick
+  // reads as the setting having been lost, and there would be no way back to it.
+  const cur = currentEnv.value;
+  const pictures = cur.scenery === "picture" && !paired.some((e) => e.key === cur.key) ? [cur, ...paired] : paired;
   return [
     { key: "picture", title: "Pictures", note: "CS2's own screenshots · instant", cards: pictures },
     { key: "3d", title: "3D scenes", note: "CS2's inspect scenes, live · heavier", cards: scenes },
