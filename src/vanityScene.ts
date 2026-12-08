@@ -260,6 +260,10 @@ function itemLight(THREE: Three, ents: Entity[], marker: ThreeNS.Vector3, ownLig
 
 interface Entry {
   promise: Promise<VanityScene | null>;
+  /** The wireframe stand-in (VanityPreview): resolved when it is built, or
+   *  with null when the scene proper got there first, or failed. */
+  preview: Promise<VanityPreview | null>;
+  settlePreview: (p: VanityPreview | null) => void;
   refs: number;
   value: VanityScene | null;
   dispose: () => void;
@@ -282,9 +286,12 @@ export function acquireVanity(
   const key = vanityKey(map, pick);
   let e = cache.get(key);
   if (!e) {
-    const holder: Entry = { promise: Promise.resolve(null), refs: 0, value: null, dispose: () => {}, renderer };
+    let settlePreview: (p: VanityPreview | null) => void = () => {};
+    const preview = new Promise<VanityPreview | null>((r) => (settlePreview = r));
+    const holder: Entry = { promise: Promise.resolve(null), preview, settlePreview, refs: 0, value: null, dispose: () => {}, renderer };
     holder.promise = loadVanity(bundle, renderer, map, holder, pick).catch((err) => {
       console.warn(`[vanity] ${key}: ${(err as Error).message} — keeping the photographed backdrop`);
+      holder.settlePreview(null);
       if (cache.get(key) === holder) cache.delete(key);
       return null;
     });
@@ -294,6 +301,16 @@ export function acquireVanity(
   e.refs++;
   clearTimeout(e.timer);
   return e.promise;
+}
+
+/**
+ * The wireframe stand-in for a scene acquireVanity is loading (same `map` and
+ * `pick`): null when that scene is already up, or is not being loaded.
+ */
+export function previewVanity(map: string, pick?: VanityPick): Promise<VanityPreview | null> {
+  const e = cache.get(vanityKey(map, pick));
+  if (!e || e.value) return Promise.resolve(null);
+  return e.preview;
 }
 
 /**
@@ -333,34 +350,10 @@ export function dropVanityCache(renderer?: ThreeNS.WebGLRenderer) {
   }
 }
 
-async function loadVanity(
-  { THREE, GLTFLoader }: { THREE: Three; GLTFLoader: typeof GLTFLoaderT },
-  renderer: ThreeNS.WebGLRenderer,
-  map: string,
-  holder: Entry,
-  pick?: VanityPick,
-): Promise<VanityScene | null> {
-  const base = `${getAssetOrigin()}/models/`;
-  const res = await fetch(withAssetVersion(`${base}scenes/${map}${pick?.cut ? `.${pick.cut}` : ""}.view.glb`));
-  if (!res.ok) throw new Error(`no viewer scene (HTTP ${res.status}) — run the vanity-scenes extraction step`);
-  const buf = await res.arrayBuffer();
-  const bytes = buf.byteLength;
-  // A loader-local manager (see loadGltf): the textures carry the extraction
-  // stamp like every other model's.
-  const manager = new THREE.LoadingManager();
-  manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withAssetVersion(url)));
-  const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
-  const root = gltf.scene;
-  const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
-  const ents = (vanity?.entities ?? []) as Entity[];
-  if (!((vanity?.overlayLift ?? 0) >= 2)) settleOverlays(root);
-  const snapped = snapFloatingOverlays(THREE, root);
-  if (snapped) console.info(`[vanity] ${map}: ${snapped} overlay sheet(s) laid back on their surfaces`);
-  // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
-  // `?scenelight=0` shows the scene without it, for comparing.
-  const baked = vanity?.light && new URLSearchParams(location.search).get("scenelight") !== "0" ? stationaryLights(vanity.light, ents) : null;
-
-  // ---- The item marker and the game's camera on it ------------------------------
+/** Where the game shows an item in a scene, and its camera on it — the slot
+ *  `pick` names, or the weapon's (see VanityPick). Shared by the scene and its
+ *  wireframe stand-in (buildPreview), so both stand in the same place. */
+function spotOf(THREE: Three, ents: Entity[], pick?: VanityPick) {
   const items = ents.filter((e) => e.classname === "csgo_item_previewmodel" && vec(e, "origin"));
   // `[PR#]item` is the weapon slot (the others hold the pets, cases and the
   // inventory's display shelf). Failing that, any inspect slot, then any.
@@ -398,6 +391,174 @@ async function loadVanity(
     farCrisp: (cam ? num(cam, "dof_far_crisp", 150) : 150) * INCH,
     farBlurry: (cam ? num(cam, "dof_far_blurry", 200) : 200) * INCH,
   };
+
+  return { marker, toCamera, fov, camDistance, camElevation, dof };
+}
+
+/**
+ * The cut as geometry only: the same GLB with its images, textures, samplers
+ * and materials taken out, so GLTFLoader parses it without waiting on a single
+ * texture. The binary chunk is the original's, untouched. Null for a buffer
+ * that is not a GLB.
+ */
+function stripGlb(buf: ArrayBuffer): ArrayBuffer | null {
+  const dv = new DataView(buf);
+  if (buf.byteLength < 20 || dv.getUint32(0, true) !== 0x46546c67) return null;
+  const jsonLen = dv.getUint32(12, true);
+  if (dv.getUint32(16, true) !== 0x4e4f534a) return null;
+  const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jsonLen))) as Record<string, unknown> & {
+    meshes?: { primitives?: Record<string, unknown>[] }[];
+    extensionsUsed?: string[];
+    extensionsRequired?: string[];
+  };
+  delete json.images;
+  delete json.textures;
+  delete json.samplers;
+  delete json.materials;
+  for (const m of json.meshes ?? []) for (const p of m.primitives ?? []) delete p.material;
+  const keep = (list?: string[]) => list?.filter((x) => !/texture/i.test(x));
+  if (json.extensionsUsed) json.extensionsUsed = keep(json.extensionsUsed);
+  if (json.extensionsRequired) json.extensionsRequired = keep(json.extensionsRequired);
+  let text = new TextEncoder().encode(JSON.stringify(json));
+  const pad = (4 - (text.length % 4)) % 4;
+  if (pad) {
+    const padded = new Uint8Array(text.length + pad).fill(0x20);
+    padded.set(text);
+    text = padded;
+  }
+  const bin = buf.byteLength > 20 + jsonLen ? new Uint8Array(buf, 20 + jsonLen) : new Uint8Array(0);
+  const out = new Uint8Array(12 + 8 + text.length + bin.length);
+  const o = new DataView(out.buffer);
+  o.setUint32(0, 0x46546c67, true);
+  o.setUint32(4, 2, true);
+  o.setUint32(8, out.length, true);
+  o.setUint32(12, text.length, true);
+  o.setUint32(16, 0x4e4f534a, true);
+  out.set(text, 20);
+  out.set(bin, 20 + text.length);
+  return out.buffer;
+}
+
+/** How the wireframe looks: a cool blue, brightest at the rising front, fading
+ *  with distance from the item so the far map does not turn into a white mesh. */
+const PREVIEW_COLOR = 0x6fb7ff;
+
+async function buildPreview(
+  THREE: Three,
+  GLTFLoader: typeof GLTFLoaderT,
+  buf: ArrayBuffer,
+  base: string,
+  map: string,
+  pick?: VanityPick,
+): Promise<(VanityPreview & { dispose: () => void }) | null> {
+  const stripped = stripGlb(buf);
+  if (!stripped) return null;
+  const gltf = await new GLTFLoader().parseAsync(stripped, base);
+  const root = gltf.scene;
+  const ents = ((root.userData?.vanity as { entities?: Entity[] } | undefined)?.entities ?? []) as Entity[];
+  const spot = spotOf(THREE, ents, pick);
+  const front = { value: -1e6 };
+  const material = new THREE.ShaderMaterial({
+    wireframe: true,
+    transparent: true,
+    depthWrite: false,
+    uniforms: { uFront: front, uMarker: { value: spot.marker.clone() }, uColor: { value: new THREE.Color(PREVIEW_COLOR) } },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorld;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vWorld = w.xyz;
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform float uFront;
+      uniform vec3 uMarker;
+      uniform vec3 uColor;
+      varying vec3 vWorld;
+      void main() {
+        // Shown below the rising front, with a soft edge; brightest at it.
+        float shown = 1.0 - smoothstep(uFront - 0.35, uFront, vWorld.y);
+        if (shown <= 0.0) discard;
+        // A faint blueprint, lit up where the front is passing.
+        float edge = 1.0 - smoothstep(0.0, 0.5, abs(vWorld.y - uFront));
+        float near = 1.0 - smoothstep(3.0, 22.0, distance(vWorld.xz, uMarker.xz));
+        vec3 c = mix(uColor, vec3(1.0), edge * 0.7);
+        gl_FragColor = vec4(c * (0.45 + 1.4 * edge), (0.10 + 0.75 * edge) * shown * near);
+      }`,
+  });
+  root.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    if (m.isMesh) m.material = material;
+  });
+  const scene = new THREE.Scene();
+  scene.add(root);
+  scene.updateMatrixWorld(true);
+  // The front rises through the height the camera sees — from the ground a
+  // little under the item to about the top of the frame (the game camera is
+  // level with the item, its 35° view ~10 m tall at the scene's depth) — so
+  // the whole rise is on screen.
+  const box = new THREE.Box3().setFromObject(root);
+  const from = Math.max(box.min.y, spot.marker.y - 2.5);
+  const to = Math.min(box.max.y, spot.marker.y + 9);
+  return {
+    map,
+    scene,
+    ...spot,
+    // Crisp: the stand-in is lines, and depth of field would smear them away.
+    dof: { farCrisp: 1e5, farBlurry: 2e5 },
+    sky: new THREE.Color(0x05070a),
+    reveal: { front, from, to },
+    dispose() {
+      root.traverse((o) => {
+        const m = o as ThreeNS.Mesh;
+        if (m.isMesh) m.geometry.dispose();
+      });
+      material.dispose();
+    },
+  };
+}
+
+async function loadVanity(
+  { THREE, GLTFLoader }: { THREE: Three; GLTFLoader: typeof GLTFLoaderT },
+  renderer: ThreeNS.WebGLRenderer,
+  map: string,
+  holder: Entry,
+  pick?: VanityPick,
+): Promise<VanityScene | null> {
+  const base = `${getAssetOrigin()}/models/`;
+  const res = await fetch(withAssetVersion(`${base}scenes/${map}${pick?.cut ? `.${pick.cut}` : ""}.view.glb`));
+  if (!res.ok) throw new Error(`no viewer scene (HTTP ${res.status}) — run the vanity-scenes extraction step`);
+  const buf = await res.arrayBuffer();
+  // The wireframe first: geometry only, so it is up while the textures load.
+  let preview: (VanityPreview & { dispose: () => void }) | null = null;
+  void buildPreview(THREE, GLTFLoader, buf, base, map, pick)
+    .then((p) => {
+      preview = p;
+      // The scene proper already up: nobody will show this one.
+      if (holder.value || !p) {
+        p?.dispose();
+        holder.settlePreview(null);
+      } else holder.settlePreview(p);
+    })
+    .catch(() => holder.settlePreview(null));
+  const bytes = buf.byteLength;
+  // A loader-local manager (see loadGltf): the textures carry the extraction
+  // stamp like every other model's.
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withAssetVersion(url)));
+  const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
+  const root = gltf.scene;
+  const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
+  const ents = (vanity?.entities ?? []) as Entity[];
+  if (!((vanity?.overlayLift ?? 0) >= 2)) settleOverlays(root);
+  const snapped = snapFloatingOverlays(THREE, root);
+  if (snapped) console.info(`[vanity] ${map}: ${snapped} overlay sheet(s) laid back on their surfaces`);
+  // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
+  // `?scenelight=0` shows the scene without it, for comparing.
+  const baked = vanity?.light && new URLSearchParams(location.search).get("scenelight") !== "0" ? stationaryLights(vanity.light, ents) : null;
+
+  // ---- The item marker and the game's camera on it ------------------------------
+  const { marker, toCamera, fov, camDistance, camElevation, dof } = spotOf(THREE, ents, pick);
 
   // ---- Fog, and the sky it stands in for ----------------------------------------
   const fogE = ents.find((e) => e.classname === "env_gradient_fog");
@@ -565,6 +726,10 @@ async function loadVanity(
     itemLight: itemLight(THREE, ents, marker, ownLight, tune, !!baked),
   };
   holder.value = value;
+  // The viewer swaps the stand-in out as this resolves; its geometry goes a
+  // moment later, once no frame can still be drawing it.
+  holder.settlePreview(null);
+  setTimeout(() => (preview as (VanityPreview & { dispose: () => void }) | null)?.dispose(), 3000);
   holder.dispose = () => {
     env.dispose();
     lighting.dispose();
@@ -821,12 +986,32 @@ export function sceneTune(map: string): SceneTune {
 
 // ---- Per viewer: the perspective pass and the screen quad --------------------------
 
+/** What the backdrop draws: a loaded scene, or its wireframe stand-in. */
+export type VanityStage = Pick<VanityScene, "map" | "scene" | "marker" | "toCamera" | "fov" | "camDistance" | "camElevation" | "dof" | "sky">;
+
+/**
+ * THE SCENE'S WIREFRAME, while the scene itself loads (user, 2026-12-08: "a
+ * wireframe of the map model that would fade in from bottom to the top").
+ * Built from the cut's geometry alone — the GLB with its images, textures and
+ * materials taken out — so it is up as soon as the file is, while the scene
+ * proper still waits on its ~230 textures, its lighting and its reflections.
+ * It stands exactly where the scene will (spotOf): the same slot, the same
+ * game camera. `reveal` is the height of the front that rises through it;
+ * the viewer drives it (and stops when the scene proper takes over).
+ */
+export type VanityPreview = VanityStage & {
+  reveal: { front: ThreeNS.IUniform<number>; from: number; to: number };
+};
+
 export interface VanityBackdrop {
   /** The quad to add to the item's scene. Hidden until a scene is shown. */
   readonly mesh: ThreeNS.Mesh;
   /** Point at a loaded scene (or none). `viewDir` is the item camera's
    *  opening direction from its target, for lining the game's camera up. */
-  setScene(v: VanityScene | null, viewDir: ThreeNS.Vector3): void;
+  setScene(v: VanityStage | null, viewDir: ThreeNS.Vector3): void;
+  /** Re-render on the next update even if the camera has not moved — for a
+   *  scene that animates by itself (the wireframe stand-in's reveal). */
+  invalidate(): void;
   /** The camera's offsets from the game's (src/sceneCam.ts): yaw and lift
    *  move the room under the item here; pitch and distance are the caller's
    *  (they ride the eye it passes to update). */
@@ -876,7 +1061,7 @@ export const SCENE_RT = { scale: 0.75, rows: 1200, samples: 0 };
 }
 
 export function createVanityBackdrop(THREE: Three): VanityBackdrop {
-  let v: VanityScene | null = null;
+  let v: VanityStage | null = null;
   let yaw = 0;
   /** The pad's turn and lift (setView), on top of the game camera's line-up. */
   let yawOff = 0;
@@ -1035,6 +1220,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       yaw = heading(viewDir) - heading(next.toCamera);
       place();
       persp.fov = next.fov;
+    },
+    invalidate() {
+      dirty = true;
     },
     setView(view) {
       const y = (view.yaw * Math.PI) / 180;

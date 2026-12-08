@@ -80,10 +80,13 @@ import {
   acquireVanity,
   createVanityBackdrop,
   dropVanityCache,
+  previewVanity,
   releaseVanity,
   VANITY_SPOT_PICKS,
   vanityKey,
   vanitySpotFor,
+  type VanityPick,
+  type VanityPreview,
   type VanityScene,
   type VanitySpot,
 } from "./vanityScene";
@@ -1040,6 +1043,8 @@ const GLTF_ANISOTROPY = 8;
 const CONTROLS_DAMPING = 0.08;
 /** The idle throttle: frames of stillness before it starts, and 1 in how many it draws. */
 const QUIET_AFTER = 30;
+/** How long the scene's wireframe stand-in takes to rise into view. */
+const PREVIEW_REVEAL_MS = 2200;
 const QUIET_EVERY = 4;
 function anisotropicGltf(gltf: Gltf) {
   for (const scene of gltf.scenes?.length ? gltf.scenes : [gltf.scene]) {
@@ -15396,6 +15401,10 @@ async function buildViewer(
    *  falls back to the weapon's. */
   const vanitySpot: VanitySpot = vanitySpotFor(kind, model);
   let vanitySpotUsed: VanitySpot = "weapon";
+  /** The scene's wireframe, standing in while the scene loads (VanityPreview),
+   *  and when its front started to rise. */
+  let vanityPreviewNow: VanityPreview | null = null;
+  let previewStart = 0;
   let vanityNow: VanityScene | null = null;
   /** Where the camera opens, seen from its target: the game's item camera is
    *  lined up on this, so the first view is the game's. */
@@ -15570,6 +15579,7 @@ async function buildViewer(
   function releaseVanityHeld(linger = 0) {
     if (!vanityHeld) return;
     if (vanityKeyHeld) releaseVanity(vanityKeyHeld, linger);
+    vanityPreviewNow = null;
     vanityHeld = null;
     vanityMap = null;
     vanityKeyHeld = null;
@@ -15584,6 +15594,7 @@ async function buildViewer(
    *  game's camera is where this one opened. */
   function showVanity(r: ViewerEnvironment, v: VanityScene) {
     if (!vanityBg || !r.vanity) return;
+    vanityPreviewNow = null;
     vanityNow = v;
     vanityBg.setScene(v, vanityOpenDir);
     // A viewer mounted without a backdrop keeps the light only.
@@ -15617,6 +15628,34 @@ async function buildViewer(
     // For a test rig to wait on, and for anyone inspecting the pane.
     container.dataset.vanity = v.map;
   }
+  /**
+   * THE WIREFRAME WHILE THE SCENE LOADS: the scene's own geometry, at the slot
+   * and camera the scene will stand at, its front rising from the ground up
+   * (PREVIEW_REVEAL_MS); the scene proper replaces it when it is up
+   * (showVanity). Not behind a viewer with no backdrop, which only borrows the
+   * scene's light.
+   */
+  function showVanityPreview(r: ViewerEnvironment, p: VanityPreview) {
+    if (!vanityBg || opts?.noBackdrop || vanityNow) return;
+    vanityPreviewNow = p;
+    previewStart = performance.now();
+    vanityBg.setScene(p, vanityOpenDir);
+    vanityBg.setView(sceneView(sceneViewKey(p.map, vanitySpot), vanitySpot === "weapon" ? r.vanity?.view : undefined));
+    vanityBg.mesh.visible = !fpvCamera;
+    setBackdrop(null, false);
+  }
+  /** The scene did not come: the photograph or haze stands in again. */
+  function dropVanityPreview(r: ViewerEnvironment) {
+    if (!vanityPreviewNow || !vanityBg) return;
+    vanityPreviewNow = null;
+    vanityBg.setScene(null, vanityOpenDir);
+    if (r.backdrop) applyPhotoBackdrop(r);
+    else if (r.daylight) setBackdrop(getDaylight(THREE, renderer, daylightTone(r.daylight)).plate, true);
+  }
+  const previewFor = (r: ViewerEnvironment, want: string, map: string, pick?: VanityPick) =>
+    void previewVanity(map, pick).then((p) => {
+      if (p && !disposed && vanityHeld === want && rigKey === r.key && !vanityNow) showVanityPreview(r, p);
+    });
   function applyVanity(r: ViewerEnvironment) {
     applyWeather(r);
     const want = r.vanity && vanityBg ? r.vanity.map : null;
@@ -15640,7 +15679,9 @@ async function buildViewer(
         const pick = vanitySpot === "weapon" ? undefined : VANITY_SPOT_PICKS[vanitySpot];
         if (pick) {
           const key = vanityKey(map, pick);
-          const v = await acquireVanity({ THREE, GLTFLoader }, renderer, map, pick);
+          const acquiring = acquireVanity({ THREE, GLTFLoader }, renderer, map, pick);
+          previewFor(r, want, map, pick);
+          const v = await acquiring;
           if (v) {
             vanityKeyHeld = key;
             vanitySpotUsed = vanitySpot;
@@ -15651,10 +15692,13 @@ async function buildViewer(
         }
         vanityKeyHeld = map;
         vanitySpotUsed = "weapon";
-        return acquireVanity({ THREE, GLTFLoader }, renderer, map);
+        const acquiring = acquireVanity({ THREE, GLTFLoader }, renderer, map);
+        previewFor(r, want, map);
+        return acquiring;
       })
       .then((v) => {
-        if (disposed || vanityHeld !== want || rigKey !== r.key || !v) return;
+        if (disposed || vanityHeld !== want || rigKey !== r.key) return;
+        if (!v) return dropVanityPreview(r);
         showVanity(r, v);
       });
   }
@@ -16513,8 +16557,16 @@ async function buildViewer(
     // reflections round the weapon together, so the room holds still in the
     // frame while it plays (applyInspect). Before sizeRenderer, which restates
     // the viewport the scene's own render targets moved.
-    if (vanityBg && vanityNow) {
+    const stage = vanityNow ?? vanityPreviewNow;
+    if (vanityBg && stage) {
       vanityBg.mesh.visible = !opts?.noBackdrop && !fpvCamera;
+      // The stand-in's front, rising until it has crossed the view.
+      if (vanityPreviewNow && !vanityNow) {
+        const t = Math.min(1, (performance.now() - previewStart) / PREVIEW_REVEAL_MS);
+        const rv = vanityPreviewNow.reveal;
+        rv.front.value = rv.from + (rv.to - rv.from) * t * t * (3 - 2 * t);
+        if (t < 1) vanityBg.invalidate();
+      }
       if (vanityBg.mesh.visible) {
         // The room holds still (see vanityOpenQuatInv): drawn from the opening
         // view, swayed toward the orbit by a bounded few degrees — sin() of the
@@ -16526,7 +16578,7 @@ async function buildViewer(
         // item from: gloves are framed from nearly overhead (they lie flat),
         // and drawing the room from there put the floor behind them where the
         // game shows the street. The orbit's tilt still sways it.
-        const basePhi = Math.PI / 2 - vanityNow.camElevation;
+        const basePhi = Math.PI / 2 - stage.camElevation;
         bgSph.phi = basePhi + SCENE_SWAY.pitch * k * Math.sin(bgSph.phi - vanityOpenSph.phi);
         // The pad's tilt: + looks down from higher (a smaller polar angle).
         bgSph.phi = Math.min(Math.PI - 0.05, Math.max(0.05, bgSph.phi - (vanityView.pitch * Math.PI) / 180));
@@ -16713,7 +16765,8 @@ async function buildViewer(
     kind !== "agent" &&
     !decalFade.size &&
     !charmFadeAt &&
-    !petAdjustTargets.size;
+    !petAdjustTargets.size &&
+    !(vanityPreviewNow && performance.now() - previewStart < PREVIEW_REVEAL_MS + 200);
   {
     const wake = () => {
       quietFrames = 0;
