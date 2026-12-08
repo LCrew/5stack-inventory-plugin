@@ -444,6 +444,10 @@ function buildReveal(): Promise<void> {
       frame: "fit",
       frameBox: { ...revealBoxPx.value },
       noBackdrop: true,
+      // CS2's own inspect light, whatever scenery the item screens are set
+      // to: an unboxing is shown the way the game shows it, not lit by a
+      // street in Italy or wet from Ancient's rain (user, 2026-12-08).
+      environment: "cs2",
       }),
       (h) => {
         revealReady.value = true;

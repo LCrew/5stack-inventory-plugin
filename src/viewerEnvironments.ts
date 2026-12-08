@@ -150,11 +150,14 @@ export interface ViewerEnvironment {
    */
   weather?: { rain?: boolean; frost?: boolean };
   /**
-   * A SCENERY: listed in the Scenery picker (and the settings panel's
-   * Lighting) — "picture", CS2's own screenshot of a map standing still behind
-   * the item, or "3d", CS2's own inspect scene in 3D. Presets without it are
-   * kept for card bakes (BAKE_ENVIRONMENT) and the test tools, not offered
-   * (the user's call, 2026-12-04: only the pictures and the 3D scenes).
+   * A SCENERY: offered in the settings panel's Lighting (LIGHTING_CHOICES),
+   * and in the Scenery picker when it is a 3D scene this mount has or that
+   * scene's picture (pictureOf) — "picture", CS2's own screenshot of a map
+   * standing still behind the item, or "3d", CS2's own inspect scene in 3D.
+   * Presets without it are kept for card bakes (BAKE_ENVIRONMENT) and the test
+   * tools, not offered (the user's call, 2026-12-04: only the pictures and the
+   * 3D scenes) — except "cs2", CS2's own lighting, which the settings panel
+   * offers again (2026-12-08).
    */
   scenery?: "picture" | "3d";
 }
@@ -355,7 +358,7 @@ const COBBLESTONE_LIGHT = {
 export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
   {
     key: "cs2",
-    label: "CS2",
+    label: "CS2 lighting",
     hint: "Bright, neutral daylight with the main-menu haze behind — how the game's own inspect shows an item.",
     ...CS2_LIGHT,
     daylight: true,
@@ -487,8 +490,24 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
 ];
 void mapEnvironment;
 
-/** What the Scenery picker and the Lighting setting offer. */
+/** Every scenery: the pictures and the 3D scenes. */
 export const SCENERIES: ViewerEnvironment[] = VIEWER_ENVIRONMENTS.filter((e) => e.scenery);
+
+/**
+ * What the settings panel's Lighting offers: CS2's own lighting (the haze rig,
+ * no map behind the item) and every scenery. The Scenery picker in the
+ * viewer's header shows fewer — the 3D scenes and their pictures, see
+ * pictureOf — and CS2 lighting is picked here (user, 2026-12-08).
+ */
+export const LIGHTING_CHOICES: ViewerEnvironment[] = VIEWER_ENVIRONMENTS.filter((e) => e.key === "cs2" || e.scenery);
+
+/** A 3D scene's picture: the same map's screenshot preset, keyed without
+ *  the "-3d" (cs2-italy-3d → cs2-italy). */
+export function pictureOf(scene: ViewerEnvironment): ViewerEnvironment | null {
+  if (scene.scenery !== "3d" || !scene.key.endsWith("-3d")) return null;
+  const key = scene.key.slice(0, -3);
+  return VIEWER_ENVIRONMENTS.find((e) => e.key === key && e.scenery === "picture") ?? null;
+}
 
 /**
  * Resolve a stored key, falling back to the canonical rig.

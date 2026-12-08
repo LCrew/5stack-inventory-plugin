@@ -371,7 +371,7 @@ const rigUsesStudioEnv = (rig: ViewerEnvironment) => !rig.daylight && !rig.backd
 /** The rig a mount opens under. One expression for the two places that need
  *  it: the HDRI prefetch at the top of buildViewer, and the rig itself. */
 const mountRig = (opts?: ViewerOpts) =>
-  viewerEnvironment(opts?.still ? (getBakeEnvironment() ?? BAKE_ENVIRONMENT) : debugChoice("env"));
+  viewerEnvironment(opts?.still ? (getBakeEnvironment() ?? BAKE_ENVIRONMENT) : (opts?.environment ?? debugChoice("env")));
 
 // Model availability moved to ./modelAvailability. It is asked on paths that
 // never mount anything — a slot's context menu, the card-art backfill walking
@@ -4087,6 +4087,12 @@ export interface ViewerOpts {
    * preview asks for this; the big viewers keep their backdrop.
    */
   noBackdrop?: boolean;
+  /**
+   * LCrew fork: this viewer's lighting preset (a VIEWER_ENVIRONMENTS key),
+   * whatever the user's Lighting choice says — the case reveal opens under
+   * "cs2" (user, 2026-12-08). Without it, the user's choice, followed live.
+   */
+  environment?: string;
   stickers?: StickerPlacement[];
   /**
    * Patches on an AGENT, slot-ordered, by inventory image — `kind: "agent"`.
@@ -16168,7 +16174,7 @@ async function buildViewer(
       numbersVersion.value === numbersAt
     )
       return;
-    setEnvironment(debugChoice("env"));
+    setEnvironment(opts?.environment ?? debugChoice("env"));
     if (weather) {
       rainRate = debugNumber("rainspeed", 1);
       const knob = debugChoice("weather");

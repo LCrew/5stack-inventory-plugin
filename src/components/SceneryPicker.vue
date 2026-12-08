@@ -2,11 +2,14 @@
 // SCENERY: where the item is shown — the viewer's backdrop and lighting, as a
 // deck of picture cards rather than a line in the settings panel.
 //
-// The same choice as the settings panel's "Scenery" (the `env` dev choice):
-// picking here writes it, so the two never disagree. Two decks: PICTURES
-// (CS2's own map screenshots, still behind the item — instant) and 3D SCENES
+// The same choice as the settings panel's "Lighting" (the `env` dev choice):
+// picking here writes it, so the two never disagree. Two decks: the 3D SCENES
 // (CS2's inspect scenes, live — listed only once this mount has exported
-// them). The studio rigs are not offered (ViewerEnvironment.scenery). Each card is a screenshot
+// them) and, above them, each one's PICTURE (CS2's own screenshot of that map,
+// still behind the item — instant). Nothing else (user, 2026-12-08): CS2's own
+// lighting, and a picture with no 3D scene (Italy (alley); Cobblestone until
+// its scene is exported), are picked in the settings panel. The studio rigs
+// are not offered anywhere (ViewerEnvironment.scenery). Each card is a screenshot
 // of the same AK-47 under that scenery (src/assets/scenery/<key>.webp, taken
 // from the live viewer), with what the scenery does to an item marked in its
 // corner — 3D for CS2's own inspect scene, a droplet for rain, a snowflake for
@@ -20,7 +23,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Box, ChevronDown, Droplets, Image as ImageIcon, Move3d, Snowflake } from "lucide-vue-next";
 import { choiceValue, choicesVersion, setChoice } from "../devFlags";
-import { SCENERIES, VIEWER_ENVIRONMENTS, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
+import { SCENERIES, VIEWER_ENVIRONMENTS, pictureOf, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
 import { isScenePattern, resolveSceneMap, sceneIndex } from "../sceneIndex";
 import { sceneCamAdjusting } from "../sceneCam";
 import { isCompact } from "../responsive";
@@ -73,12 +76,21 @@ async function checkScenes() {
   }
   onMount.value = have;
 }
-/** Two decks: CS2's pictures, then its 3D scenes. */
+// Asked as the button appears rather than when the deck opens: the decks
+// follow from the answer, and a deck that filled in after opening would jump.
+void checkScenes();
+/** Two decks: the 3D scenes this mount has (and the current pick, until the
+ *  index answers), and each one's picture, in the same order. A mount with no
+ *  3D scene exported at all gets every picture instead of an empty deck. */
 const groups = computed(() => {
-  const shown = SCENERIES.filter((e) => e.scenery !== "3d" || e.key === current.value || onMount.value?.has(e.key));
+  const scenes = SCENERIES.filter((e) => e.scenery === "3d" && (e.key === current.value || onMount.value?.has(e.key)));
+  const pictures =
+    onMount.value && !scenes.length
+      ? SCENERIES.filter((e) => e.scenery === "picture")
+      : scenes.map(pictureOf).filter((e): e is ViewerEnvironment => !!e);
   return [
-    { key: "picture", title: "Pictures", note: "CS2's own screenshots · instant", cards: shown.filter((e) => e.scenery !== "3d") },
-    { key: "3d", title: "3D scenes", note: "CS2's inspect scenes, live · heavier", cards: shown.filter((e) => e.scenery === "3d") },
+    { key: "picture", title: "Pictures", note: "CS2's own screenshots · instant", cards: pictures },
+    { key: "3d", title: "3D scenes", note: "CS2's inspect scenes, live · heavier", cards: scenes },
   ].filter((g) => g.cards.length);
 });
 
