@@ -553,7 +553,10 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
       // it, or the magazine's edge clips at this exposure. The reflections a
       // little over the scene's own (env 1.6), so a dark finish still reads
       // at night.
-      vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6, view: ANCIENT_NIGHT_VIEW, lamps: { rim: 0.75 } },
+      // No `view`: the scene opens on the game's own camera for the item's
+      // slot (the user asked for the game's spot, 2026-12-08). The earlier
+      // line-up the picture was shot from is ANCIENT_NIGHT_VIEW.
+      vanity: { map: "de_ancient_night_vanity", rain: true, env: 1.6, lamps: { rim: 0.75 } },
     },
   ),
   cs2Scene(
@@ -578,7 +581,9 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     // sun from over the camera's left shoulder, the item lamp's rim on its top
     // edges — as bright as they light the street — and the scene's
     // reflections a touch over its own (env 1.2).
-    { ...ITALY_LIGHT, vanity: { map: "cs_italy_vanity", env: 1.2, view: ITALY_VIEW } },
+    // The game's own camera, as Ancient (night) · 3D (ITALY_VIEW was the
+    // earlier close-in line-up).
+    { ...ITALY_LIGHT, vanity: { map: "cs_italy_vanity", env: 1.2 } },
   ),
   // The CS2 map scenes are PARKED, not removed: the bakes are not yet good
   // enough to stand behind (flat-albedo lighting reads as CS:GO, the lightmap

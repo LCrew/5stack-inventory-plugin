@@ -26,6 +26,15 @@ let saved: Record<string, SceneView> = load();
 export const sceneCamVersion = ref(0);
 /** Is the pad up? One at a time, app-wide: the stage showing a scene draws it. */
 export const sceneCamAdjusting = ref(false);
+/**
+ * The game's item slot the scene on screen is drawn from ("" = the weapon's,
+ * "knife", "gloves" — vanityScene.ts VanitySpot), set by the viewer showing
+ * it. Each slot keeps its own offsets: a line-up made behind a rifle means
+ * nothing at the glove slot a metre away.
+ */
+export const activeSceneSpot = ref("");
+/** The key offsets for `map` at `spot` are kept under. */
+export const sceneViewKey = (map: string, spot?: string) => (spot && spot !== "weapon" ? `${map}#${spot}` : map);
 
 const EVENT = "cs2inv:scenecam";
 

@@ -90,6 +90,29 @@ export interface VanityPick {
   cut?: string;
 }
 
+/**
+ * WHERE THE GAME SHOWS EACH KIND OF ITEM (panorama/scripts/inspect.js, read
+ * 2026-12-08): every vanity map has one preview slot per kind, each with its
+ * own camera. A weapon stands at `[PR#]item` under `cam_<N>` (one per weapon
+ * type — all on the same line of sight, differing only in distance, which this
+ * viewer frames for itself, so the default pick covers them); a knife at
+ * `[PR#]item8` under `cam_melee` (_InitMeleeScene); gloves at `[PR#]item7`
+ * under `cam_gloves` (_InitGlovesScene). Each slot is ~1.2 m from the weapon's,
+ * inside the weapon cut (scene-lite keeps 15 m round it and what every camera
+ * within 4 m sees), so no extra export is needed.
+ */
+export type VanitySpot = "weapon" | "knife" | "gloves";
+export const VANITY_SPOT_PICKS: Record<Exclude<VanitySpot, "weapon">, VanityPick> = {
+  knife: { marker: "[PR#]item8", camera: "[PR#]cam_melee" },
+  gloves: { marker: "[PR#]item7", camera: "[PR#]cam_gloves" },
+};
+/** The game's slot for a viewer's item. */
+export function vanitySpotFor(kind: string | undefined, model: string): VanitySpot {
+  if (kind === "glove") return "gloves";
+  if (/^(knife|bayonet)/.test(model)) return "knife";
+  return "weapon";
+}
+
 /** The cache key for a map and pick — what releaseVanity takes. */
 export const vanityKey = (map: string, pick?: VanityPick) =>
   pick ? `${map}|${pick.cut ?? ""}|${pick.marker}|${pick.camera ?? ""}|${(pick.viewOnly ?? []).join(",")}|${pick.probeLift ?? 0}` : map;
@@ -111,6 +134,11 @@ export interface VanityScene {
   fov: number;
   /** The game camera's distance to the marker, metres. */
   camDistance: number;
+  /** How far above the marker the game's camera looks from, radians (+ is
+   *  above): the scene is drawn from this height, whatever angle the viewer
+   *  frames its item from (gloves are framed from nearly overhead; the game
+   *  looks at them level). */
+  camElevation: number;
   /** Depth of field, metres from the camera (the game's, see header). */
   dof: { farCrisp: number; farBlurry: number };
   /** Linear clear colour: the fog's, where there is no geometry. */
@@ -362,6 +390,8 @@ async function loadVanity(
     : new THREE.Vector3(0, 0, 1);
   const fov = cam ? num(cam, "VerticalFOV", 35) : 35;
   const camDistance = best?.dist ?? 1;
+  const camRel = cam ? fromSource(THREE, vec(cam, "origin")!).sub(marker) : null;
+  const camElevation = camRel && camRel.lengthSq() > 1e-8 ? Math.asin(Math.max(-1, Math.min(1, camRel.y / camRel.length()))) : 0;
   const dof = {
     farCrisp: (cam ? num(cam, "dof_far_crisp", 150) : 150) * INCH,
     farBlurry: (cam ? num(cam, "dof_far_blurry", 200) : 200) * INCH,
@@ -513,6 +543,7 @@ async function loadVanity(
     toCamera,
     fov,
     camDistance,
+    camElevation,
     dof,
     sky,
     rain: rainE

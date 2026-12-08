@@ -14,7 +14,17 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Check, Copy, Move3d, RotateCcw, X } from "lucide-vue-next";
 import { choiceValue, choicesVersion } from "../devFlags";
 import { viewerEnvironment, type SceneView } from "../viewerEnvironments";
-import { resetSceneView, sceneCamAdjusting, sceneCamVersion, sceneView, sceneViewCode, sceneViewEdited, setSceneView } from "../sceneCam";
+import {
+  activeSceneSpot,
+  resetSceneView,
+  sceneCamAdjusting,
+  sceneCamVersion,
+  sceneView,
+  sceneViewCode,
+  sceneViewEdited,
+  sceneViewKey,
+  setSceneView,
+} from "../sceneCam";
 import { resolveSceneMap } from "../sceneIndex";
 
 /** Clear of the control bar, and of a drawer along the pane's bottom edge. */
@@ -47,13 +57,18 @@ watch(
   { immediate: true },
 );
 
+/** The offsets' key: the map, per item slot (the viewer on screen says which
+ *  slot its scene is drawn from — the weapon's, the knife's, the gloves'). */
+const key = computed(() => (map.value ? sceneViewKey(map.value, activeSceneSpot.value) : null));
 const view = computed<SceneView | null>(() => {
   void sceneCamVersion.value;
-  return map.value ? sceneView(map.value, env.value.vanity?.view) : null;
+  if (!key.value) return null;
+  // Only the weapon slot has a preset line-up to start from.
+  return sceneView(key.value, activeSceneSpot.value && activeSceneSpot.value !== "weapon" ? undefined : env.value.vanity?.view);
 });
 const edited = computed(() => {
   void sceneCamVersion.value;
-  return !!map.value && sceneViewEdited(map.value);
+  return !!key.value && sceneViewEdited(key.value);
 });
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -66,12 +81,12 @@ function down(e: PointerEvent) {
   drag = { x: e.clientX, y: e.clientY, start: { ...view.value }, lift: e.shiftKey };
 }
 function move(e: PointerEvent) {
-  if (!drag || !map.value) return;
+  if (!drag || !key.value) return;
   const dx = e.clientX - drag.x;
   const dy = e.clientY - drag.y;
   const s = drag.start;
   setSceneView(
-    map.value,
+    key.value,
     drag.lift
       ? { ...s, lift: +clamp(s.lift - dy * 0.004, -3, 3).toFixed(3) }
       : { ...s, yaw: +wrap180(s.yaw + dx * 0.15).toFixed(2), pitch: +clamp(s.pitch + dy * 0.12, -60, 60).toFixed(2) },
@@ -81,14 +96,14 @@ function up() {
   drag = null;
 }
 function wheel(e: WheelEvent) {
-  if (!view.value || !map.value) return;
-  setSceneView(map.value, { ...view.value, dist: +clamp(view.value.dist * Math.exp(e.deltaY * 0.0012), 0.3, 4).toFixed(3) });
+  if (!view.value || !key.value) return;
+  setSceneView(key.value, { ...view.value, dist: +clamp(view.value.dist * Math.exp(e.deltaY * 0.0012), 0.3, 4).toFixed(3) });
 }
 
 const copied = ref(false);
 async function copy() {
-  if (!view.value || !map.value) return;
-  const text = sceneViewCode(map.value, view.value);
+  if (!view.value || !key.value) return;
+  const text = sceneViewCode(key.value, view.value);
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -99,7 +114,7 @@ async function copy() {
   setTimeout(() => (copied.value = false), 1600);
 }
 function reset() {
-  if (map.value) resetSceneView(map.value);
+  if (key.value) resetSceneView(key.value);
 }
 function done() {
   sceneCamAdjusting.value = false;
@@ -146,7 +161,7 @@ const fmt = (n: number, d: number) => (n >= 0 ? "+" : "−") + Math.abs(n).toFix
           <div><div class="text-muted-foreground">LIFT</div>{{ fmt(view.lift, 2) }} m</div>
         </div>
         <div class="text-f11" style="color: #9aa4ae">Drag to turn and tilt · Shift + drag to raise or lower · Scroll to move closer</div>
-        <code class="truncate rounded px-1.5 py-1 font-mono text-f11" style="background: rgba(0,0,0,0.4); color: #c9d3dc; user-select: all; -webkit-user-select: all">{{ sceneViewCode(map!, view) }}</code>
+        <code class="truncate rounded px-1.5 py-1 font-mono text-f11" style="background: rgba(0,0,0,0.4); color: #c9d3dc; user-select: all; -webkit-user-select: all">{{ sceneViewCode(key!, view) }}</code>
       </template>
       <div v-else-if="missing" class="text-f11" style="color: #9aa4ae">This scenery's 3D scene is not on this server yet — run the scenes extraction step.</div>
       <div v-else class="text-f11" style="color: #9aa4ae">Loading the scene…</div>
