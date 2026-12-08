@@ -41,6 +41,15 @@
 // through to the real backend's store (read only), for timing a store HIT
 // on skins someone already opened against the dev mount.
 //
+// 3D SCENERIES (LCrew fork): /api/admin/vanity-scenes and a minimal
+// /api/admin/extract-models are answered here, for the admin card: a fake CS2
+// install's vanity packages (MOCK_VANITY_PACKAGES, comma-separated; a default
+// list otherwise), a pick kept in memory, and a "run" that takes a few seconds
+// and then lists what was picked as extracted. MOCK_SCENE_ALIASES
+// (`de_anubis_vanity=de_ancient_night_vanity,...`) adds scenes to the mount's
+// models/scenes/index.json that are served from another map's files, for the
+// viewer's runtime sceneries (src/indexedScenes.ts).
+//
 // STICKER CRAFTS (/api/sticker-crafts/...) and the weapon outlines
 // (/api/catalog/weapon-outline/...) are answered here too, in memory for one
 // run, under the backend's own rules (backend/src/stickerCrafts.ts). The Craft
@@ -106,6 +115,20 @@ const CARD_MODE = process.env.MOCK_CARD_FORMATS ?? "";
 /** gen -> Map<file, Buffer>: the in-memory composite store. */
 const COMPOSITES = new Map();
 const ADMIN = process.env.MOCK_ADMIN !== "0";
+// ---- 3D sceneries (see the header) ----
+const vanityShop = await import(join(REPO, "backend/src/vanityScenes.ts"));
+const VANITY_HERE = vanityShop.vanityPackages(
+  (process.env.MOCK_VANITY_PACKAGES ?? "cs_italy_vanity,de_ancient_night_vanity,de_anubis_vanity,de_dust2_vanity,de_cbble_vanity,warehouse_vanity")
+    .split(",")
+    .map((m) => `${m.trim()}.vpk`),
+);
+let vanityStored = null;
+const vanityExtracted = new Map([["cs_italy_vanity", 14_337_664], ["de_ancient_night_vanity", 34_831_012], ["warehouse_vanity", 56_686_812]]);
+let vanityRun = null;
+let vanityLast = { state: "idle", startedAt: null, finishedAt: null, error: null };
+const SCENE_ALIASES = Object.fromEntries(
+  (process.env.MOCK_SCENE_ALIASES ?? "").split(",").filter(Boolean).map((p) => p.split("=").map((s) => s.trim())),
+);
 /** Sticker Crafts, in memory for one run, kept the way the backend keeps them:
  *  a sticker is its id and placement, its name and art looked up on the way out. */
 const ME = "1";
@@ -278,6 +301,72 @@ createServer(async (req, res) => {
       const z = { files: 0, bytes: 0 };
       const cards = (await readdir(CARDS_DIR).catch(() => [])).length;
       return json(res, { renders: { files: cards, bytes: 0 }, paints: z, images: z, models: z, composites: { files, bytes }, music: z, parts: {} });
+    }
+    if (p === "/api/admin/extract-models" && req.method === "GET") {
+      const live = !!vanityRun;
+      return json(res, {
+        available: true,
+        state: live ? "running" : "succeeded",
+        scope: live ? "vanity-scenes" : null,
+        startedAt: live ? vanityRun.startedAt : "2026-12-08T10:00:00Z",
+        finishedAt: live ? null : "2026-12-08T10:30:00Z",
+        log: live ? "--- TRIAL: exporting inspect scenes…" : "",
+        logBytes: 0,
+        progress: live ? { steps: [{ name: "vanity-scenes", state: "running" }], at: new Date().toISOString() } : null,
+        blocked: null,
+        autoExtractWaiting: false,
+        extracted: true,
+        stale: false,
+      });
+    }
+    if (p === "/api/admin/vanity-scenes" && req.method === "GET") {
+      const selection = vanityStored ?? vanityShop.DEFAULT_VANITY_SELECTION;
+      return json(res, {
+        available: VANITY_HERE.map((map) => ({ map, bytes: 200_000_000 })),
+        selected: vanityShop.resolveVanitySelection(selection, VANITY_HERE),
+        custom: vanityStored !== null,
+        caseScene: vanityShop.CASE_SCENE,
+        extracted: [...vanityExtracted].map(([map, bytes]) => ({ map, bytes, cuts: ["weapon"] })),
+        running: !!vanityRun,
+        scope: vanityRun ? "vanity-scenes" : null,
+        blocked: null,
+        lastRun: vanityLast,
+      });
+    }
+    if (p === "/api/admin/vanity-scenes" && req.method === "PUT") {
+      const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const v = vanityShop.validateVanitySelection(body.selected, VANITY_HERE);
+      if (!v.ok) return status(res, 400, { error: v.error });
+      vanityStored = v.selected;
+      return json(res, { selected: v.selected });
+    }
+    if (p === "/api/admin/vanity-scenes/extract" && req.method === "POST") {
+      if (vanityRun) return status(res, 409, { error: "Extraction is already running." });
+      const maps = vanityShop.resolveVanitySelection(vanityStored ?? vanityShop.DEFAULT_VANITY_SELECTION, VANITY_HERE);
+      vanityRun = { startedAt: new Date().toISOString(), env: vanityShop.sceneRunEnv(maps) };
+      console.log("mock scene run:", JSON.stringify(vanityRun.env));
+      setTimeout(() => {
+        vanityLast = { state: "succeeded", startedAt: vanityRun.startedAt, finishedAt: new Date().toISOString(), error: null };
+        vanityExtracted.clear();
+        for (const m of maps) vanityExtracted.set(m, 40_000_000);
+        vanityRun = null;
+      }, Number(process.env.MOCK_VANITY_RUN_MS ?? 6000));
+      return json(res, { started: true, maps });
+    }
+    if (p === "/models/scenes/index.json" && Object.keys(SCENE_ALIASES).length) {
+      const r = await fetch(`${UP}/models/scenes/index.json${url.search}`);
+      const j = r.ok ? await r.json() : { scenes: [] };
+      for (const [alias, real] of Object.entries(SCENE_ALIASES)) {
+        const src = (j.scenes ?? []).find((e) => e.map === real);
+        if (src?.view) j.scenes.push({ map: alias, view: `models/scenes/${alias}.view.glb`, bytes: src.bytes });
+      }
+      return json(res, j);
+    }
+    const alias = p.match(/^\/models\/scenes\/([^/.]+)\.view\.glb$/);
+    if (alias && SCENE_ALIASES[alias[1]]) {
+      const r = await fetch(`${UP}/models/scenes/${SCENE_ALIASES[alias[1]]}.view.glb${url.search}`);
+      res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "model/gltf-binary" });
+      return res.end(Buffer.from(await r.arrayBuffer()));
     }
     if (p === "/__mock/composites") {
       const out = [];

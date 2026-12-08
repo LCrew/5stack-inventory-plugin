@@ -25,6 +25,7 @@ import {
 import SkinTests from "./SkinTests.vue";
 import ValveParity from "./ValveParity.vue";
 import { ADMIN_TABS } from "../adminTabs";
+import { vanityMapLabel } from "../vanityNames";
 import { FLAGS, activeFlags, flagValue, flagsVersion, setFlag } from "../devFlags";
 import {
   API_ORIGIN,
@@ -47,6 +48,10 @@ import {
   startExtractJob,
   setExtractJobs,
   extractLogUrl,
+  fetchVanityScenes,
+  saveVanityScenes,
+  startVanityExtract,
+  type VanityScenesStatus,
   type AssetCdnStatus,
   type CacheStats,
   type GameConfigState,
@@ -437,6 +442,10 @@ function stopPoll() {
 }
 async function refreshExtractStatus() {
   const wasLive = extractLive.value;
+  // A scene-only run (3D sceneries) keeps its outcome apart from the full
+  // run's, so its end is reported by its own card, not as "Model extraction
+  // finished" off the previous full run's state.
+  const wasScope = extractStatus.value?.scope ?? null;
   try {
     const next = await fetchExtractStatus();
     // A poll every 5s racing a debounced edit would yank the worker count back
@@ -459,7 +468,13 @@ async function refreshExtractStatus() {
       extractPollMs = every;
     }
   }
-  if (wasLive && !extractLive.value) {
+  if (wasLive && !extractLive.value && wasScope === "vanity-scenes") {
+    await refreshVanity();
+    const last = vanity.value?.lastRun;
+    if (last?.state === "succeeded") emit("notify", "Scene extraction finished — the 3D sceneries are on the mount.", "success");
+    else if (last?.state === "failed") emit("notify", `Scene extraction failed${last.error ? `: ${last.error}` : " — see the log"}.`, "error");
+  } else if (wasLive && !extractLive.value) {
+    void refreshVanity();
     if (extractStatus.value?.state === "succeeded") {
       emit("notify", tr("inventory.admin.extract.finished", "Model extraction finished — 3D assets are live on the mount."), "success");
     }
@@ -644,6 +659,90 @@ async function doStartExtract() {
     extractBusy.value = false;
   }
 }
+
+// ---- 3D sceneries (LCrew fork) ----------------------------------------------------
+// Which CS2 vanity scenes the scene step exports: every package on the
+// install, ticked or not; Save stores the pick, Extract runs the scene step
+// alone with it (backend/src/vanityScenes.ts). The run is the extraction's own
+// — same lock, same progress and log above — so it waits for a full run, and a
+// full run waits for it.
+const vanity = ref<VanityScenesStatus | null>(null);
+const vanityPick = ref<string[]>([]);
+/** The pick has been edited here since it was last loaded or saved: a poll
+ *  must not tick boxes back under someone's cursor. */
+let vanityEdited = false;
+const vanitySaving = ref(false);
+const vanityBusy = ref(false);
+async function refreshVanity() {
+  try {
+    const v = await fetchVanityScenes();
+    vanity.value = v;
+    if (!vanityEdited) vanityPick.value = [...v.selected];
+  } catch {
+    vanity.value = null; // an older backend: the card says so
+  }
+}
+const vanityDirty = computed(() => {
+  const saved = vanity.value?.selected ?? [];
+  return vanityPick.value.length !== saved.length || vanityPick.value.some((m) => !saved.includes(m));
+});
+/** Nothing changes while any extraction runs. */
+const vanityLocked = computed(() => !!vanity.value?.running || extractLive.value);
+const extractedScenes = computed(() => new Map((vanity.value?.extracted ?? []).map((e) => [e.map, e])));
+function toggleVanity(map: string) {
+  vanityEdited = true;
+  vanityPick.value = vanityPick.value.includes(map) ? vanityPick.value.filter((m) => m !== map) : [...vanityPick.value, map];
+}
+async function saveVanity(quiet = false) {
+  if (vanitySaving.value) return;
+  vanitySaving.value = true;
+  try {
+    const res = await saveVanityScenes(vanityPick.value);
+    vanityEdited = false;
+    vanityPick.value = [...res.selected];
+    await refreshVanity();
+    if (!quiet) emit("notify", "Scene selection saved — run the scene extraction to apply it.", "success");
+  } catch (e) {
+    fail(e);
+    throw e;
+  } finally {
+    vanitySaving.value = false;
+  }
+}
+async function extractVanity() {
+  if (vanityBusy.value) return;
+  vanityBusy.value = true;
+  try {
+    // Extract what is ticked, saved first if it was not.
+    if (vanityDirty.value) await saveVanity(true);
+    const res = await startVanityExtract();
+    emit(
+      "notify",
+      res.maps.length
+        ? `Scene extraction started: ${res.maps.map(vanityMapLabel).join(", ")}.`
+        : "Scene extraction started — nothing is ticked, so every scene will be removed.",
+      "success",
+    );
+    await refreshExtractStatus();
+    await refreshVanity();
+  } catch (e) {
+    fail(e);
+  } finally {
+    vanityBusy.value = false;
+  }
+}
+const vanityNote = computed(() => {
+  const v = vanity.value;
+  if (!v) return "";
+  if (v.running && v.scope === "vanity-scenes") return "Exporting the scenes — the progress is shown above.";
+  if (v.running || extractLive.value) return "A model extraction is running; the scenes wait for it.";
+  if (v.blocked) return v.blocked;
+  const last = v.lastRun;
+  if (last.state === "succeeded" && last.finishedAt) return `Last scene run finished ${new Date(last.finishedAt).toLocaleString()}.`;
+  if (last.state === "failed") return `Last scene run failed${last.error ? `: ${last.error}` : " — see the log above"}.`;
+  if (last.state === "interrupted") return "The last scene run was interrupted.";
+  return v.custom ? "" : "Showing the default pick (nothing saved yet).";
+});
 
 // ---- workers ----------------------------------------------------------------
 // A memory dial. Each decompile worker peaks at up to 3.3 GB (measured — see the
@@ -913,6 +1012,7 @@ watch(
       refreshExtractStatus();
     } else if (key === "models") {
       refreshExtractStatus();
+      refreshVanity();
       refreshCacheStats(); // for the on-disk size of what's already extracted
     } else if (key === "prices") {
       refreshPrices();
@@ -2252,6 +2352,77 @@ const BTN_DANGER =
                 Full log
                 <span v-if="extractStatus?.logBytes" class="font-mono">({{ fmtBytes(extractStatus.logBytes) }})</span>
               </a>
+            </div>
+
+            <!-- LCrew fork: 3D sceneries — which vanity scenes the scene step
+                 exports. Its runs are the extraction's own (the progress and
+                 log above), scoped to the scene step. -->
+            <div class="space-y-4 border-t border-border pt-6" data-role="vanity-scenes">
+              <div class="flex items-start gap-3">
+                <span :class="RULE" />
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <h3 class="text-sm font-semibold uppercase tracking-wider text-foreground">3D sceneries</h3>
+                  <p class="text-sm text-muted-foreground">
+                    CS2's inspect scenes ("vanity" maps) the 3D viewer can stand an item in. Tick the ones to
+                    export, then run the scene extraction: it exports only these and leaves every other
+                    asset alone. Unticked scenes are removed from the server on the next scene extraction.
+                  </p>
+                </div>
+              </div>
+
+              <p v-if="!vanity" class="text-sm text-muted-foreground">Scene selection isn't available on this backend.</p>
+              <template v-else>
+                <p v-if="!vanity.available.length" class="text-sm text-muted-foreground">
+                  This CS2 install has no vanity map packages.
+                </p>
+                <ul v-else class="m-0 list-none divide-y divide-border rounded-md border border-border p-0">
+                  <li v-for="p in vanity.available" :key="p.map" class="flex items-center gap-3 px-4 py-2.5">
+                    <input
+                      :id="`vanity-${p.map}`"
+                      type="checkbox"
+                      class="h-4 w-4 shrink-0 accent-[hsl(var(--tac-amber))]"
+                      :checked="vanityPick.includes(p.map)"
+                      :disabled="vanityLocked"
+                      @change="toggleVanity(p.map)"
+                    />
+                    <label :for="`vanity-${p.map}`" class="min-w-0 flex-1 cursor-pointer truncate">
+                      <span class="text-sm text-foreground">{{ vanityMapLabel(p.map) }}</span>
+                      <span class="ml-2 font-mono text-xs text-muted-foreground">{{ p.map }}</span>
+                    </label>
+                    <span
+                      class="shrink-0 font-mono text-xs"
+                      :class="extractedScenes.get(p.map) ? 'text-emerald-400' : 'text-muted-foreground/70'"
+                    >
+                      {{ extractedScenes.get(p.map) ? `extracted · ${fmtBytes(extractedScenes.get(p.map)!.bytes)}` : "not extracted" }}
+                    </span>
+                  </li>
+                </ul>
+                <p
+                  v-if="vanity.available.some((p) => p.map === vanity!.caseScene) && !vanityPick.includes(vanity.caseScene)"
+                  class="text-xs text-[hsl(var(--tac-amber))]"
+                >
+                  Without {{ vanityMapLabel(vanity.caseScene) }}, case openings lose the room they are drawn in.
+                </p>
+                <div class="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    :class="[BTN, BTN_FILLED]"
+                    :disabled="!vanityDirty || vanitySaving || vanityLocked"
+                    @click="saveVanity()"
+                  >
+                    Save selection
+                  </button>
+                  <button
+                    type="button"
+                    :class="BTN_PRIMARY"
+                    :disabled="vanityLocked || vanityBusy || !!vanity.blocked || !vanity.available.length"
+                    @click="extractVanity"
+                  >
+                    {{ vanity.running && vanity.scope === "vanity-scenes" ? "Extracting scenes…" : "Extract selected scenes" }}
+                  </button>
+                  <span class="text-xs text-muted-foreground">{{ vanityNote }}</span>
+                </div>
+              </template>
             </div>
           </div>
         </section>

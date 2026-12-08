@@ -25,6 +25,7 @@ import { Box, ChevronDown, Droplets, Image as ImageIcon, Move3d, Snowflake } fro
 import { choiceValue, choicesVersion, setChoice } from "../devFlags";
 import { SCENERIES, VIEWER_ENVIRONMENTS, pictureOf, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
 import { isScenePattern, resolveSceneMap, sceneIndex } from "../sceneIndex";
+import { loadIndexedScenes } from "../indexedScenes";
 import { sceneCamAdjusting } from "../sceneCam";
 import { isCompact } from "../responsive";
 import { Z } from "../zLayers";
@@ -57,7 +58,12 @@ const current = computed(() => {
   void choicesVersion.value;
   return choiceValue("env");
 });
-const currentEnv = computed(() => VIEWER_ENVIRONMENTS.find((e) => e.key === current.value) ?? SCENERIES[0]);
+// SCENERIES, not just VIEWER_ENVIRONMENTS: it also holds the scenes made at
+// runtime for maps no preset names (src/indexedScenes.ts).
+const currentEnv = computed(() => {
+  void choicesVersion.value;
+  return VIEWER_ENVIRONMENTS.find((e) => e.key === current.value) ?? SCENERIES.find((e) => e.key === current.value) ?? SCENERIES[0];
+});
 const currentWeather = computed(() => presetWeather(currentEnv.value));
 /**
  * The 3D scenes this mount has exported (models/scenes/index.json): a card for
@@ -66,6 +72,9 @@ const currentWeather = computed(() => presetWeather(currentEnv.value));
  */
 const onMount = ref<Set<string> | null>(null);
 async function checkScenes() {
+  // First, a scenery for every exported scene no preset names — so the loop
+  // below finds them on the mount like the rest.
+  await loadIndexedScenes();
   const index = await sceneIndex();
   const have = new Set<string>();
   for (const e of SCENERIES) {
@@ -83,6 +92,8 @@ void checkScenes();
  *  index answers), and each one's picture, in the same order. A mount with no
  *  3D scene exported at all gets every picture instead of an empty deck. */
 const groups = computed(() => {
+  // Re-read when the runtime sceneries land (they bump the choices).
+  void choicesVersion.value;
   const scenes = SCENERIES.filter((e) => e.scenery === "3d" && (e.key === current.value || onMount.value?.has(e.key)));
   const pictures =
     onMount.value && !scenes.length

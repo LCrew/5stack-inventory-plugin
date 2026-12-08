@@ -2,6 +2,7 @@ import ancientNight from "./assets/backdrops/ancient-night.jpg?url";
 import cobblestoneWinter from "./assets/backdrops/cobblestone-winter.jpg?url";
 import italyAlley from "./assets/backdrops/italy-alley.jpg?url";
 import italyStreet from "./assets/backdrops/italy-street.jpg?url";
+import { vanityMapLabel } from "./vanityNames";
 
 /**
  * A 3D scene's camera, relative to the game's own camera on the item: turned
@@ -613,6 +614,57 @@ export function pictureOf(scene: ViewerEnvironment): ViewerEnvironment | null {
 }
 
 /**
+ * 3D SCENES NO PRESET NAMES (LCrew fork): a map the admin had the scene step
+ * export (⚙ → 3D Models → 3D sceneries — Anubis, Dust II, …) that nothing
+ * above was written for. Made at runtime from the mount's scene index
+ * (src/indexedScenes.ts) under `cs2-scene-<map>`: the CS2 rig standing in
+ * the scene, the game's inspect grade, its haze until the scene is up, no
+ * picture to pair with. Added to SCENERIES and LIGHTING_CHOICES as they are
+ * made, so the Scenery picker and the gear menu list them; never a card's rig
+ * (a bake reads the server's rig or BAKE_ENVIRONMENT, not this).
+ */
+export const INDEXED_SCENE_PREFIX = "cs2-scene-";
+const indexed: ViewerEnvironment[] = [];
+
+/** fnmatch's `*` and `?` — a preset may name its map by pattern. */
+const mapMatches = (pattern: string, map: string) =>
+  /[*?]/.test(pattern)
+    ? new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i").test(map)
+    : pattern === map;
+
+/** Does a preset above already show `map`? */
+export function presetCoversScene(map: string): boolean {
+  return VIEWER_ENVIRONMENTS.some((e) => !!e.vanity && mapMatches(e.vanity.map, map));
+}
+
+/** The preset for a scene no preset names. */
+export function indexedScenePreset(map: string): ViewerEnvironment {
+  const label = vanityMapLabel(map);
+  return cs2Scene(`${INDEXED_SCENE_PREFIX}${map}`, `${label} · 3D`, `CS2's own ${label} inspect scene, live in 3D.`, null, {
+    // The reflections a touch over the scene's own, as Ancient's and Italy's.
+    vanity: { map, env: 1.4 },
+  });
+}
+
+/**
+ * Add the scenes of `maps` (the mount's weapon cuts) that no preset covers and
+ * that are not here yet. Returns what was added — the caller tells the gear
+ * menu (devFlags.ts, addChoiceOptions).
+ */
+export function addIndexedScenes(maps: string[]): ViewerEnvironment[] {
+  const added: ViewerEnvironment[] = [];
+  for (const map of maps) {
+    if (presetCoversScene(map) || indexed.some((e) => e.vanity?.map === map)) continue;
+    const e = indexedScenePreset(map);
+    indexed.push(e);
+    SCENERIES.push(e);
+    LIGHTING_CHOICES.push(e);
+    added.push(e);
+  }
+  return added;
+}
+
+/**
  * Resolve a stored key, falling back to the canonical rig.
  *
  * Total on purpose: the value comes out of localStorage, so a key from a build
@@ -622,6 +674,7 @@ export function pictureOf(scene: ViewerEnvironment): ViewerEnvironment | null {
 export function viewerEnvironment(key: string | null | undefined): ViewerEnvironment {
   return (
     VIEWER_ENVIRONMENTS.find((e) => e.key === key) ??
+    indexed.find((e) => e.key === key) ??
     VIEWER_ENVIRONMENTS.find((e) => e.key === BAKE_ENVIRONMENT)!
   );
 }

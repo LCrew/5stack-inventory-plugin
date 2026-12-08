@@ -88,6 +88,7 @@ import {
   type VanitySpot,
 } from "./vanityScene";
 import { resolveSceneMap } from "./sceneIndex";
+import { isIndexedSceneKey, loadIndexedScenes } from "./indexedScenes";
 import { activeSceneSpot, onSceneViewChange, sceneView, sceneViewKey } from "./sceneCam";
 import type { SceneView } from "./viewerEnvironments";
 import { createWeaponWeather, FROST_DEFAULTS, FROST_FULL, loadDropletTexture, loadFrostTexture, RAIN_DEFAULTS } from "./weaponWeather";
@@ -395,6 +396,25 @@ const rigUsesStudioEnv = (rig: ViewerEnvironment) => !rig.daylight && !rig.backd
  *  it: the HDRI prefetch at the top of buildViewer, and the rig itself. */
 const mountRig = (opts?: ViewerOpts) =>
   viewerEnvironment(opts?.still ? (getBakeEnvironment() ?? BAKE_ENVIRONMENT) : (opts?.environment ?? debugChoice("env")));
+
+/**
+ * LCrew fork: a live viewer whose stored Lighting is a 3D scene no preset
+ * names (src/indexedScenes.ts) waits for the mount's scene index — at most
+ * 3 s — before it picks its rig: until the index has answered, that key is
+ * not among the choice's options and would read as the default, and the
+ * viewer would open under Italy and switch a moment later.
+ */
+async function settleIndexedEnv(opts?: ViewerOpts) {
+  if (opts?.still || opts?.environment) return;
+  let raw: string | null = null;
+  try {
+    raw = new URLSearchParams(location.search).get("env") ?? localStorage.getItem("viewer3d.env");
+  } catch {
+    /* no location/localStorage: nothing stored to wait for */
+  }
+  if (!isIndexedSceneKey(raw)) return;
+  await Promise.race([loadIndexedScenes(), new Promise((resolve) => setTimeout(resolve, 3000))]);
+}
 
 // Model availability moved to ./modelAvailability. It is asked on paths that
 // never mount anything — a slot's context menu, the card-art backfill walking
@@ -4588,6 +4608,7 @@ async function buildViewer(
   mounted.undo.push(() => lodWatch?.dispose());
   // A studio rig (every card bake among them) starts its HDRI download now, so
   // it arrives alongside three and the GLB instead of after them.
+  await settleIndexedEnv(opts);
   if (rigUsesStudioEnv(mountRig(opts))) void loadStudioHdr();
   const { THREE, GLTFLoader, OrbitControls, DecalGeometry, RoomEnvironment, cloneSkeleton,
     EffectComposer, RenderPass, UnrealBloomPass, Pass, FullScreenQuad } = await loadThree();

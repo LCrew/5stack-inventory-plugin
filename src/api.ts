@@ -1526,6 +1526,9 @@ export const PRICE_SOURCE_LABEL: Record<PriceSource, string> = {
 export interface ExtractStatus {
   available: boolean;
   state: "idle" | "running" | "succeeded" | "failed" | "interrupted";
+  /** LCrew fork: what the run in flight is — null/absent for a whole
+   *  extraction, "vanity-scenes" for the 3D sceneries' own run. */
+  scope?: "vanity-scenes" | null;
   startedAt?: string | null;
   finishedAt?: string | null;
   exitCode?: number | null;
@@ -1618,6 +1621,30 @@ export const setExtractJobs = (jobs: number) =>
     method: "PUT",
     body: JSON.stringify({ jobs }),
   });
+
+// LCrew fork: which CS2 vanity scenes the scene step exports (⚙ → 3D Models →
+// 3D sceneries). See backend/src/vanityScenes.ts.
+export interface VanityScenesStatus {
+  /** Every vanity package on the CS2 install, with its size. */
+  available: { map: string; bytes: number }[];
+  /** The pick, as names on this install. */
+  selected: string[];
+  /** Whether the pick is the admin's (false: still the script's default). */
+  custom: boolean;
+  /** The scene the case opening is drawn in. */
+  caseScene: string;
+  /** What the mount has now (models/scenes/index.json). */
+  extracted: { map: string; bytes: number; cuts: string[] }[];
+  running: boolean;
+  scope: "vanity-scenes" | null;
+  blocked: string | null;
+  lastRun: { state: ExtractStatus["state"]; startedAt: string | null; finishedAt: string | null; error: string | null };
+}
+export const fetchVanityScenes = () => request<VanityScenesStatus>("/admin/vanity-scenes");
+export const saveVanityScenes = (selected: string[]) =>
+  request<{ selected: string[] }>("/admin/vanity-scenes", { method: "PUT", body: JSON.stringify({ selected }) });
+export const startVanityExtract = () =>
+  request<{ started: true; maps: string[] }>("/admin/vanity-scenes/extract", { method: "POST", body: "{}" });
 
 // Admin: panel-generated server API key (game servers use it as invsim_apikey).
 export const fetchServerApiKey = () =>

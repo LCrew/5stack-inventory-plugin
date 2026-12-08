@@ -605,6 +605,24 @@ export function choiceValue(name: string): string {
   }
 }
 
+/**
+ * More options for a choice, found at runtime — LCrew fork: the 3D scenes the
+ * mount has that no preset names (viewerEnvironments.ts addIndexedScenes).
+ * A stored value naming one stops failing choiceValue's validation from here
+ * on, and the bump tells every live viewer and picker to re-read.
+ */
+export function addChoiceOptions(name: string, options: DevChoice["options"]): void {
+  const spec = CHOICES.find((c) => c.name === name);
+  if (!spec) return;
+  let added = false;
+  for (const o of options) {
+    if (spec.options.some((x) => x.value === o.value)) continue;
+    spec.options.push(o);
+    added = true;
+  }
+  if (added) choicesVersion.value++;
+}
+
 export function setChoice(name: string, v: string): void {
   try {
     localStorage.setItem(key(name), v);

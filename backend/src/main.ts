@@ -32,6 +32,14 @@ import { isAllowedOrigin, originPolicyFromEnv, refuseCrossSite, requestHost } fr
 import { autoExtractor, installProblem } from "./autoExtract.ts";
 import { readSavedExtractState, IDLE_STATE, type ExtractState } from "./extractState.ts";
 import {
+  CASE_SCENE,
+  parseStoredSelection,
+  resolveVanitySelection,
+  sceneRunEnv,
+  validateVanitySelection,
+  vanityPackages,
+} from "./vanityScenes.ts";
+import {
   GAME_PLUGIN_SLUG,
   deleteTypeCfg,
   gamePluginState,
@@ -6583,10 +6591,10 @@ async function extractVersionInfo() {
   };
 }
 
-async function writeExtractState(next: ExtractState) {
+async function writeExtractState(next: ExtractState, file = EXTRACT_STATE_FILE) {
   try {
     await fs.mkdir(MODELS_ROOT, { recursive: true });
-    await fs.writeFile(EXTRACT_STATE_FILE, JSON.stringify(next, null, 2));
+    await fs.writeFile(file, JSON.stringify(next, null, 2));
   } catch (e) {
     app.log.error(`[extract-models] could not persist state: ${(e as Error).message}`);
   }
@@ -6711,9 +6719,26 @@ async function acquireExtractLock(): Promise<{ ok: true } | { ok: false; error: 
 
 const cs2InstallProblem = () => installProblem(CS2_DIR);
 
+/**
+ * A run of the extraction: the whole of it (the default, and the only thing
+ * the boot-time auto-run ever asks for), or a SCOPED one — LCrew fork: the
+ * scene step alone, for the 3D sceneries the admin picked (see
+ * vanityScenes.ts). A scoped run takes the same lock, log and progress file,
+ * but keeps its outcome in a state file of its own: the shared
+ * extract-state.json is what both backends' auto-runs read ("did the last run
+ * fail?"), and a failed scene export must not read to the installed plugin as
+ * a failed extraction it should stop retrying.
+ */
+type ExtractRun = { scope?: "vanity-scenes"; env?: Record<string, string> };
+/** What the running extraction is, when this process started it. */
+let extractScope: ExtractRun["scope"] | null = null;
+/** The scene runs' own outcome (see ExtractRun). Beside extract-state.json,
+ *  NOT under models/scenes: the step treats every .json there as a scene. */
+const VANITY_STATE_FILE = path.join(MODELS_ROOT, "extract-state.scenes.json");
+
 /** Launch the extraction. Returns an error shape instead of throwing so both
  *  the admin route and the boot-time auto-run can report it their own way. */
-async function startExtraction(): Promise<{ started: true } | { code: number; error: string }> {
+async function startExtraction(run: ExtractRun = {}): Promise<{ started: true } | { code: number; error: string }> {
   if (extractChild) return { code: 409, error: "Extraction is already running." };
   // Claim the lock ATOMICALLY, before any of the async checks below. A
   // check-then-write lock is a race: the admin pressing the button and the
@@ -6766,15 +6791,21 @@ async function startExtraction(): Promise<{ started: true } | { code: number; er
       WORK_DIR: workDir,
       EXTRACT_JOBS: String(jobs),
       EXTRACT_JOBS_FILE,
+      ...(run.env ?? {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
   extractChild = child;
+  extractScope = run.scope ?? null;
+  const stateFile = run.scope ? VANITY_STATE_FILE : EXTRACT_STATE_FILE;
   // Record the CHILD's pid in the lock we already hold — it is the thing that
   // survives a restart of this process.
   await fs.writeFile(EXTRACT_LOCK_FILE, JSON.stringify({ pid: child.pid, startedAt })).catch(() => {});
-  app.log.info(`[extract-models] started: pid=${child.pid} script=${script} CS2_DIR=${CS2_DIR} OUT_DIR=${MODELS_ROOT} WORK_DIR=${workDir}`);
-  await writeExtractState({ ...IDLE_STATE, state: "running", startedAt });
+  app.log.info(
+    `[extract-models] started: pid=${child.pid} script=${script} CS2_DIR=${CS2_DIR} OUT_DIR=${MODELS_ROOT} WORK_DIR=${workDir}` +
+      (run.scope ? ` scope=${run.scope} ${JSON.stringify(run.env ?? {})}` : ""),
+  );
+  await writeExtractState({ ...IDLE_STATE, state: "running", startedAt }, stateFile);
 
   // Everything goes to the file; only the tail is kept in memory, since that's
   // all the status panel renders.
@@ -6791,11 +6822,15 @@ async function startExtraction(): Promise<{ started: true } | { code: number; er
   const settle = async (exitCode: number | null, error: string | null) => {
     if (extractChild !== child) return; // superseded; ignore late events
     extractChild = null;
+    extractScope = null;
     await fs.rm(EXTRACT_LOCK_FILE, { force: true }).catch(() => {});
     const ok = exitCode === 0 && !error;
     app.log.info(`[extract-models] finished: exit=${exitCode} error=${error ?? "none"}`);
     logStream.end(`# extract-models finished ${new Date().toISOString()} exit=${exitCode}${error ? ` error=${error}` : ""}\n`);
-    if (ok) {
+    // A scoped run decompiled nothing and stamped nothing: no raw output of
+    // its own to drop (a failed full run's is kept for debugging), and no
+    // card generation it could have superseded.
+    if (ok && !run.scope) {
       // The raw decompile output is several GB and lives on the same disk that
       // serves the models — drop it, but keep cli/ so a re-run doesn't
       // re-download Source2Viewer. Failures keep raw/ around for debugging.
@@ -6810,14 +6845,17 @@ async function startExtraction(): Promise<{ started: true } | { code: number; er
       const swept = await pruneRenders();
       if (swept) app.log.info(`[extract-models] pruned ${swept} superseded card render(s)`);
     }
-    await writeExtractState({
-      state: ok ? "succeeded" : "failed",
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      exitCode,
-      error,
-      log: extractLog.join("\n"),
-    });
+    await writeExtractState(
+      {
+        state: ok ? "succeeded" : "failed",
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        exitCode,
+        error,
+        log: extractLog.join("\n"),
+      },
+      stateFile,
+    );
   };
   child.on("error", (e) => void settle(null, e.message));
   child.on("close", (code) => void settle(code, null));
@@ -6859,6 +6897,9 @@ app.get("/api/admin/extract-models", async (request, reply) => {
   return {
     available: true as const,
     ...status,
+    // LCrew fork: what the run in flight is — null for a whole extraction,
+    // "vanity-scenes" for the 3D sceneries' own run (ExtractRun).
+    scope: live ? extractScope : null,
     logBytes,
     progress,
     blocked: live ? null : await cs2InstallProblem(),
@@ -6921,6 +6962,93 @@ app.get("/api/admin/extract-models/log", async (request, reply) => {
     .header("Content-Type", "text/plain; charset=utf-8")
     .header("Content-Disposition", `attachment; filename="extract-models.log"`)
     .send(data);
+});
+
+// ---- LCrew fork: which 3D sceneries the scene step exports -------------------
+// ⚙ → 3D Models → 3D sceneries. The packages come off the CS2 install the
+// extraction reads; the pick is a settings row (names only, never patterns);
+// a run is the scene step alone (startExtraction's ExtractRun). See
+// backend/src/vanityScenes.ts.
+const VANITY_SETTING = "vanity_scenes";
+
+async function listVanityPackages(): Promise<{ map: string; bytes: number }[]> {
+  const dir = path.join(CS2_DIR, "game", "csgo", "maps");
+  const files = await fs.readdir(dir).catch(() => [] as string[]);
+  return Promise.all(
+    vanityPackages(files).map(async (map) => ({
+      map,
+      bytes: await fs.stat(path.join(dir, `${map}.vpk`)).then((st) => st.size, () => 0),
+    })),
+  );
+}
+
+async function readVanitySelection(): Promise<{ stored: boolean; selection: string[] }> {
+  const { rows } = await pool.query<{ value: string }>(`SELECT value FROM inventory.settings WHERE key = $1`, [VANITY_SETTING]);
+  return { stored: rows.length > 0, selection: parseStoredSelection(rows[0]?.value) };
+}
+
+/** The scenes the mount has now — the step's own index (models/scenes). */
+async function readExtractedScenes(): Promise<{ map: string; bytes: number; cuts: string[] }[]> {
+  try {
+    const j = JSON.parse(await fs.readFile(path.join(MODELS_DIR, "scenes", "index.json"), "utf8")) as {
+      scenes?: { map?: unknown; bytes?: unknown; cuts?: Record<string, { bytes?: unknown }> }[];
+    };
+    return (j.scenes ?? []).flatMap((e) => {
+      if (typeof e?.map !== "string") return [];
+      const cuts = Object.keys(e.cuts ?? {});
+      const cutBytes = Object.values(e.cuts ?? {}).reduce((n, c) => n + (typeof c?.bytes === "number" ? c.bytes : 0), 0);
+      return [{ map: e.map, bytes: (typeof e.bytes === "number" ? e.bytes : 0) + cutBytes, cuts: [...(typeof e.bytes === "number" ? ["weapon"] : []), ...cuts] }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+app.get("/api/admin/vanity-scenes", async (request, reply) => {
+  const denied = await requireAdmin(request);
+  if (denied) return reply.status(denied.code).send({ error: denied.error });
+  const available = await listVanityPackages();
+  const { stored, selection } = await readVanitySelection();
+  const running = extractChild != null || (await liveExtractionPid()) !== null;
+  const last = await readSavedExtractState(VANITY_STATE_FILE, extractChild != null && extractScope === "vanity-scenes", liveExtractionPid);
+  return {
+    available,
+    selected: resolveVanitySelection(selection, available.map((a) => a.map)),
+    // Whether the pick is the admin's or still the script's default.
+    custom: stored,
+    caseScene: CASE_SCENE,
+    extracted: await readExtractedScenes(),
+    running,
+    scope: running ? extractScope : null,
+    blocked: running ? null : await cs2InstallProblem(),
+    lastRun: { state: last.state, startedAt: last.startedAt, finishedAt: last.finishedAt, error: last.error },
+  };
+});
+
+app.put<{ Body: { selected?: unknown } }>("/api/admin/vanity-scenes", async (request, reply) => {
+  const denied = await requireAdmin(request);
+  if (denied) return reply.status(denied.code).send({ error: denied.error });
+  const available = (await listVanityPackages()).map((a) => a.map);
+  const v = validateVanitySelection(request.body?.selected, available);
+  if (!v.ok) return reply.status(400).send({ error: v.error });
+  await pool.query(
+    `INSERT INTO inventory.settings (key, value, updated_at) VALUES ($1, $2, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [VANITY_SETTING, JSON.stringify(v.selected)],
+  );
+  return { selected: v.selected };
+});
+
+app.post("/api/admin/vanity-scenes/extract", async (request, reply) => {
+  const denied = await requireAdmin(request);
+  if (denied) return reply.status(denied.code).send({ error: denied.error });
+  const available = (await listVanityPackages()).map((a) => a.map);
+  if (!available.length) return reply.status(412).send({ error: "This CS2 install has no vanity map packages (game/csgo/maps/*vanity*.vpk)." });
+  const { selection } = await readVanitySelection();
+  const maps = resolveVanitySelection(selection, available);
+  const result = await startExtraction({ scope: "vanity-scenes", env: sceneRunEnv(maps) });
+  if ("code" in result) return reply.status(result.code).send({ error: result.error });
+  return { ...result, maps };
 });
 
 app.get("/api/admin/server-api-key", async (request, reply) => {

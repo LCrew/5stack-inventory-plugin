@@ -1944,6 +1944,9 @@ if step_if "vanity-scenes"; then
 #
 # A TRIAL, so it runs only when asked for by name and never in a full run:
 #   ./scripts/dev-backend.sh step vanity-scenes,model-textures
+# or, from the panel, ⚙ → 3D Models → 3D sceneries: tick the maps, then
+# "Extract selected scenes" (LCrew fork, backend/src/vanityScenes.ts) — the
+# backend runs this step and model-textures with VANITY_MAPS = the pick.
 # It exports each map's world to glTF where the CLI can, puts it at
 # models/scenes/<map>.glb (textures flat beside every other model's), and writes
 # models/scenes/<map>.json: how big it is, what is in it, the decompiled
@@ -1997,7 +2000,11 @@ CLI, CS2_DIR, DEST, RAW = (os.environ[k] for k in ("CLI", "CS2_DIR", "DEST", "SC
 PAK = os.environ.get("VPK") or os.path.join(CS2_DIR, "game", "csgo", "pak01_dir.vpk")
 REUSE = os.environ.get("VANITY_REUSE_EXPORT", "") == "1"
 SOURCES = os.environ.get("VANITY_SOURCES", "1") != "0"
-MAPS = [m.strip() for m in os.environ.get("VANITY_MAPS", "de_ancient_night_vanity,warehouse_vanity").split(",") if m.strip()]
+# `none`: no scene at all — the panel's pick with every box unticked (the
+# backend's sceneRunEnv), which removes every scene below. An empty variable
+# cannot say it: the shell above fills an empty one with the default.
+MAPS = [] if os.environ.get("VANITY_MAPS", "").strip() == "none" else [
+    m.strip() for m in os.environ.get("VANITY_MAPS", "de_ancient_night_vanity,warehouse_vanity").split(",") if m.strip()]
 MAX_MB = int(os.environ.get("VANITY_MAX_MB", "6144"))
 # A viewer's cut bigger than this is not published: it is a download for a
 # backdrop (warehouse_vanity's weapon cut, ~230 MB, sees most of a 140 m hall).
