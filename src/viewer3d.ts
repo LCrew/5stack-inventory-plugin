@@ -1197,12 +1197,35 @@ const gltfCache = new ParseCache<Gltf>(GLTF_CACHE_MAX, GLTF_CACHE_BYTES);
 const variantHasCopies = new Map<string, boolean>();
 /** The parse for `model`, leased to `hold` — release that when done with it. */
 function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promise<Gltf> {
+  const copiesKey = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.sleeve ? "|sleeve" : ""}`;
+  // THE OTHER HALF OF THIS VARIANT IS PARSING, and has not yet said whether
+  // `full` loads anything different (variantHasCopies, set as its GLB is
+  // read): wait for it rather than start a second parse beside it — on a
+  // mount whose variant has no copies the two were the same files, parsed
+  // and uploaded twice (first person, or a bake, opened while the item view
+  // still loaded). Waited on through a throwaway lease of its own, so it
+  // cannot be freed meanwhile; then asked again, with the answer known.
+  if (!variant.bare && variantHasCopies.get(copiesKey) === undefined && sidecarsListed("models") !== false) {
+    const other = variant.full ? copiesKey : `${copiesKey}|full`;
+    if (gltfCache.has(other)) {
+      const wait = parseHold();
+      const pending = gltfCache.lease(other, () => Promise.reject(new Error("gone")), wait);
+      return pending
+        .catch(() => null)
+        .then(() => {
+          wait.release();
+          return leaseGltfNow(model, variant, hold, copiesKey);
+        });
+    }
+  }
+  return leaseGltfNow(model, variant, hold, copiesKey);
+}
+function leaseGltfNow(model: string, variant: GltfVariant, hold: ParseHold, copiesKey: string): Promise<Gltf> {
   // `full` is a parse of its own only where it can differ: for a variant none
   // of whose kept textures has a 2048 copy — every model, on a mount without
   // them — a card bake, first person and the item view share one parse, as
   // they always did. (Until the variant's first parse has said which it is, a
   // full one is kept apart.)
-  const copiesKey = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.sleeve ? "|sleeve" : ""}`;
   const apart = !!variant.full && !variant.bare && sidecarsListed("models") !== false && variantHasCopies.get(copiesKey) !== false;
   let key = `${copiesKey}${variant.bare ? "|bare" : ""}${apart ? "|full" : ""}`;
   // Known to load the same files either way: whichever of the two is already
@@ -1591,6 +1614,10 @@ function parkMsaa(pass: object) {
  * gradients band in 8 bits (the game dithers its output too).
  */
 type GradeSource = () => { grade: Grade | null; mark: boolean };
+/** What a parked composer's grade pass reads (disposeComposer): no grade, no
+ *  backdrop — and no viewer held through a closure. */
+const PARKED_GRADE_STATE = { grade: null, mark: false };
+const PARKED_GRADE: GradeSource = () => PARKED_GRADE_STATE;
 type GradePass = { pass: import("three/examples/jsm/postprocessing/Pass.js").Pass; bind: (src: GradeSource) => void };
 const gradeLuts = new Map<Grade, import("three").DataTexture>();
 function gradeLut(THREE: typeof import("three"), grade: Grade): import("three").DataTexture | null {
@@ -3341,28 +3368,36 @@ function paintNormalTexture(
   // browser decoding the file a second time, ~200ms inside texSubImage2D.
   // prefetchedUrl: held bytes when src/prefetch.ts warmed this file.
   const load = (u: string) => prefetchedUrl(u).then((src) => loadTextureOffThread(THREE, src, { flipY: false }));
-  const p = (copy
-    ? load(copy).then(
-        (t) => {
-          registerLod([t], url, () => loadTextureOffThread(THREE, url, { flipY: false }).then((hi) => hi.source));
-          return t;
-        },
-        // Listed, but not there (a pod whose mount is a run behind).
-        () => {
-          sidecarFailed(url);
-          return load(url);
-        },
-      )
+  const finish = (t: import("three").Texture) => {
+    t.flipY = false;
+    t.channel = 0; // paint UV = the weapon material's own uv set
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    return t;
+  };
+  const p: Promise<import("three").Texture | null> = copy
+    ? load(copy)
+        .then(
+          (t) => {
+            registerLod([t], url, () => loadTextureOffThread(THREE, url, { flipY: false }).then((hi) => hi.source));
+            return finish(t);
+          },
+          // Listed, but not there (a pod whose mount is a run behind).
+          () => {
+            sidecarFailed(url);
+            // ONE ENTRY FOR THE ORIGINAL: under its own key, the one every
+            // later ask computes now that the copy is marked broken. Loaded
+            // here under this `|2048` key, a later plain ask missed it and
+            // loaded the same 4096 map again (~85 MB more of VRAM), and the
+            // two entries were evicted apart.
+            if (paintNormals.get(key) === p) paintNormals.delete(key);
+            return paintNormalTexture(THREE, renderer, url, true);
+          },
+        )
+        .catch(() => null)
     : load(url)
-  )
-    .then((t) => {
-      t.flipY = false;
-      t.channel = 0; // paint UV = the weapon material's own uv set
-      t.wrapS = t.wrapT = THREE.RepeatWrapping;
-      t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-      return t;
-    })
-    .catch(() => null);
+        .then(finish)
+        .catch(() => null);
   paintNormals.set(key, p);
   while (paintNormals.size > PAINT_NORMAL_MAX) {
     const oldest = paintNormals.keys().next().value as string;
@@ -3681,7 +3716,10 @@ async function snapshotModelNow(
     // never gets built is one that cannot need settling, so the two halves of
     // `bare` cannot drift into disagreeing about what is on the model.
     const mountOpts = bare
-      ? { ...opts, stickers: undefined, charm: undefined, nameTag: undefined, statTrak: undefined }
+      ? // `nametag` and `stattrak`, as ViewerOpts spells them: the camel-cased
+        // keys this used to clear are no option at all, so a bare card was
+        // baked with the name tag and StatTrak module still on it.
+        { ...opts, stickers: undefined, charm: undefined, nametag: undefined, stattrak: undefined }
       : opts;
     handle = await mountViewer(holder, model, { ...mountOpts, interactive: false, still: true, bloom: false, frame: "fit", priority });
     // Decal texture loads + a few physics frames for the charm to hang. A bare
@@ -16809,7 +16847,9 @@ async function buildViewer(
   }
   /** The frame as it stands, cover-cropped to a Scenery card (SCENERY_CARD). */
   function captureSceneryCard(key: string) {
-    if (disposed || rigKey !== key || !vanityNow || vanityBg?.animating || hasSceneryCard(key) || !view) return;
+    // Not from first person: the backdrop is hidden there (the arms stand on
+    // black), and that frame was saved as the scenery's card for good.
+    if (disposed || fpvCamera || rigKey !== key || !vanityNow || vanityBg?.animating || hasSceneryCard(key) || !view) return;
     drawFrame(true);
     const { width: W, height: H } = SCENERY_CARD;
     const src = view;
@@ -16990,7 +17030,11 @@ async function buildViewer(
    * after this (applyWeather).
    */
   async function warmItemPrograms(r: ViewerEnvironment, opening = false) {
-    if (disposed || opts?.still || !gradeWanted) return;
+    // Whenever the item is drawn through the composer — bloom on with the
+    // grade off composites too, into the same HalfFloat target; that viewer
+    // used to skip the warm-up and link its weather and scene programs in the
+    // frame that needed them.
+    if (disposed || opts?.still || !(bloomOn || gradeWanted)) return;
     const wet = !!weather && !!(weatherNow.rain || weatherNow.frost);
     const inScene = !!r.vanity && !!vanityBg && !opts?.noBackdrop;
     // A plain viewer opens as it always did: waiting on links before the
@@ -17810,6 +17854,11 @@ async function buildViewer(
       // Let go of this viewer's scene graph: a parked pass must not keep it alive.
       parts.scenePass.scene = null as unknown as import("three").Scene;
       parts.scenePass.camera = null as unknown as import("three").Camera;
+      // And of its grade source: `gradeState` closes over this viewer's whole
+      // build (its rig, its backdrop, through them its scene), so a parked
+      // grade pass still bound to it kept the disposed viewer alive until the
+      // next viewer took the spare. A neutral source until then.
+      parts.grade.bind(PARKED_GRADE);
       composer.setSize(1, 1);
       parkMsaa(parts.scenePass);
       spares.push(parts);
@@ -18233,7 +18282,9 @@ async function buildViewer(
     !controls.autoRotate &&
     !camFlight &&
     !inspectPlaying &&
-    !weather?.active &&
+    // Only RAIN moves by the clock (its droplets run on uRainTimer); frost is
+    // a still coat, and a frosty scene drew every frame for nothing.
+    !(weather?.active && weatherNow.rain) &&
     !liveMixer &&
     !weaponMixer &&
     !arms &&
@@ -19471,6 +19522,10 @@ async function buildViewer(
           await yieldToFrame();
           sliceStart = performance.now();
         }
+        // SUPERSEDED (a newer mount took the build queue's slot): the rest of
+        // the uploads are for a viewer nobody will see, and the one-at-a-time
+        // queue waits behind every slice of them.
+        if (signal.aborted) break;
         const t0 = PERF ? performance.now() : 0;
         try { renderer.initTexture(t); } catch { /* a render-target texture or an unloaded one: the draw handles it */ }
         if (PERF) {
@@ -19490,7 +19545,7 @@ async function buildViewer(
     // frame (Chromium and WebKit, 2026-12-09). Linked here first, they are
     // out of that queue's way, and the item's composite-target programs with
     // them.
-    if (bloomOn || gradeWanted) {
+    if ((bloomOn || gradeWanted) && !signal.aborted) {
       try {
         sizeRenderer();
         const c = (composer ??= buildComposer());
@@ -19510,7 +19565,10 @@ async function buildViewer(
         // The first frame builds it, as it always did.
       }
     }
-    await warmItemPrograms(rig, true);
+    // Not for a superseded build: the warm-up waits on the GPU (links and a
+    // read-back fence), with the build queue held behind it. (The checks are
+    // the call sites'; warmItemPrograms itself is unchanged.)
+    if (!signal.aborted) await warmItemPrograms(rig, true);
     mt.mark("tex");
     // The caller may have moved on while the driver worked — a 2D/3D flip, a
     // slot change. The viewer is fully built by now, so it has to go through
