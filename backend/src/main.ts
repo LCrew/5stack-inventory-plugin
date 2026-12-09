@@ -1,5 +1,5 @@
 import { readFileSync, createWriteStream } from "node:fs";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -7,7 +7,7 @@ import { extractWorkerLimit } from "./extractWorkers.ts";
 import { machineMemoryMb } from "./machineMemory.ts";
 import { createSteamInventoryFetcher, type SteamDescription, type SteamFetchError } from "./steamInventory.ts";
 import path from "node:path";
-import Fastify, { LogController } from "fastify";
+import Fastify, { LogController, type FastifyReply } from "fastify";
 // Type-only, so node's type stripping erases it — "pg" is CJS and has no such
 // runtime export to import.
 import type { PoolClient } from "pg";
@@ -166,6 +166,25 @@ const app = Fastify({
   logController: new LogController({
     disableRequestLogging: !process.env.LOG_REQUESTS,
   }),
+});
+
+// A malformed id or number in a request ("abc", or past bigint) reaches
+// Postgres as-is and fails there with a data error (class 22), and a body-less
+// POST to a route that destructures its body throws a TypeError. Both are the
+// REQUEST's fault, and were answered 500 and logged as server errors. The
+// data errors become 400 here; everything else keeps Fastify's own handling.
+app.setErrorHandler((error, request, reply) => {
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && /^22[0-9A-Z]{3}$/.test(code)) {
+    return reply.status(400).send({ error: "That request has a value the server can't use." });
+  }
+  return reply.send(error);
+});
+
+// The process stays up through a stray rejection — an extraction it is
+// running is not detached and would die with it — but says so.
+process.on("unhandledRejection", (reason) => {
+  app.log.error({ err: reason }, "unhandled rejection");
 });
 
 // CSRF: an unsafe method from an origin that is not the panel (or this host)
@@ -1233,17 +1252,30 @@ function magickAvailable(): Promise<boolean> {
 
 /** PNG buffer -> lossless WebP buffer, or null if the conversion failed. */
 async function pngToLosslessWebp(png: Buffer, dir: string): Promise<Buffer | null> {
-  const base = path.join(dir, `.transcode.${process.pid}.${Date.now()}`);
+  // Random, not the clock: two uploads in one millisecond shared a temp file.
+  const base = path.join(dir, `.transcode.${process.pid}.${randomUUID()}`);
   const src = `${base}.png`;
   const dst = `${base}.webp`;
   try {
     await fs.writeFile(src, png);
     const ok = await new Promise<boolean>((resolve) => {
-      const p = spawn("convert", [src, "-define", "webp:lossless=true", "-quality", "100", dst], {
-        stdio: "ignore",
+      // Bounded: a 48 MB upload can be a huge canvas, and ImageMagick would
+      // otherwise take what memory the pod has. Past these it spills to disk
+      // or gives up; the kill is for one that hangs regardless.
+      const p = spawn(
+        "convert",
+        ["-limit", "memory", "512MiB", "-limit", "map", "1GiB", "-limit", "time", "60", src, "-define", "webp:lossless=true", "-quality", "100", dst],
+        { stdio: "ignore" },
+      );
+      const kill = setTimeout(() => p.kill("SIGKILL"), 90_000);
+      p.on("error", () => {
+        clearTimeout(kill);
+        resolve(false);
       });
-      p.on("error", () => resolve(false));
-      p.on("close", (code) => resolve(code === 0));
+      p.on("close", (code) => {
+        clearTimeout(kill);
+        resolve(code === 0);
+      });
     });
     return ok ? await fs.readFile(dst) : null;
   } catch {
@@ -2592,7 +2624,7 @@ app.post<{ Body: Partial<ItemRow> }>("/api/inventory/craft", async (request, rep
   const {
     item_id, wear, seed, stattrak, souvenir, highlight, nametag, style, upgrade_level,
     stickers, charm_id, charm_offset, patches, sticker_group,
-  } = request.body;
+  } = (request.body ?? {}) as typeof request.body; // a body-less request is checked like an empty one, not a TypeError 500
   if (typeof item_id !== "number" || !getItem(item_id)) {
     return reply.status(400).send({ error: "That item doesn't exist." });
   }
@@ -2714,7 +2746,7 @@ app.post<{ Params: { id: string }; Body: Partial<ItemRow> }>(
     const {
       wear, seed, stattrak, souvenir, highlight, nametag, style, upgrade_level,
       stickers, charm_id, charm_offset, patches, sticker_group,
-    } = request.body;
+    } = (request.body ?? {}) as typeof request.body; // a body-less request is checked like an empty one, not a TypeError 500
     const stored = chk.rows[0];
     // Same per-item check the craft path does. It matters MORE here: an edit is
     // where a float gets dragged, and the row it writes is already equipped, so
@@ -3678,7 +3710,7 @@ app.post<{
   if (!identity) {
     return reply.status(401).send({ error: "unauthorized" });
   }
-  const { team, slot, item_instance_id, item_id } = request.body;
+  const { team, slot, item_instance_id, item_id } = (request.body ?? {}) as typeof request.body; // a body-less request is checked like an empty one, not a TypeError 500
   if (!team || !TEAMS.has(team) || !slot || !SLOT_RE.test(slot)) {
     return reply.status(400).send({ error: "A team and a valid loadout slot are required." });
   }
@@ -3702,7 +3734,7 @@ app.post<{
   if (!identity) {
     return reply.status(401).send({ error: "unauthorized" });
   }
-  const { team, a, b } = request.body;
+  const { team, a, b } = (request.body ?? {}) as typeof request.body; // a body-less request is checked like an empty one, not a TypeError 500
   if (
     !team || !TEAMS.has(team) ||
     !a?.slot || !SLOT_RE.test(a.slot) ||
@@ -4474,11 +4506,37 @@ app.get("/api/inventory/steam-sync", async (request, reply) => {
   return { syncedAt: rows[0]?.synced_at?.toISOString() ?? null };
 });
 
+/**
+ * One Steam import per player at a time, and not more often than every
+ * STEAM_IMPORT_GAP_MS. Each import is up to ten Steam page requests from this
+ * server's address, and Steam's rate limit is per address: one player pressing
+ * the button over and over got the server limited for every player, and two
+ * overlapping imports raced each other's prune of what Steam no longer lists.
+ */
+const STEAM_IMPORT_GAP_MS = 20_000;
+const steamImports = new Map<string, { running: boolean; at: number }>();
 app.post("/api/inventory/import-steam", async (request, reply) => {
   const identity = await getIdentity(request);
   if (!identity) {
     return reply.status(401).send({ error: "unauthorized" });
   }
+  const last = steamImports.get(identity.steamId);
+  if (last?.running) return reply.status(409).send({ error: "Your Steam inventory is already syncing." });
+  const wait = last ? last.at + STEAM_IMPORT_GAP_MS - Date.now() : 0;
+  if (wait > 0) {
+    reply.header("Retry-After", String(Math.ceil(wait / 1000)));
+    return reply.status(429).send({ error: `Synced a moment ago. Try again in ${Math.ceil(wait / 1000)} s.` });
+  }
+  steamImports.set(identity.steamId, { running: true, at: Date.now() });
+  try {
+    return await importSteamFor(identity, reply);
+  } finally {
+    steamImports.set(identity.steamId, { running: false, at: Date.now() });
+    // Old entries go, so the map holds only players seen in the last minutes.
+    if (steamImports.size > 500) for (const [k, v] of steamImports) if (!v.running && Date.now() - v.at > STEAM_IMPORT_GAP_MS) steamImports.delete(k);
+  }
+});
+async function importSteamFor(identity: NonNullable<Awaited<ReturnType<typeof getIdentity>>>, reply: FastifyReply) {
   let inventory: Awaited<ReturnType<typeof fetchSteamInventory>>;
   try {
     inventory = await fetchSteamInventory(identity.steamId);
@@ -4661,7 +4719,7 @@ app.post("/api/inventory/import-steam", async (request, reply) => {
       (unresolved.length ? ` | UNRESOLVED attachments: ${[...new Set(unresolved)].join("; ")}` : ""),
   );
   return { imported, updated, removed, skipped, partial: !complete };
-});
+}
 
 // ---- Market prices (opt-in) -------------------------------------------------
 // A Steam market price feed, mirrored hourly into inventory.prices and held in
@@ -6938,6 +6996,26 @@ app.put<{ Body: { jobs?: number } }>("/api/admin/extract-models/jobs", async (re
   if (!Number.isInteger(raw) || raw < 1 || raw > cores) {
     return reply.status(400).send({ error: `jobs must be a whole number between 1 and ${cores}.` });
   }
+  // MORE workers only where the box has the memory for them. The panel prints
+  // what a worker costs, but nothing stopped a click past it, and the cost of
+  // that is the whole machine — panel, database and game servers — going down.
+  // Each added worker needs its worst case free over the panel's reserve; in a
+  // live run the workers already going are in what is no longer free, so the
+  // ones running count as fitting. Fewer is always allowed.
+  const current = await readExtractJobs();
+  if (raw > current) {
+    const { availableMb } = await machineMemoryMb();
+    if (availableMb != null) {
+      const live = extractChild != null || (await liveExtractionPid()) !== null;
+      const room = Math.max(0, Math.floor((availableMb - PANEL_RESERVE_MB) / EXTRACT_WORKER_MAX_MB));
+      const fits = Math.max(1, live ? current + room : room);
+      if (raw > fits) {
+        return reply.status(400).send({
+          error: `Not enough free memory for ${raw} workers: ${fits} fit${fits === 1 ? "s" : ""} (each can take up to ${(EXTRACT_WORKER_MAX_MB / 1024).toFixed(1)} GB, with ${(PANEL_RESERVE_MB / 1024).toFixed(0)} GB kept for the panel).`,
+        });
+      }
+    }
+  }
   await pool.query(
     `INSERT INTO inventory.settings (key, value, updated_at) VALUES ('extract_jobs', $1, now())
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
@@ -7543,7 +7621,7 @@ app.post<{ Body: { apiKey?: string; targetUid?: number; userId?: string } }>(
   "/api/increment-item-stattrak",
   async (request, reply) => {
     const key = await getServerApiKey();
-    const { apiKey, targetUid, userId } = request.body;
+    const { apiKey, targetUid, userId } = (request.body ?? {}) as typeof request.body; // a body-less request is checked like an empty one, not a TypeError 500
     if (!sameServerKey(apiKey, key)) {
       return reply.status(401).send({ error: "invalid api key" });
     }

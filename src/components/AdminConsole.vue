@@ -869,7 +869,9 @@ async function commitWorkers(jobs: number, from: number) {
   } catch (e) {
     fail(e);
     // The optimistic number was never persisted — put the truth back rather
-    // than leaving the panel claiming a setting the backend rejected.
+    // than leaving the panel claiming a setting the backend rejected. Cleared
+    // first: the refresh keeps a pending number over the server's answer.
+    pendingJobs.value = null;
     await refreshExtractStatus();
   } finally {
     pendingJobs.value = null;

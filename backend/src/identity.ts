@@ -59,7 +59,9 @@ export async function getIdentity(
 
   let identity: Identity | null = null;
   try {
-    const response = await fetch(AUTH_URL, { headers: { cookie } });
+    // Every signed-in request waits on this: a panel API that hangs must not
+    // hang them all with it.
+    const response = await fetch(AUTH_URL, { headers: { cookie }, signal: AbortSignal.timeout(8_000) });
     if (response.ok) {
       const body = (await response.json()) as {
         steam_id: string;
