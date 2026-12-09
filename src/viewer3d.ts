@@ -55,7 +55,7 @@ import { isQuadModel } from "./viewerModel";
 import { hasModel, modelUrlFor } from "./modelAvailability";
 import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrl, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
-import { releaseInputTextures, trimInputTextures } from "./textureBudget";
+import { releaseInputTextures, TextureLru, trimInputTextures } from "./textureBudget";
 import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
 import {
   gltfFullLoader,
@@ -2123,16 +2123,25 @@ function paddedSquare(crop: ImageBitmap, side: number, dx: number, dy: number): 
   }
 }
 
-const stickerTexCache = new Map<
-  string,
-  Promise<{ tex: import("three").Texture; aspect: number; realStickerArt: boolean } | null>
->();
+/**
+ * Decoded, cropped sticker art by image URL, least-recently-used first past a
+ * byte budget (textureBudget.ts). It was a session-lifetime Map, so every
+ * sticker ever shown — the backfill bakes a card per inventory item, up to
+ * five stickers each — stayed decoded and on the GPU for good, which is the
+ * kind of growth that reloads the tab on a phone. Evicting art a live decal
+ * still draws costs it one re-upload, never a wrong frame; an evicted URL also
+ * leaves stickerReady, so the next build decodes it again rather than holding
+ * the bitmap forever. A failed load is no longer remembered either.
+ */
+const stickerTexCache = new TextureLru((COARSE_POINTER ? 48 : 192) * 1024 * 1024, (url) => stickerReady.delete(url));
 /** Resolved half of stickerTexCache — see texReady for why the sync path matters. */
 const stickerReady = new Map<string, import("three").Texture>();
-function loadStickerTexture(url: string) {
+function loadStickerTexture(
+  url: string,
+): Promise<{ tex: import("three").Texture; aspect: number; realStickerArt: boolean } | null> {
   let cached = stickerTexCache.get(url);
   if (!cached) {
-    cached = (async () => {
+    cached = (async (): Promise<import("three").Texture | null> => {
       try {
         const { THREE } = await loadThree();
         // The game's own square texture when the mount has it; the icon, cropped
@@ -2254,14 +2263,22 @@ function loadStickerTexture(url: string) {
         // effect textures are the game's uncropped files, and the sticker
         // shader walks the map's UV back through this to read them (STK_UV).
         tex.userData.stkArtUv = [sx / img.width, sy / img.height, side / img.width, side / img.height];
-        return { tex, aspect: w / h, realStickerArt };
+        // Rides the texture too, since the cache holds textures: the ink's
+        // own aspect, which the decal is sized by.
+        tex.userData.stkAspect = w / h;
+        return tex;
       } catch {
         return null;
       }
     })();
     stickerTexCache.set(url, cached);
+    void cached.then(() => stickerTexCache.trim());
   }
-  return cached;
+  return cached.then((tex) =>
+    tex
+      ? { tex, aspect: tex.userData.stkAspect as number, realStickerArt: !!tex.userData.stkRealStickerArt }
+      : null,
+  );
 }
 
 // Replace every SkinnedMesh under `root` with a plain Mesh carrying the pose

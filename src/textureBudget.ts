@@ -51,9 +51,13 @@ export class TextureLru {
   private total = 0;
   private use = 0;
   private budget: number;
+  private onDrop: ((key: string) => void) | undefined;
 
-  constructor(budget: number) {
+  /** `onDrop` hears every key that leaves the cache, for a caller keeping a
+   *  second index of the same textures (the sticker loader's sync map). */
+  constructor(budget: number, onDrop?: (key: string) => void) {
     this.budget = budget;
+    this.onDrop = onDrop;
     budgets.add(this);
   }
 
@@ -143,6 +147,7 @@ export class TextureLru {
     if (!e) return;
     this.entries.delete(key);
     this.total -= e.bytes;
+    this.onDrop?.(key);
     if (dispose) void e.promise.then((t) => t?.dispose(), () => {});
   }
 }
