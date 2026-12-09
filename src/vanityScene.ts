@@ -1338,7 +1338,7 @@ export type VanityStage = Pick<VanityScene, "map" | "scene" | "marker" | "toCame
  * proper still waits on its ~230 textures, its lighting and its reflections.
  * It stands exactly where the scene will (spotOf): the same slot, the same
  * game camera. `reveal` is the height of the front that rises through it;
- * the viewer drives it (and stops when the scene proper takes over).
+ * the backdrop drives it (REVEAL_MS), on under the scene as that rises in.
  */
 export type VanityPreview = VanityStage & {
   reveal: { front: ThreeNS.IUniform<number>; from: number; to: number };
@@ -1350,11 +1350,10 @@ export interface VanityBackdrop {
   /** Point at a loaded scene (or none). `viewDir` is the item camera's
    *  opening direction from its target, for lining the game's camera up. */
   setScene(v: VanityStage | null, viewDir: ThreeNS.Vector3): void;
-  /** Re-render on the next update even if the camera has not moved — for a
-   *  scene that animates by itself (the wireframe stand-in's reveal). */
+  /** Re-render on the next update even if the camera has not moved. */
   invalidate(): void;
-  /** The scene is rising in over its wireframe (setScene from a stand-in):
-   *  draw every frame until it is done. */
+  /** A wireframe stand-in is rising, or the scene over it (setScene from a
+   *  stand-in): draw every frame until it is done. */
   readonly animating: boolean;
   /** The camera's offsets from the game's (src/sceneCam.ts): yaw and lift
    *  move the room under the item here; pitch and distance are the caller's
@@ -1397,8 +1396,41 @@ export interface VanityBackdrop {
  * `rows` rows (scene-lite sizes the textures for the same rows, SCENE_SCREEN_H).
  */
 export const SCENE_RT = { scale: 0.75, rows: 1200, samples: 0 };
-/** How long the scene takes to rise in over its wireframe stand-in. */
+/** How long the wireframe stand-in's front takes to rise through the view. */
+export const REVEAL_MS = 2200;
+/**
+ * THE SCENE RISES IN BEHIND ITS WIREFRAME (user, 2026-12-09: "the wireframe
+ * can smoothly finish, and even if it is in the middle, if the textures are
+ * ready, then both are wiping up semi at the same time"). Both fronts are
+ * heights in the map, so they run parallel on screen — over near ground and
+ * far rooftops alike — and never cross:
+ * - the wireframe's front rises on its own clock (REVEAL_MS), whenever the
+ *   scene arrives;
+ * - the scene's front rises from the moment it is ready (WIPE_MS for the
+ *   whole height), but stays WIPE_GAP under the wireframe's while that is
+ *   still rising — a soft minimum, so it eases onto the wireframe's pace
+ *   rather than snapping to it;
+ * - the gap closes as the wireframe finishes, and the scene's front carries
+ *   on over the top (sky, and what stands above the rise, fade in last).
+ * A scene that arrives after the wireframe has finished simply rises, as
+ * before. The wireframe is drawn under it either way — no more than the
+ * wipe always drew.
+ */
 const WIPE_MS = 1100;
+/** Metres the scene's front keeps under the wireframe's while that rises. */
+const WIPE_GAP = 1.0;
+/** Metres over which the scene fades in at its front. */
+const WIPE_SOFT = 0.6;
+/** The gap closes from this long before the wireframe finishes to WIPE_CLOSE[1] after. */
+const WIPE_CLOSE = [250, 350] as const;
+/** How round the scene front's turn onto the wireframe's pace is, in metres. */
+const WIPE_ROUND = 0.3;
+const easeInOut = (t: number) => {
+  const x = Math.min(1, Math.max(0, t));
+  return x * x * (3 - 2 * x);
+};
+/** min(a, b), rounded off over `k` where the two meet. */
+const softMin = (a: number, b: number, k: number) => Math.min(a, b) - k * Math.log(1 + Math.exp(-Math.abs(a - b) / k));
 {
   // `?scenemsaa=0`, `?scenerows=900`: a developer comparing costs.
   const q = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
@@ -1420,10 +1452,29 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     dirty = true;
   };
   let renders = 0;
-  /** The wireframe the scene is rising over, its target, and when it began. */
-  let wipeFrom: VanityStage | null = null;
+  /** The wireframe the scene is rising over, and when the scene began to. */
+  let wipeFrom: VanityPreview | null = null;
   let rtPrev: ThreeNS.WebGLRenderTarget | null = null;
   let wipeStart = 0;
+  /** When the wireframe up (or being wiped) began to rise, and how far the
+   *  last frame drawn had it. */
+  let revealStart = 0;
+  let lastRevealT = 1;
+  const isPreview = (s: VanityStage | null): s is VanityPreview => !!s && "reveal" in s;
+  /** The wireframe's front, `now`. */
+  const wireFront = (p: VanityPreview, now: number) => p.reveal.from + (p.reveal.to - p.reveal.from) * easeInOut((now - revealStart) / REVEAL_MS);
+  /** The scene's front, `now` (see WIPE_MS), and whether it is over the top. */
+  const sceneFront = (p: VanityPreview, now: number) => {
+    const { from, to } = p.reveal;
+    const lo = from - WIPE_SOFT;
+    // Over the top by more than the soft edge and the rounding take off.
+    const hi = to + WIPE_SOFT + 0.4;
+    const own = lo + (hi - lo) * easeInOut((now - wipeStart) / WIPE_MS);
+    const end = revealStart + REVEAL_MS;
+    const close = easeInOut((now - (end - WIPE_CLOSE[0])) / (WIPE_CLOSE[0] + WIPE_CLOSE[1]));
+    const cap = wireFront(p, now) - WIPE_GAP + (hi - to + WIPE_GAP) * close;
+    return { front: softMin(own, cap, WIPE_ROUND), done: now - wipeStart >= WIPE_MS && now >= end + WIPE_CLOSE[1] };
+  };
   const frame = new THREE.Group();
   const persp = new THREE.PerspectiveCamera(35, 1, 0.05, 400);
   frame.add(persp);
@@ -1515,29 +1566,60 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   const quadMat = new THREE.ShaderMaterial({
     depthTest: false,
     depthWrite: false,
-    uniforms: { tScene: { value: null }, tPrev: { value: null }, uWipe: { value: 2 } },
+    uniforms: {
+      tScene: { value: null },
+      tPrev: { value: null },
+      tDepth: { value: null },
+      uWiping: { value: 0 },
+      uWipe: { value: 0 },
+      uRange: { value: new THREE.Vector2() },
+      uInvProj: { value: new THREE.Matrix4() },
+      uCamWorld: { value: new THREE.Matrix4() },
+    },
     vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 1.0, 1.0); }",
     fragmentShader: /* glsl */ `
       varying vec2 vUv;
       uniform sampler2D tScene;
       uniform sampler2D tPrev;
+      uniform sampler2D tDepth;
+      uniform float uWiping;
       uniform float uWipe;
+      uniform vec2 uRange;
+      uniform mat4 uInvProj;
+      uniform mat4 uCamWorld;
       void main() {
         vec3 c = texture2D( tScene, vUv ).rgb;
-        // THE SCENE RISING OVER ITS WIREFRAME (WIPE_MS): the textured scene
-        // below a front that climbs the frame, the stand-in above it, and the
-        // same bright band the wireframe's own front has.
-        if (uWipe < 1.5) {
-          float below = 1.0 - smoothstep(uWipe - 0.06, uWipe, vUv.y);
-          c = mix(texture2D( tPrev, vUv ).rgb, c, below);
-          float band = 1.0 - smoothstep(0.0, 0.035, abs(vUv.y - uWipe));
-          c += vec3(0.32, 0.55, 0.85) * band * 0.6;
+        // THE SCENE RISING OVER ITS WIREFRAME (see WIPE_MS): shown below a
+        // front at a HEIGHT IN THE MAP, as the wireframe's own is, read off
+        // the scene's depth; the wireframe above it. No bright band of its
+        // own: the wireframe's leads a metre above, and one here lit a whole
+        // floor at once (a floor is all one height).
+        if ( uWiping > 0.5 ) {
+          float z = texture2D( tDepth, vUv ).x;
+          vec4 p = uInvProj * vec4( vUv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
+          float y = ( uCamWorld * vec4( p.xyz / p.w, 1.0 ) ).y;
+          // The sky (nothing drawn: the far plane), and what stands above
+          // the rise, come in last, as the front clears the top.
+          bool sky = z >= 0.99999;
+          float h = sky ? uRange.y : clamp( y, uRange.x, uRange.y );
+          float shown = 1.0 - smoothstep( uWipe - ${WIPE_SOFT.toFixed(2)}, uWipe, h );
+          c = mix( texture2D( tPrev, vUv ).rgb, c, shown );
         }
         gl_FragColor = vec4( c, 1.0 );
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
   });
+  /** The scene is all in: draw it alone again. */
+  const endWipe = () => {
+    wipeFrom = null;
+    const q = quadMat.uniforms;
+    q.uWiping.value = 0;
+    q.tPrev.value = null;
+    q.tDepth.value = null;
+    rtPrev?.dispose();
+    rtPrev = null;
+  };
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), quadMat);
   mesh.frustumCulled = false;
   // Behind everything, including the item's own transparent passes.
@@ -1572,11 +1654,19 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       return renders;
     },
     setScene(next, viewDir) {
-      // From a wireframe stand-in to the scene it stood in for: rise in.
-      const fromPreview = !!v && "reveal" in v && !!next && !("reveal" in next) && v.map === next.map;
-      wipeFrom = fromPreview ? v : null;
-      wipeStart = performance.now();
-      if (!wipeFrom) quadMat.uniforms.uWipe.value = 2;
+      if (next !== v) {
+        // From a wireframe stand-in to the scene it stood in for: rise in.
+        // (The same stage again — a preset re-applied — leaves a rise be.)
+        const fromPreview = isPreview(v) && !!next && !isPreview(next) && v.map === next.map;
+        wipeFrom = fromPreview ? (v as VanityPreview) : null;
+        wipeStart = performance.now();
+        if (!wipeFrom) endWipe();
+        // A new wireframe starts rising.
+        if (isPreview(next)) {
+          revealStart = performance.now();
+          lastRevealT = -1;
+        }
+      }
       v = next;
       dirty = true;
       mesh.visible = !!next;
@@ -1592,7 +1682,10 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       dirty = true;
     },
     get animating() {
-      return !!wipeFrom;
+      // Time-bounded too: a backdrop no one updates (hidden) does not keep a
+      // viewer from ever going quiet.
+      const now = performance.now();
+      return (!!wipeFrom && now - wipeStart < WIPE_MS + REVEAL_MS + 1000) || (isPreview(v) && lastRevealT < 1 && now - revealStart < REVEAL_MS + 500);
     },
     setView(view) {
       const y = (view.yaw * Math.PI) / 180;
@@ -1631,9 +1724,11 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       frame.updateMatrixWorld(true);
       const wm = persp.matrixWorld.elements;
       const pm = persp.projectionMatrix.elements;
-      // While the scene rises over its wireframe, every frame is a new one.
-      const wipeT = wipeFrom ? Math.min(1, (performance.now() - wipeStart) / WIPE_MS) : 2;
-      let same = !dirty && blur === lastBlur && !wipeFrom;
+      // While the wireframe rises, or the scene over it, every frame is a
+      // new one.
+      const now = performance.now();
+      const revealT = isPreview(v) ? Math.min(1, (now - revealStart) / REVEAL_MS) : 1;
+      let same = !dirty && blur === lastBlur && !wipeFrom && revealT === lastRevealT;
       for (let i = 0; i < 16 && same; i++) same = wm[i] === lastWorld[i] && pm[i] === lastProj[i];
       if (same) return;
       for (let i = 0; i < 16; i++) {
@@ -1642,7 +1737,11 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       }
       dirty = false;
       lastBlur = blur;
+      lastRevealT = revealT;
       renders++;
+      // The wireframe's front for this frame — set here, right before it is
+      // drawn: a stand-in is shared by the viewers on its scene.
+      if (isPreview(v)) v.reveal.front.value = wireFront(v, now);
       const prevTarget = renderer.getRenderTarget();
       renderer.getClearColor(clear);
       const prevAlpha = renderer.getClearAlpha();
@@ -1665,24 +1764,26 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       u.uMaxR.value = blur;
       renderer.setRenderTarget(rtBlur);
       renderer.render(dofScene, dofCam);
-      if (wipeFrom && wipeT < 1) {
+      const wipe = wipeFrom ? sceneFront(wipeFrom, now) : null;
+      if (wipeFrom && wipe && !wipe.done) {
         if (!rtPrev || rtPrev.width !== w || rtPrev.height !== h) {
           rtPrev?.dispose();
           rtPrev = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType });
         }
+        // The wireframe keeps rising under the scene coming in.
+        wipeFrom.reveal.front.value = wireFront(wipeFrom, now);
         renderer.setClearColor(wipeFrom.sky, 1);
         renderer.setRenderTarget(rtPrev);
         renderer.render(wipeFrom.scene, persp);
-        quadMat.uniforms.tPrev.value = rtPrev.texture;
-        // Eased, as the wireframe's own front.
-        quadMat.uniforms.uWipe.value = wipeT * wipeT * (3 - 2 * wipeT) * 1.08;
-      } else if (wipeFrom) {
-        wipeFrom = null;
-        quadMat.uniforms.uWipe.value = 2;
-        quadMat.uniforms.tPrev.value = null;
-        rtPrev?.dispose();
-        rtPrev = null;
-      }
+        const q = quadMat.uniforms;
+        q.tPrev.value = rtPrev.texture;
+        q.tDepth.value = rtScene!.depthTexture;
+        q.uInvProj.value.copy(persp.projectionMatrixInverse);
+        q.uCamWorld.value.copy(persp.matrixWorld);
+        q.uRange.value.set(wipeFrom.reveal.from, wipeFrom.reveal.to);
+        q.uWipe.value = wipe.front;
+        q.uWiping.value = 1;
+      } else if (wipeFrom) endWipe();
       renderer.setRenderTarget(prevTarget);
       renderer.setClearColor(clear, prevAlpha);
       renderer.autoClear = prevAuto;

@@ -1078,10 +1078,6 @@ const BLOOM_CAP = { scene: 6, studio: 12 };
  * shows. `?agentscenelit=0` puts the weapon's balance back, for comparing.
  */
 const AGENT_RIG_BALANCE = true;
-/** How long the scene's wireframe stand-in takes to rise into view. */
-const PREVIEW_REVEAL_MS = 2200;
-/** How long the finished wireframe stands before the scene wipes it. */
-const PREVIEW_HOLD_MS = 150;
 const QUIET_EVERY = 4;
 function anisotropicGltf(gltf: Gltf) {
   for (const scene of gltf.scenes?.length ? gltf.scenes : [gltf.scene]) {
@@ -15469,10 +15465,8 @@ async function buildViewer(
    *  falls back to the weapon's. */
   const vanitySpot: VanitySpot = vanitySpotFor(kind, model);
   let vanitySpotUsed: VanitySpot = "weapon";
-  /** The scene's wireframe, standing in while the scene loads (VanityPreview),
-   *  and when its front started to rise. */
+  /** The scene's wireframe, standing in while the scene loads (VanityPreview). */
   let vanityPreviewNow: VanityPreview | null = null;
-  let previewStart = 0;
   let vanityNow: VanityScene | null = null;
   /** Where the camera opens, seen from its target: the game's item camera is
    *  lined up on this, so the first view is the game's. */
@@ -15676,8 +15670,6 @@ async function buildViewer(
    *  game's camera is where this one opened. */
   function showVanity(r: ViewerEnvironment, v: VanityScene) {
     if (!vanityBg || !r.vanity) return;
-    // The wireframe the wipe starts from stands whole (see previewFinished).
-    if (vanityPreviewNow) vanityPreviewNow.reveal.front.value = vanityPreviewNow.reveal.to;
     vanityPreviewNow = null;
     vanityNow = v;
     vanityBg.setScene(v, vanityOpenDir);
@@ -15733,33 +15725,19 @@ async function buildViewer(
   /**
    * THE WIREFRAME WHILE THE SCENE LOADS: the scene's own geometry, at the slot
    * and camera the scene will stand at, its front rising from the ground up
-   * (PREVIEW_REVEAL_MS); the scene proper replaces it when it is up
-   * (showVanity). Not behind a viewer with no backdrop, which only borrows the
+   * (the backdrop drives it, vanityScene.ts REVEAL_MS); the scene proper
+   * rises in behind it when it is up (showVanity). Not behind a viewer with no backdrop, which only borrows the
    * scene's light.
    */
   function showVanityPreview(r: ViewerEnvironment, p: VanityPreview) {
     if (!vanityBg || opts?.noBackdrop || vanityNow) return;
     vanityPreviewNow = p;
-    previewStart = performance.now();
     vanityBg.setScene(p, vanityOpenDir);
     vanityBg.setView(sceneView(sceneViewKey(p.map, vanitySpot), vanitySpot === "weapon" ? r.vanity?.view : undefined));
     vanityBg.mesh.visible = !fpvCamera;
     setBackdrop(null, false);
     // For a test rig to time the hand-over against.
     container.dataset.vanityPreview = p.map;
-  }
-  /**
-   * THE WIREFRAME FINISHES BEFORE THE SCENE WIPES IT (user, 2026-12-09: "the
-   * wireframe should finish and then the texture should wipe it"). The scene
-   * used to take over the moment it was ready, and from the browser's cache
-   * that is 0.5-1.5 s in — the wipe cut the 2.2 s rise off a quarter to two
-   * thirds of the way up (measured: Mirage 550 ms, Train 1070 ms, Inferno
-   * 1420 ms, every load after the first). Resolves once the stand-in up, if
-   * any, has risen and stood a beat; at once when there is none.
-   */
-  function previewFinished(): Promise<void> {
-    const left = vanityPreviewNow ? previewStart + PREVIEW_REVEAL_MS + PREVIEW_HOLD_MS - performance.now() : 0;
-    return left > 0 ? new Promise((res) => setTimeout(res, left)) : Promise.resolve();
   }
   /** The scene did not come: the photograph or haze stands in again. */
   function dropVanityPreview(r: ViewerEnvironment) {
@@ -15829,8 +15807,9 @@ async function buildViewer(
         if (!v) return dropVanityPreview(r);
         await primeForScene(v);
         if (disposed || vanityHeld !== want || rigKey !== r.key) return;
-        await previewFinished();
-        if (disposed || vanityHeld !== want || rigKey !== r.key) return;
+        // Up at once, whatever the wireframe's front has reached: the scene
+        // rises in behind it (vanityScene.ts WIPE_MS) — the user's ask of
+        // 2026-12-09, after the wipe used to cut the rise short.
         showVanity(r, v);
       });
   }
@@ -16843,13 +16822,6 @@ async function buildViewer(
     const stage = vanityNow ?? vanityPreviewNow;
     if (vanityBg && stage) {
       vanityBg.mesh.visible = !opts?.noBackdrop && !fpvCamera;
-      // The stand-in's front, rising until it has crossed the view.
-      if (vanityPreviewNow && !vanityNow) {
-        const t = Math.min(1, (performance.now() - previewStart) / PREVIEW_REVEAL_MS);
-        const rv = vanityPreviewNow.reveal;
-        rv.front.value = rv.from + (rv.to - rv.from) * t * t * (3 - 2 * t);
-        if (t < 1) vanityBg.invalidate();
-      }
       if (vanityBg.mesh.visible) {
         // The room holds still (see vanityOpenQuatInv): drawn from the opening
         // view, swayed toward the orbit by a bounded few degrees — sin() of the
@@ -17058,7 +17030,7 @@ async function buildViewer(
     !decalFade.size &&
     !charmFadeAt &&
     !petAdjustTargets.size &&
-    !(vanityPreviewNow && performance.now() - previewStart < PREVIEW_REVEAL_MS + PREVIEW_HOLD_MS + 200) &&
+    // The wireframe rising, or the scene over it.
     !vanityBg?.animating;
   {
     const wake = () => {
