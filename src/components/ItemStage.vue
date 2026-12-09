@@ -347,7 +347,20 @@ function measureBottom() {
   const bar = barCmp.value?.naturalWidth() ?? 0;
   stackBottom.value = bar > 0 && bar + 2 * side + 2 * BOTTOM_GAP > box.clientWidth;
 }
-const bottomRO = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => measureBottom());
+/**
+ * Re-measured a frame later, not inside the observer: switching the row to two
+ * lines resizes the very elements being observed, and doing it in the callback
+ * makes the browser report a ResizeObserver loop as a page error.
+ */
+let measureRaf = 0;
+const bottomRO =
+  typeof ResizeObserver === "undefined"
+    ? null
+    : new ResizeObserver(() => {
+        cancelAnimationFrame(measureRaf);
+        measureRaf = requestAnimationFrame(measureBottom);
+      });
+onBeforeUnmount(() => cancelAnimationFrame(measureRaf));
 watch(
   () => [bottomEl.value, leftEl.value, rightEl.value, barCmp.value?.$el] as const,
   (els) => {
