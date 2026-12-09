@@ -8010,6 +8010,26 @@ async function buildViewer(
   };
   controls.addEventListener("start", () => (camFlight = null));
   /**
+   * Stop the camera where it is: no flight, no orbit or pan coasting on.
+   *
+   * For a grab. Taking hold of a sticker or the charm only disables the
+   * controls, which stops new input but not old motion: OrbitControls.update()
+   * keeps spending a flick's inertia whether enabled or not, and the press
+   * never reaches the controls' own `start` (the grab claims it first), so a
+   * sticker-zoom flight kept flying too. The weapon turned under the thing
+   * being placed, which is exactly when it must hold still. The inertia lives
+   * in private fields; if three renames them this simply does nothing.
+   */
+  const holdCamera = () => {
+    camFlight = null;
+    const inertia = controls as unknown as {
+      _sphericalDelta?: { set: (r: number, p: number, t: number) => void };
+      _panOffset?: { set: (x: number, y: number, z: number) => void };
+    };
+    inertia._sphericalDelta?.set(0, 0, 0);
+    inertia._panOffset?.set(0, 0, 0);
+  };
+  /**
    * The weapon seen square from its sticker side, for the Sticker Crafts mat's
    * chalk outline: its silhouette as a mask, how big a pixel of it is, one
    * sticker's width in the same units, and where the anchors fall on it.
@@ -12313,6 +12333,10 @@ async function buildViewer(
   let drag: { type: "sticker"; slot: number } | { type: "charm" } | null = null;
   let rotateAnchorX = 0;
   let rotateStartDeg = 0;
+  /** Whether the sweep above was anchored with Shift down. Shift can go down or
+   *  up at any point in a drag, and each change re-anchors the sweep where the
+   *  pointer and the sticker are THEN — see applyDrag. */
+  let rotateShift = false;
   /**
    * Where on the sticker the drag took hold: its centre minus the point under
    * the pointer, in the slot's offset units. Every move keeps that gap, so a
@@ -12357,8 +12381,35 @@ async function buildViewer(
   let lastCharmX: number | null = null;
   let lastCharmY: number | null = null;
   let lastCharmZ: number | null = null;
+  /** The pointer's motion over the last charm drag frame, in world units per
+   *  SIXTIETH OF A SECOND whatever the display runs at — see charmDragRate. */
   const dragVel = new THREE.Vector3();
   const dragPrev = new THREE.Vector3();
+  /** When the last charm drag frame's pointer sample was taken (event time). */
+  let dragAt = 0;
+  /**
+   * The charm drag's clock.
+   *
+   * Every rate in it was tuned at 60 frames a second and applied PER FRAME: the
+   * pivot's glide toward the pointer (CHARM_DRAG_SMOOTH), the hook's seat ease,
+   * the flat charm's follow, and the release flick, whose velocity is the last
+   * frame's pointer delta times 60. A drag frame is a rAF, so on Chrome at
+   * 144 Hz each frame's delta is 2.4x smaller and the flick landed 2.4x weaker,
+   * while the glide ran 2.4x faster. Measured from the pointer samples'
+   * own timestamps, so a frame that coalesced several moves counts once.
+   */
+  function charmDragRate(e: PointerEvent) {
+    const now = e.timeStamp || performance.now();
+    // Floored at 4ms: two samples a millisecond apart (the release flushing a
+    // move the last frame had not drawn) would otherwise multiply a jitter of
+    // the pointer into a flick. Capped like every other step after a stall.
+    const dt = dragAt ? Math.min(0.1, Math.max(0.004, (now - dragAt) / 1000)) : 1 / 60;
+    dragAt = now;
+    return { per60: 1 / 60 / dt, ease: (k: number) => 1 - Math.pow(1 - k, dt * 60) };
+  }
+  /** The pointer's own ray, kept as setFromCamera made it: resolveDragAnchor's
+   *  probes re-aim the shared raycaster, and the flick must read the pointer. */
+  const pointerRay = new THREE.Ray();
   const pointerNdc = new THREE.Vector2();
   function updatePointer(e: PointerEvent) {
     const rect = el.getBoundingClientRect();
@@ -12451,6 +12502,29 @@ async function buildViewer(
     return best?.slot ?? null;
   }
 
+  /**
+   * Is the charm what the pointer ray reaches FIRST?
+   *
+   * The charm used to be tested alone and ahead of everything, so a charm
+   * hanging on the far flank was grabbed straight through the receiver — and
+   * the hover promised it. It counts only when nothing of the weapon and no
+   * sticker lies nearer along the same ray. The weapon is cast only once the
+   * charm itself is hit, which its small bounds make rare, so a hover that is
+   * nowhere near the charm still costs one cheap test.
+   *
+   * Expects the raycaster armed from the camera, as both callers have it.
+   */
+  function pickCharm(): boolean {
+    if (!charm) return false;
+    // Recursive: the charm is a Group once it is a real model.
+    const hit = raycaster.intersectObject(charm.sprite, true)[0];
+    if (!hit) return false;
+    const body = raycaster.intersectObjects(weaponMeshes, false)[0];
+    if (body && body.distance < hit.distance) return false;
+    const decal = raycaster.intersectObjects([...liveMesh.values()], false)[0];
+    return !(decal && decal.distance < hit.distance);
+  }
+
   function onPointerDown(e: PointerEvent) {
     // Bound on the container (see below), so presses that land on something
     // else stacked in there — the perf HUD, a future overlay — are not ours.
@@ -12466,6 +12540,23 @@ async function buildViewer(
     // this line would refuse every press after it. Capture is released with the
     // element, so it is the honest answer to "is that finger still down".
     if (drag && el.hasPointerCapture?.(dragPointerId)) return;
+    if (drag) {
+      // ...and that STALE drag has to be let go of here, whatever this press
+      // turns out to be. Only the grab paths below reset it, so a press on
+      // empty space or bare weapon left it set: the controls stayed disabled
+      // and the orbit was dead until something happened to be grabbed.
+      if (drag.type === "charm" && charm) setCharmGrabbed(charm, false);
+      if (dragRaf) cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+      dragPending = null;
+      drag = null;
+      dragPointerId = -1;
+      dragRawSet = false;
+      twisting = false;
+      twistAngle = null;
+      charmDragging = false;
+      controls.enabled = true;
+    }
     updatePointer(e);
     // Restored before every camera pick, not just the one that narrowed it.
     // The raycaster is shared with the surface probes (stepCharm, liftOutOfBody,
@@ -12477,21 +12568,19 @@ async function buildViewer(
     raycaster.far = Infinity;
     raycaster.setFromCamera(pointerNdc, camera);
     if (STICKER_LOG) resetStickerCost();
-    if (charm) {
-      // Recursive: the charm is a Group once it is a real model.
-      const hitCharm = raycaster.intersectObject(charm.sprite, true)[0];
-      if (hitCharm) {
-        drag = { type: "charm" };
-        dragPointerId = e.pointerId;
-        wakeCharm();
-        charmDragging = true;
-        dragPrev.set(0, 0, 0);
-        dragVel.set(0, 0, 0);
-        setCharmGrabbed(charm, true);
-        controls.enabled = false;
-        el.setPointerCapture(e.pointerId);
-        return;
-      }
+    if (charm && pickCharm()) {
+      drag = { type: "charm" };
+      dragPointerId = e.pointerId;
+      wakeCharm();
+      charmDragging = true;
+      dragPrev.set(0, 0, 0);
+      dragVel.set(0, 0, 0);
+      dragAt = 0;
+      setCharmGrabbed(charm, true);
+      controls.enabled = false;
+      holdCamera();
+      el.setPointerCapture(e.pointerId);
+      return;
     }
     const slot = pickSticker();
     if (STICKER_LOG) {
@@ -12509,6 +12598,7 @@ async function buildViewer(
       // Shift turns the same drag into a rotate — no extra handle to hit, and
       // it can be decided mid-gesture. Anchor the sweep where the press landed.
       rotateAnchorX = e.clientX;
+      rotateShift = e.shiftKey;
       const cur = decals.get(drag.slot);
       rotateStartDeg = cur ? (JSON.parse(cur.key) as [string, number | null, number | null, number | null])[3] ?? 0 : 0;
       // Where on it the press landed — see dragGrab. The pick is by screen
@@ -12520,6 +12610,7 @@ async function buildViewer(
       const pressHit = raycaster.intersectObjects(mk && uv1Meshes.length ? uv1Meshes : weaponMeshes, false)[0];
       if (pressHit) takeStickerGrab(slot, pressHit);
       controls.enabled = false;
+      holdCamera();
       el.setPointerCapture(e.pointerId);
     }
   }
@@ -12685,8 +12776,20 @@ async function buildViewer(
     updatePointer(e);
     raycaster.far = Infinity; // see onPointerDown — the standoff outruns a leaked probe
     raycaster.setFromCamera(pointerNdc, camera);
+    pointerRay.copy(raycaster.ray);
     if (drag.type === "sticker") {
       const entryNow = decals.get(drag.slot);
+      // SHIFT CHANGED MID-DRAG: start the sweep over from here. The sweep is
+      // measured from rotateAnchorX, which was the PRESS; pressing Shift after
+      // dragging a sticker 200px applied those 200px as 100 degrees in one
+      // frame. Re-anchored to where the pointer and the sticker's rotation are
+      // now, the turn starts from zero — and on the way back out, the move
+      // takes a fresh grab (the rotate branch clears it) rather than jumping.
+      if (entryNow && e.shiftKey !== rotateShift) {
+        rotateShift = e.shiftKey;
+        rotateAnchorX = e.clientX;
+        rotateStartDeg = (JSON.parse(entryNow.key) as [string, number | null, number | null, number | null])[3] ?? 0;
+      }
       // TWIST: the touch equivalent of the shift-drag below, and the only way to
       // rotate a sticker on a phone. There is no shift key on glass, so until
       // this existed the Advanced form's numeric ROT field was the whole of it —
@@ -12867,6 +12970,13 @@ async function buildViewer(
       // charm goes where you point, every frame, and that same frame is what
       // the release stores, so a drop can never move it.
       const r = resolveDragAnchor();
+      // Per frame of THIS display, turned into the 60 Hz frame everything here
+      // was tuned at — see charmDragRate.
+      const rate = charmDragRate(e);
+      // The camera-plane reads below go through pointerRay, NOT the shared
+      // raycaster: resolveDragAnchor's surface and silhouette probes re-aim
+      // that, so its ray here is one of theirs, and a flick measured off it
+      // kicked the charm in a direction the hand never moved.
       if (!r) {
         // Nothing sensible under or near the pointer (a hole on a mapless
         // body, or no geometry at all): hold the last valid anchor. Freezing
@@ -12875,9 +12985,9 @@ async function buildViewer(
         // instead of yanking it away on the first stray drag. The flick still
         // tracks the pointer through the camera plane so a release over a hole
         // keeps the hand's motion.
-        const p = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+        const p = pointerRay.intersectPlane(plane, new THREE.Vector3());
         if (p) {
-          dragVel.copy(p).sub(dragPrev.lengthSq() ? dragPrev : p);
+          dragVel.copy(p).sub(dragPrev.lengthSq() ? dragPrev : p).multiplyScalar(rate.per60);
           dragPrev.copy(p);
         }
         return;
@@ -12886,15 +12996,15 @@ async function buildViewer(
         // From the POINTER's answer, not the seat's. The seat steps between
         // patches, and a velocity measured across one of those steps is a flick
         // the hand never made — it lands on release as a kick out of nowhere.
-        dragVel.copy(r.raw).sub(dragPrev.lengthSq() ? dragPrev : r.raw);
+        dragVel.copy(r.raw).sub(dragPrev.lengthSq() ? dragPrev : r.raw).multiplyScalar(rate.per60);
         dragPrev.copy(r.raw);
       } else {
         // Off the weapon the anchor slides discontinuously along the
         // silhouette, so the flick reads the pointer through the camera plane
         // instead — same reasoning, different surface.
-        const p = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+        const p = pointerRay.intersectPlane(plane, new THREE.Vector3());
         if (p) {
-          dragVel.copy(p).sub(dragPrev.lengthSq() ? dragPrev : p);
+          dragVel.copy(p).sub(dragPrev.lengthSq() ? dragPrev : p).multiplyScalar(rate.per60);
           dragPrev.copy(p);
         }
       }
@@ -12913,7 +13023,7 @@ async function buildViewer(
       // lag that reads as the charm having weight.
       dragRawAnchor.copy(anchor);
       dragRawSet = true;
-      anchor = charm.pivot.clone().lerp(anchor, CHARM_DRAG_SMOOTH);
+      anchor = charm.pivot.clone().lerp(anchor, rate.ease(CHARM_DRAG_SMOOTH));
       if (charm.sim) {
         moveCharmSimAnchor(charm, anchor);
         // Crossing to the other flank mid-drag turns the charm with it.
@@ -12922,7 +13032,7 @@ async function buildViewer(
         // around the charm's origin — so without this the hook lifts clear of
         // the gun for the whole drag and lands back on it only when the
         // placement is re-read on the next mount.
-        seatCharmHook(charm, CHARM_DRAG_SEAT_EASE);
+        seatCharmHook(charm, rate.ease(CHARM_DRAG_SEAT_EASE));
         reseatIfBehind(charm);
       } else charm.pivot.copy(anchor);
       // Where we know the real attachment, report the drag as an offset FROM
@@ -12939,7 +13049,7 @@ async function buildViewer(
       if (!charm.sim) {
         const rest = charm.pivot.clone();
         rest.y -= CORD_LEN;
-        charm.pos.lerp(rest, 0.4); // glides to each new anchor — no teleporting
+        charm.pos.lerp(rest, rate.ease(0.4)); // glides to each new anchor — no teleporting
         charm.prev.copy(charm.pos);
       }
       if (x !== lastCharmX || y !== lastCharmY || z !== lastCharmZ) {
@@ -13000,7 +13110,8 @@ async function buildViewer(
           // Every free node gets the kick, not one bob — a rig flicked from a
           // single point folds instead of swinging. Converted into the charm's
           // own space and units, and into per-second velocity: dragVel is a
-          // world-space per-frame delta.
+          // world-space delta per sixtieth of a second (charmDragRate), so the
+          // 60 is exact on every display, not only on a 60 Hz one.
           const v = dragVel.clone().normalize().multiplyScalar(kick / charmWorldScale * 60);
           worldToCharmDir(charm.sim.space!, v.x, v.y, v.z, gravityScratch);
           const speed = kick / charmWorldScale * 60;
@@ -13168,7 +13279,7 @@ async function buildViewer(
       raycaster.setFromCamera(pointerNdc, camera);
       // Same test the press uses, slop included — the reticle must promise
       // exactly what a click would grab.
-      if (charm && raycaster.intersectObject(charm.sprite, true)[0]) {
+      if (pickCharm()) {
         hoverKind = "charm";
         hoverSlot = null;
       } else {
