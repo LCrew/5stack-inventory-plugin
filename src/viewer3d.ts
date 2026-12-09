@@ -2396,6 +2396,22 @@ interface PosedModel {
    * frame.
    */
   poseBone: string | null;
+  /** Viewers drawing these geometries now (bakePose's `hold`). */
+  holders: number;
+  /** Out of the cache already: disposed as its last holder lets go. */
+  evicted: boolean;
+}
+
+/**
+ * A posed model's geometries go back to the GPU — once it is out of the cache
+ * and no viewer draws it. Merely dropping the reference did not free them:
+ * three keeps a geometry's vertex arrays (its binding states, keyed by the
+ * geometry's id) and their GL buffers until dispose() is called, so every
+ * eviction leaked a model's posed buffers for the life of the page.
+ */
+function releasePosed(entry: PosedModel) {
+  entry.holders = Math.max(0, entry.holders - 1);
+  if (entry.evicted && entry.holders === 0) for (const g of entry.geoms.values()) g.dispose();
 }
 
 /**
@@ -2744,6 +2760,9 @@ function bakePose(
    * (weapon_hand_l's origin is [0, 20, 0.2]).
    */
   sideBySide = false,
+  /** The viewer's lease: the posed geometries are held until it is given back
+   *  (see releasePosed). */
+  hold?: ParseHold,
 ) {
   const hit = posedCache.get(cacheKey);
   const geoms = hit?.geoms ?? new Map<string, import("three").BufferGeometry>();
@@ -2944,19 +2963,30 @@ function bakePose(
     swapIn(sm, geom);
   }
   root.updateMatrixWorld(true);
+  let entry = hit;
   if (!hit && geoms.size) {
-    posedCache.set(cacheKey, { geoms, droppedTris, hiddenBones, poseXform, poseBone });
+    entry = { geoms, droppedTris, hiddenBones, poseXform, poseBone, holders: 0, evicted: false };
+    posedCache.set(cacheKey, entry);
     if (posedCache.size > POSED_CACHE_MAX) {
-      const oldest = posedCache.keys().next().value;
-      // Reference dropped, NOT disposed (gltfCache frees its own geometry now,
-      // but it knows who holds a parse; nothing counts who holds these, and
-      // they are a few MB of vertex buffers, not textures). A viewer opened 12
-      // models ago may still be on screen and
-      // still drawing this exact BufferGeometry; disposing it here would empty
-      // the buffers out from under a live render. Letting the collector take it
-      // once nothing points at it trades a slow reclaim for never doing that.
-      if (oldest) posedCache.delete(oldest);
+      const oldestKey = posedCache.keys().next().value;
+      const oldest = oldestKey !== undefined ? posedCache.get(oldestKey) : undefined;
+      if (oldestKey !== undefined) posedCache.delete(oldestKey);
+      // DISPOSED ONCE NOBODY DRAWS IT. A viewer opened 12 models ago may still
+      // be on screen drawing this exact BufferGeometry, so it is not freed
+      // under it: the viewers are counted (`hold`), and the last one to let go
+      // of an evicted model frees it (releasePosed). Dropped without a
+      // dispose, as it used to be, its buffers were never freed at all.
+      if (oldest) {
+        oldest.evicted = true;
+        if (oldest.holders === 0) for (const g of oldest.geoms.values()) g.dispose();
+      }
     }
+  }
+  // Held by this viewer from here (on a hit too) until its lease goes.
+  if (entry && hold) {
+    const held = entry;
+    held.holders++;
+    hold.add(() => releasePosed(held));
   }
   return { droppedTris, hiddenBones, poseXform, poseBone, bones };
 }
@@ -3281,15 +3311,28 @@ function releaseViewer() {
   trimInputTextures();
   if (!COARSE_POINTER) return flushIdleWaiters();
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => {
+  const settle = () => {
     // A viewer that came back during the window restarts the wait — acquire
-    // clears the timer, so reaching here means we really are idle.
+    // clears the timer, so reaching here means no viewer is up.
     if (liveViewers > 0) return;
+    // BUT ONE MAY BE BEING BUILT. A viewer counts as live only once its build
+    // has finished (liveViewers++ in mountViewer), and a build composites its
+    // paint and reads the inputs and normal maps this frees: freed under it,
+    // the weapon drew black (the phone, closing one item and opening the
+    // next inside the window). So the window waits out every build and bake
+    // in flight, as shedIdleViewerMemory does — and asks again after, so the
+    // idle waiters are still let go once it is quiet.
+    if (buildsInFlight > 0 || snapshotsInFlight > 0) {
+      idleTimer = setTimeout(settle, IDLE_SETTLE_MS);
+      return;
+    }
     // Hand the GPU its memory back before anything else asks for some. The
     // composite LRU exists to make REOPENING a weapon cheap, which is worth
     // holding render-target pairs for on a desktop and is not worth an OOM on
     // a phone — the next mount recomposites from cache-warm inputs anyway.
-    if (sharedGL) dropCompositeCache(sharedGL.renderer);
+    // Only the ones nobody wears (trimCompositeCache): a paint still in use
+    // stays where it is.
+    if (sharedGL) trimCompositeCache(sharedGL.renderer);
     // And the compositors' input textures, which only the next composite
     // reads, and the paints' 4096 normal maps (85MB each with their mips).
     releaseInputTextures();
@@ -3298,7 +3341,8 @@ function releaseViewer() {
       void p.then((t) => t?.dispose());
     }
     flushIdleWaiters();
-  }, IDLE_SETTLE_MS);
+  };
+  idleTimer = setTimeout(settle, IDLE_SETTLE_MS);
 }
 /**
  * TEMPORARY (mdebug): how many GL contexts are actually live, and how many
@@ -5802,7 +5846,7 @@ async function buildViewer(
     // `sideBySide`, and note the posed geometry is SHARED, so the layout has to
     // be part of its cache key or a bake and a viewer would hand each other the
     // wrong pair.
-    const flat = bakePose(object, THREE, `${model}${dualSideBySide ? "|dual" : ""}`, dualSideBySide);
+    const flat = bakePose(object, THREE, `${model}${dualSideBySide ? "|dual" : ""}`, dualSideBySide, gltfHold);
     poseXform = flat.poseXform;
     poseBoneName = flat.poseBone;
     poseBones = flat.bones;
@@ -19213,9 +19257,10 @@ async function buildViewer(
       // Nothing geometry-shaped is freed here. Cloned meshes share the glTF
       // cache's geometry, and the POSED geometry is shared too now (posedCache)
       // — a viewer that disposed either would empty the buffers out from under
-      // the next mount of the same weapon. Both LRUs own their own lifetimes.
-      // What this viewer does is stop HOLDING its parses, which is what lets
-      // the glTF cache free them once it is over budget — see leaseGltf.
+      // the next mount of the same weapon. Both caches own their own lifetimes.
+      // What this viewer does is stop HOLDING its parses and posed models,
+      // which is what lets the glTF cache free them once it is over budget —
+      // see leaseGltf — and an evicted posed model go (releasePosed).
       gltfHold.release();
     },
   };
