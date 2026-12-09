@@ -18,8 +18,9 @@
 // through slots, positioned by the caller in the pane's coordinate space, so
 // this component owns the stage and not the business of either screen.
 import { isIndexedSceneKey } from "../indexedScenes";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, useSlots, watch } from "vue";
 import { isCompact } from "../responsive";
+import { gestureFadeStyle, stageGesture } from "../stageGesture";
 import { Camera, Loader2 } from "lucide-vue-next";
 import PillTabs from "./PillTabs.vue";
 import ViewerControls from "./ViewerControls.vue";
@@ -175,6 +176,114 @@ watch(
 );
 onBeforeUnmount(() => clearTimeout(freezeTimer));
 
+/**
+ * THE 2D ART, WHILE THE MODEL LOADS.
+ *
+ * Equipping a skin lands on Focus in 3D, and a cold model takes 2.5-5s to
+ * come up. For all of it the pane was the empty backdrop and a spinner — a
+ * blank stage in the moment the user most wants to see what they just put on
+ * (usability audit, 2026-12-10). The item's 2D art is already loaded: it is
+ * the picture the 2D tab shows, in the `flat` slot below, kept mounted. So it
+ * stands in the model's place until the model is drawing, then fades out
+ * over it.
+ *
+ * NOT DURING A HAND-OVER. A remount with a model already on screen (into
+ * first person and back) holds that model's last frame instead (`frozen`
+ * above): the art would be a step BACK from the model, then forward again.
+ * The art is for a pane with no model in it yet.
+ *
+ * "fading" keeps it on screen at opacity 0 for the fade, with the same beat
+ * of overlap the frozen frame takes — `busy` clears when the mount resolves,
+ * and the first frame lands after that.
+ */
+const artCover = ref<"off" | "on" | "fading">("off");
+let coverTimer: ReturnType<typeof setTimeout> | undefined;
+watch(
+  () => [props.is3d, props.busy, frozen.value] as const,
+  ([is3d, busy, held]) => {
+    clearTimeout(coverTimer);
+    if (!is3d) {
+      artCover.value = "off";
+      return;
+    }
+    if (busy && !held) {
+      artCover.value = "on";
+      return;
+    }
+    if (artCover.value !== "on") return;
+    coverTimer = setTimeout(() => {
+      artCover.value = "fading";
+      coverTimer = setTimeout(() => (artCover.value = "off"), 360);
+    }, 140);
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => clearTimeout(coverTimer));
+const slots = useSlots();
+
+/**
+ * A HAND ON THE MODEL — see stageGesture. A drag (a press that has moved a
+ * few pixels: a click on the model is not a drag, and flashing the chips on
+ * every click reads as flicker), a pinch, or a scroll, on the model's own
+ * canvas. Not the controls: pressing Fire is not handling the model.
+ *
+ * Capture on the pane: the viewer binds its own pointerdown on the canvas's
+ * container with capture and may claim the press, and capture at an ancestor
+ * hears it first. The release is heard on the window, where it lands even
+ * when the pointer left the pane mid-drag.
+ */
+let gestureOff: ReturnType<typeof setTimeout> | undefined;
+const pressed = new Map<number, { x: number; y: number }>();
+function gestureNow(on: boolean, linger = 0) {
+  clearTimeout(gestureOff);
+  if (on) stageGesture.value = true;
+  else gestureOff = setTimeout(() => (stageGesture.value = false), linger);
+}
+const onModel = (e: Event) => props.is3d && !!hostEl.value?.contains(e.target as Node);
+function onGestureDown(e: PointerEvent) {
+  if (!onModel(e)) return;
+  pressed.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pressed.size === 1) {
+    window.addEventListener("pointermove", onGestureMove, true);
+    window.addEventListener("pointerup", onGestureUp, true);
+    window.addEventListener("pointercancel", onGestureUp, true);
+  }
+}
+function onGestureMove(e: PointerEvent) {
+  const at = pressed.get(e.pointerId);
+  if (at && Math.hypot(e.clientX - at.x, e.clientY - at.y) > 4) gestureNow(true);
+}
+function onGestureUp(e: PointerEvent) {
+  pressed.delete(e.pointerId);
+  if (pressed.size) return;
+  stopGestureListen();
+  if (stageGesture.value) gestureNow(false, 450);
+}
+function stopGestureListen() {
+  window.removeEventListener("pointermove", onGestureMove, true);
+  window.removeEventListener("pointerup", onGestureUp, true);
+  window.removeEventListener("pointercancel", onGestureUp, true);
+}
+/** A scroll is a zoom: on while the wheel turns, off a beat after it stops. */
+function onGestureWheel(e: WheelEvent) {
+  if (!onModel(e)) return;
+  gestureNow(true);
+  gestureNow(false, 650);
+}
+watch(stageEl, (el, old) => {
+  old?.removeEventListener("pointerdown", onGestureDown, true);
+  old?.removeEventListener("wheel", onGestureWheel, true);
+  el?.addEventListener("pointerdown", onGestureDown, true);
+  el?.addEventListener("wheel", onGestureWheel, { capture: true, passive: true });
+});
+onBeforeUnmount(() => {
+  stopGestureListen();
+  clearTimeout(gestureOff);
+  stageEl.value?.removeEventListener("pointerdown", onGestureDown, true);
+  stageEl.value?.removeEventListener("wheel", onGestureWheel, true);
+  stageGesture.value = false;
+});
+
 
 /** The two ways of looking at the MODEL, once you are looking at the model. */
 const HELD_TABS = ["weapon", "held"] as const;
@@ -197,12 +306,74 @@ const iconMarkup = (k: string) => ACTION_ICON[k as keyof typeof ACTION_ICON] ?? 
  */
 const chromeTL = computed(() => (props.bleed ? (isCompact.value ? "left-4 top-3" : "left-8 top-5") : "left-0 top-0"));
 // Lifted: above a 36px lip along the bottom edge (liftBottom), with the usual gap.
-const chromeBL = computed(() => (props.liftBottom ? "bottom-11 left-4" : props.bleed ? (isCompact.value ? "bottom-3 left-4" : "bottom-4 left-8") : "bottom-2 left-4"));
-const chromeBR = computed(() => (props.liftBottom ? "bottom-11 right-4" : props.bleed ? (isCompact.value ? "bottom-3 right-4" : "bottom-4 right-8") : "bottom-2 right-4"));
 const chromeBC = computed(() => (props.liftBottom ? "bottom-11" : props.bleed ? (isCompact.value ? "bottom-3" : "bottom-4") : "bottom-2"));
+/** The whole bottom row's box: the same bottom edge, and the sides the corner
+ *  chrome used to be pinned to. */
+const chromeBottom = computed(() => [chromeBC.value, props.bleed && !isCompact.value && !props.liftBottom ? "inset-x-8" : "inset-x-4"]);
 
+/**
+ * THE BOTTOM ROW: report · control bar · weapon/first-person + camera.
+ *
+ * Three things used to be pinned independently — the link to the bottom-left
+ * corner, the bar to the centre, the switch and the camera to the bottom-right
+ * corner — and nothing kept them apart. The bar grows with what the item
+ * supports (first person adds four actions and a volume), and on the Mac's
+ * Focus view Inspect, Deploy and Mute ended up under the switch; on the phone
+ * Deploy, the volume and the editor's "Show the other side" did (usability
+ * audit, 2026-12-10, shots c-fpv-bar / mac-51-fpv / m-phone-bars).
+ *
+ * Now they are one grid, and a grid's cells cannot overlap:
+ *   · ONE ROW when the bar fits centred with each side group in its half —
+ *     `1fr auto 1fr`, the bar in the middle column. Same picture as before
+ *     wherever there was room for it.
+ *   · TWO ROWS otherwise: the link and the switch on a row of their own, the
+ *     bar under them across the full width — and the bar itself wraps by
+ *     group if even that is too narrow (ViewerControls), which on a phone in
+ *     first person puts the actions on a second line.
+ * Measured rather than guessed from a breakpoint: what has to fit changes with
+ * the item, the mode and the pane, not just the screen.
+ */
+const bottomEl = ref<HTMLElement | null>(null);
+const leftEl = ref<HTMLElement | null>(null);
+const rightEl = ref<HTMLElement | null>(null);
+const barCmp = ref<{ naturalWidth: () => number; $el: HTMLElement } | null>(null);
+const stackBottom = ref(false);
+/** The grid's column gap, in px — `gap-x-2`. */
+const BOTTOM_GAP = 8;
+function measureBottom() {
+  const box = bottomEl.value;
+  if (!box) return;
+  const side = Math.max(leftEl.value?.offsetWidth ?? 0, rightEl.value?.offsetWidth ?? 0);
+  const bar = barCmp.value?.naturalWidth() ?? 0;
+  stackBottom.value = bar > 0 && bar + 2 * side + 2 * BOTTOM_GAP > box.clientWidth;
+}
+const bottomRO = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => measureBottom());
+watch(
+  () => [bottomEl.value, leftEl.value, rightEl.value, barCmp.value?.$el] as const,
+  (els) => {
+    bottomRO?.disconnect();
+    for (const el of els) if (el instanceof HTMLElement) bottomRO?.observe(el);
+    measureBottom();
+  },
+  { flush: "post" },
+);
+onBeforeUnmount(() => bottomRO?.disconnect());
+const bottomGrid = computed(() =>
+  stackBottom.value
+    ? { gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gridTemplateAreas: '"left right" "bar bar"' }
+    : { gridTemplateColumns: "minmax(0, 1fr) auto minmax(0, 1fr)", gridTemplateAreas: '"left bar right"' },
+);
+
+/**
+ * "Report a problem" ON ITS OWN DARK CHIP. It was 9px of 45%-grey text over
+ * the picture, which over a sunlit wall is no text at all (audit, shots
+ * mac-34-focus-3d-hover / m-orbit-zoom). The chip is solid enough to read on
+ * any scene and small enough not to matter; it fades while the model is
+ * being handled (stageGesture).
+ */
 const REPORT_LINK =
-  "text-f9 uppercase tracking-cs2 text-muted-foreground/45 underline decoration-dotted underline-offset-2 transition-colors hover:text-muted-foreground";
+  "touch-hit block whitespace-nowrap rounded-md px-2 py-1 text-f10 uppercase tracking-cs2 text-foreground/85 transition-[color,opacity] duration-200 hover:text-foreground hover:underline underline-offset-2";
+const CHIP_BG = { background: "rgba(9, 9, 11, 0.84)", boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.08)" };
 
 /**
  * The 3D view's backdrop, in CSS, from the first frame.
@@ -279,8 +450,15 @@ const backdropStyle = computed(() => {
     <span v-if="is3d && backdropStyle" class="pointer-events-none absolute inset-0 z-[1]" :style="backdropStyle"></span>
 
     <!-- The flat artwork. Kept mounted under `v-show` so a 2D↔3D flip does not
-         re-run its own enter transition every time. -->
-    <div v-show="!is3d" class="relative z-[2] flex h-full w-full items-center justify-center">
+         re-run its own enter transition every time — and so it is there to
+         stand in for a model that is still loading (artCover): over the host
+         then, and fading out once the model draws. -->
+    <div
+      v-show="!is3d || artCover !== 'off'"
+      class="flex h-full w-full items-center justify-center"
+      :class="is3d ? 'pointer-events-none absolute inset-0 z-[3] transition-opacity duration-300' : 'relative z-[2]'"
+      :style="is3d && artCover === 'fading' ? { opacity: 0 } : undefined"
+    >
       <slot name="flat" />
     </div>
 
@@ -291,11 +469,21 @@ const backdropStyle = computed(() => {
     <Transition enter-active-class="transition-opacity duration-150" leave-active-class="transition-opacity duration-200" leave-to-class="opacity-0">
       <canvas v-show="is3d && frozen" ref="frozenEl" aria-hidden="true" class="pointer-events-none absolute inset-0 z-[3] h-full w-full object-contain" />
     </Transition>
-    <div v-if="is3d && busy && !frozen" class="absolute inset-0 z-[3] grid place-items-center">
+    <!-- Loading. Over the 2D art (artCover) it is a small chip along the
+         bottom, where the control bar will be — the art is the picture now,
+         and a spinner over the middle of it would cover the item. With no art
+         to show, the spinner in the middle as before. -->
+    <div v-if="is3d && busy && !frozen && !slots.flat" class="absolute inset-0 z-[3] grid place-items-center">
       <div class="over-art flex flex-col items-center gap-3 text-muted-foreground">
         <Loader2 class="h-6 w-6 animate-spin text-[color:var(--acc)]" />
         <span class="text-f11 uppercase tracking-cs2">Loading 3D model…</span>
       </div>
+    </div>
+    <div v-else-if="is3d && busy && !frozen" class="pointer-events-none absolute inset-x-0 z-[4] flex justify-center" :class="chromeBC">
+      <span class="flex items-center gap-2 rounded-full px-3 py-1.5 text-f10 uppercase tracking-cs2 text-foreground/80" :style="CHIP_BG">
+        <Loader2 class="h-3.5 w-3.5 animate-spin text-[color:var(--acc)]" />
+        Loading 3D model…
+      </span>
     </div>
 
     <!-- The pane's top-left corner, for whatever the caller floats there. The
@@ -313,19 +501,6 @@ const backdropStyle = computed(() => {
          camera instead of the item, until Done (SceneCamPad). -->
     <SceneCamPad v-if="is3d && !busy && sceneCamAdjusting && sceneryIs3d" :lift="liftBottom" />
 
-    <!-- BOTTOM: what you do WITH the picture (report it, save it) in the
-         corners, and how you move it in the middle. The control bar recedes to
-         70% until hovered so it reads as chrome rather than as part of the item. -->
-    <a
-      v-if="is3d && reportHref"
-      :href="reportHref"
-      target="_blank"
-      rel="noopener noreferrer"
-      :class="['absolute z-[3]', chromeBL, REPORT_LINK]"
-      title="Open a GitHub issue pre-filled with this item's details"
-    >
-      Report a problem
-    </a>
     <!-- THE VIGNETTE, and it is CSS rather than a shader pass.
          A frame reads as photographed rather than rendered largely because its
          corners fall off, and the cheapest honest way to do that is one
@@ -342,50 +517,87 @@ const backdropStyle = computed(() => {
       style="background: radial-gradient(ellipse at center, rgba(0,0,0,0) 0%, rgba(0,0,0,0.02) 25%, rgba(0,0,0,0.08) 50%, rgba(0,0,0,0.22) 75%, rgba(0,0,0,0.38) 90%, rgba(0,0,0,0.48) 95%, rgba(0,0,0,0.6) 100%)"
     ></span>
 
-    <!-- Bottom CENTRE: how you move the picture. -->
-    <ViewerControls
-      v-if="is3d && !busy"
-      variant="overlay"
-      :edit="edit"
-      :rotate="rotate"
-      :inspect="inspect"
-      :stage="stageKeys"
-      class="absolute left-1/2 z-[3] -translate-x-1/2"
-      :class="chromeBC"
-      @inspect-play="(on) => emit('inspect-play', on)"
-      @inspect-seek="(t) => emit('inspect-seek', t)"
-    />
-    <!-- Bottom RIGHT, pinned: which picture it is, and taking one of it.
-         Deliberately not in the centred group — that group grows and shrinks
-         with what the item supports (a charm adds a control, an agent adds a
-         pose), and anything sharing a row with it moved every time. Against the
-         corner these two stay where the hand learned they are.
+    <!-- THE BOTTOM ROW (see measureBottom): what you do WITH the picture —
+         report it — on the left, how you move it in the middle, which picture
+         it is and taking one of it on the right. One grid, so the three can
+         never sit on each other; two rows when one cannot hold them.
+         Pointer-transparent between the groups: the empty stretches of the
+         row are stage, and a drag there turns the model.
+         ABOVE the vignette (z-5 against its z-4): the corners it darkens are
+         exactly where these sit, and the bar read dimmer than it is. -->
+    <div
+      v-if="is3d && (reportHref || !busy)"
+      ref="bottomEl"
+      class="pointer-events-none absolute z-[5] grid items-end gap-x-2 gap-y-2"
+      :class="chromeBottom"
+      :style="bottomGrid"
+    >
+      <div class="flex min-w-0 items-end justify-start" style="grid-area: left">
+        <a
+          v-if="reportHref"
+          ref="leftEl"
+          :href="reportHref"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="pointer-events-auto"
+          :class="REPORT_LINK"
+          :style="[CHIP_BG, gestureFadeStyle(stageGesture)]"
+          title="Open a GitHub issue pre-filled with this item's details"
+        >
+          Report a problem
+        </a>
+      </div>
 
-         SAVE IS A CAMERA, not the words "save image" in the corner: same height
-         as the toggle beside it, reads at a glance, and a control that comes
-         and goes no longer shifts a line of text around. -->
-    <div v-if="is3d && !busy" class="absolute z-[3] flex items-center gap-2" :class="chromeBR">
-      <PillTabs
-        v-if="available && heldAvailable"
-        :items="HELD_TABS"
-        :item-key="(k) => k"
-        :item-title="(k) => HELD_LABEL[k]"
-        :active="heldOn"
-        button-class="relative z-[1] flex items-center rounded-md px-2 py-1 transition-colors"
-        @select="(k) => emit('update:held', k === 'held')"
-      >
-        <template #default="{ item: k }">
-          <svg class="h-4 w-4" :viewBox="iconBox(k)" fill="currentColor" aria-hidden="true" v-html="iconMarkup(k)" />
-        </template>
-      </PillTabs>
-      <button
-        v-if="canSave"
-        class="grid h-8 w-8 place-items-center rounded-lg bg-muted text-muted-foreground transition-colors hover:text-foreground"
-        title="Save this view as a PNG"
-        @click="emit('save')"
-      >
-        <Camera class="h-4 w-4" />
-      </button>
+      <!-- How you move the picture. Recedes to 70% until hovered so it reads
+           as chrome rather than as part of the item. -->
+      <ViewerControls
+        v-if="!busy"
+        ref="barCmp"
+        variant="overlay"
+        :edit="edit"
+        :rotate="rotate"
+        :inspect="inspect"
+        :stage="stageKeys"
+        class="pointer-events-auto min-w-0 justify-self-center"
+        style="grid-area: bar"
+        @inspect-play="(on) => emit('inspect-play', on)"
+        @inspect-seek="(t) => emit('inspect-seek', t)"
+      />
+
+      <!-- Which picture, and taking one of it. Deliberately not in the bar —
+           the bar grows and shrinks with what the item supports (a charm adds
+           a control, an agent adds a pose), and anything sharing its row moved
+           every time. At the row's right end these two stay where the hand
+           learned they are.
+
+           SAVE IS A CAMERA, not the words "save image" in the corner: same
+           height as the toggle beside it, reads at a glance, and a control that
+           comes and goes no longer shifts a line of text around. -->
+      <div class="flex min-w-0 items-end justify-end" style="grid-area: right">
+        <div v-if="!busy && ((available && heldAvailable) || canSave)" ref="rightEl" class="pointer-events-auto flex flex-none items-center gap-2">
+          <PillTabs
+            v-if="available && heldAvailable"
+            :items="HELD_TABS"
+            :item-key="(k) => k"
+            :item-title="(k) => HELD_LABEL[k]"
+            :active="heldOn"
+            button-class="relative z-[1] flex items-center rounded-md px-2 py-1 transition-colors"
+            @select="(k) => emit('update:held', k === 'held')"
+          >
+            <template #default="{ item: k }">
+              <svg class="h-4 w-4" :viewBox="iconBox(k)" fill="currentColor" aria-hidden="true" v-html="iconMarkup(k)" />
+            </template>
+          </PillTabs>
+          <button
+            v-if="canSave"
+            class="grid h-8 w-8 place-items-center rounded-lg bg-muted text-muted-foreground transition-colors hover:text-foreground"
+            title="Save this view as a PNG"
+            @click="emit('save')"
+          >
+            <Camera class="h-4 w-4" />
+          </button>
+        </div>
+      </div>
     </div>
 
   </div>

@@ -301,16 +301,68 @@ const controls = computed<Control[]>(() => {
   }
   return out;
 });
+
+/**
+ * The CAMERA cells and the ITEM cells, as the two groups they are drawn in.
+ * `group: true` marks where ITEM starts (see Control).
+ */
+const controlGroups = computed<Control[][]>(() => {
+  const at = controls.value.findIndex((c) => c.group);
+  return at < 0 ? [controls.value] : [controls.value.slice(0, at), controls.value.slice(at)];
+});
+
+/**
+ * THE BAR WRAPS BY GROUP, NEVER MID-GROUP.
+ *
+ * On a phone in first person the bar is eight labelled cells plus a volume
+ * slider — wider than the screen — and it was one unbreakable row: Deploy and
+ * the volume ran under the weapon/first-person switch in the pane's corner,
+ * or off the edge (usability audit, 2026-12-10). Each group (CAMERA · ITEM ·
+ * MOTION · VIEW · VOLUME) is now a unit that keeps its cells on one line, and
+ * the bar breaks BETWEEN units when the pane is narrower than the row, so the
+ * actions take a second line instead of being covered.
+ *
+ * Touch draws no rule between groups: a wrapped line would start with one, a
+ * stray stroke at the left of a row. The printed labels and a wider gap keep
+ * the groups apart there instead.
+ */
+const root = ref<HTMLElement | null>(null);
+/**
+ * How wide the bar would be on ONE line, wherever it is wrapping right now.
+ *
+ * The stage asks this to decide whether the bar fits between its corner
+ * controls (ItemStage). It cannot read the bar's own width for that: wrapped,
+ * the bar is as wide as it was allowed to be, not as wide as it wants to be.
+ * Every group is `flex-none`, so each one's width is its single-line width
+ * whatever the bar is doing; the bar's is their sum, the gaps, and its own
+ * padding and border.
+ */
+function naturalWidth(): number {
+  const el = root.value;
+  if (!el) return 0;
+  const cs = getComputedStyle(el);
+  const kids = [...el.children] as HTMLElement[];
+  const gap = parseFloat(cs.columnGap) || 0;
+  const frame =
+    (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) +
+    (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+  return kids.reduce((w, k) => w + k.offsetWidth, 0) + gap * Math.max(0, kids.length - 1) + frame;
+}
+defineExpose({ naturalWidth });
+/** One group: its cells on one line, always. */
+const GROUP = "flex flex-none items-center gap-0.5";
 </script>
 
 <template>
   <div
-    class="inline-flex flex-none flex-nowrap items-center gap-0.5 rounded-lg border border-border/60 p-1 backdrop-blur"
-    :class="variant === 'overlay' && 'opacity-70 transition-opacity duration-200 hover:opacity-100'"
+    ref="root"
+    class="inline-flex max-w-full flex-wrap items-center justify-center gap-y-1 rounded-lg border border-border/60 p-1 backdrop-blur"
+    :class="[variant === 'overlay' && 'opacity-70 transition-opacity duration-200 hover:opacity-100', isCoarse ? 'gap-x-2.5' : 'gap-x-0.5']"
     style="background: hsl(var(--background) / 0.72); box-shadow: 0 6px 20px -10px hsl(var(--background))"
   >
-    <template v-for="c in controls" :key="c.key">
-      <span v-if="c.group" class="mx-1 h-5 w-px flex-none bg-border/70"></span>
+    <span v-for="(group, gi) in controlGroups" :key="gi" :class="GROUP">
+    <span v-if="gi && !isCoarse" class="mx-1 h-5 w-px flex-none bg-border/70"></span>
+    <template v-for="c in group" :key="c.key">
 
       <!-- Coarse pointers get the label printed; there is no hover to reveal a
            tooltip on, and an unexplained glyph is worse than no glyph.
@@ -359,12 +411,13 @@ const controls = computed<Control[]>(() => {
         </span>
       </Tooltip>
     </template>
+    </span>
 
     <!-- MOTION. Only for a model that actually has a clip — see the `inspect`
          prop. The button is a real control, so unlike every cell above it takes
          a pointer cursor and a hover state that means "clickable". -->
-    <template v-if="transport">
-      <span class="mx-1 h-5 w-px flex-none bg-border/70"></span>
+    <span v-if="transport" :class="GROUP">
+      <span v-if="!isCoarse" class="mx-1 h-5 w-px flex-none bg-border/70"></span>
 
       <button
         v-if="isCoarse"
@@ -414,7 +467,7 @@ const controls = computed<Control[]>(() => {
         @input="onScrub"
         @change="scrubAt = null"
       />
-    </template>
+    </span>
 
     <!-- VIEW. The frame around the render rather than the render itself: put
          the camera back, look at the other side, get the chrome out of the way,
@@ -425,8 +478,8 @@ const controls = computed<Control[]>(() => {
          Coarse pointers get the same buttons with the label printed under the
          glyph (there is no hover to reveal a tooltip on) minus the key cap,
          which means nothing on a device with no keyboard. -->
-    <template v-if="shownStage.length">
-      <span class="mx-1 h-5 w-px flex-none bg-border/70"></span>
+    <span v-if="shownStage.length" :class="GROUP">
+      <span v-if="!isCoarse" class="mx-1 h-5 w-px flex-none bg-border/70"></span>
 
       <template v-for="s in shownStage" :key="s.key">
         <button
@@ -476,14 +529,14 @@ const controls = computed<Control[]>(() => {
           </button>
         </Tooltip>
       </template>
-    </template>
+    </span>
 
     <!-- VOLUME. How loud the weapon actions are, beside the button that makes
          the noise. The speaker is the mute; the slider is the level. On touch
          the readout prints under the glyph, where every other cell prints its
          label. -->
-    <template v-if="hasFire && soundOn">
-      <span class="mx-1 h-5 w-px flex-none bg-border/70"></span>
+    <span v-if="hasFire && soundOn" :class="GROUP">
+      <span v-if="!isCoarse" class="mx-1 h-5 w-px flex-none bg-border/70"></span>
 
       <button v-if="isCoarse" type="button" :class="TRANSPORT_BTN" :aria-label="muteHint" @click="toggleMute">
         <component :is="volumeGlyph" class="h-[21px] w-[21px]" />
@@ -510,6 +563,6 @@ const controls = computed<Control[]>(() => {
         :title="volumeHint"
         @input="onVolume"
       />
-    </template>
+    </span>
   </div>
 </template>
