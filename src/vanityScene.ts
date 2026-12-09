@@ -868,7 +868,7 @@ async function loadVanity(
   const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
   const ents = (vanity?.entities ?? []) as Entity[];
   if (!((vanity?.overlayLift ?? 0) >= 2)) settleOverlays(root);
-  const snapped = snapFloatingOverlays(THREE, root);
+  const snapped = await snapFloatingOverlays(THREE, root);
   if (snapped) console.info(`[vanity] ${map}: ${snapped} overlay sheet(s) laid back on their surfaces`);
   // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
   // `?scenelight=0` shows the scene without it, for comparing.
@@ -1830,9 +1830,16 @@ const OLD_OVERLAY_LIFT_M = 0.3977 - 0.004;
  * back by that much, less the 4 mm that keeps it from z-fighting. A sheet on
  * its surface, or one the casts disagree about (it overhangs an edge), is
  * left as it is.
+ *
+ * A FEW CASTS A FRAME (OVERLAY_SLICE_MS): a cast tests every triangle of the
+ * meshes near it (no acceleration structure), and done at once they held one
+ * frame 380 ms on Inferno — the wireframe stand-in froze mid-rise (Chromium
+ * and WebKit, measured 2026-12-09; 1.4 s at a quarter of the CPU).
  */
 const OVERLAY_GAP_M = 0.004;
-function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): number {
+/** Milliseconds of overlay casts per frame before the rest waits for the next. */
+const OVERLAY_SLICE_MS = 6;
+async function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): Promise<number> {
   root.updateMatrixWorld(true);
   const isOverlay = (m: ThreeNS.Mesh) =>
     ((Array.isArray(m.material) ? m.material : [m.material]) as ThreeNS.Material[]).some(
@@ -1852,7 +1859,14 @@ function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): number {
   const dir = new THREE.Vector3();
   const normalMatrix = new THREE.Matrix3();
   let moved = 0;
+  let slice = performance.now();
+  const yieldIfDue = async () => {
+    if (performance.now() - slice < OVERLAY_SLICE_MS) return;
+    await nextFrame();
+    slice = performance.now();
+  };
   for (const mesh of overlays) {
+    await yieldIfDue();
     const g = mesh.geometry;
     const p = g.getAttribute("position");
     const n = g.getAttribute("normal");
@@ -1868,6 +1882,7 @@ function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): number {
     const step = Math.max(1, Math.floor(p.count / samples));
     const offs: number[] = [];
     for (let i = 0; i < p.count && offs.length < samples; i += step) {
+      await yieldIfDue();
       from.fromBufferAttribute(p, i).applyMatrix4(mesh.matrixWorld);
       dir.fromBufferAttribute(n, i).applyMatrix3(normalMatrix).normalize();
       // From just in front of the sheet, back through it.
