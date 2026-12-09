@@ -1413,7 +1413,16 @@ const CHARM_LIQUID_REFRACT = `
 			// because "renders black" is the same picture either way.
 			vec3 lqSun = -normalize( ( vec4( directionalLights[ 0 ].direction, 0.0 ) * viewMatrix ).xyz );
 			float lqSpecRough = lqRefrRough + 0.2;
-			vec3 lqSpecDir = normalize( refract( lqRefrV, lqRefrN, mix( lqIor, 1.0, 0.5 ) ) );
+			// Guarded: under total internal reflection refract() is exactly 0
+			// (the lqRefracted note above), and normalize(0) is NaN — which
+			// rode lqSpecOut into totalEmissiveRadiance and out through the
+			// bloom as a black or white speck. Butane Buddy's glass is ior 1.04,
+			// so this ratio is 1.02 and grazing fragments past ~79 degrees do
+			// hit it. A zero direction gives a zero lobe, which is what a ray
+			// that never leaves the glass should give.
+			vec3 lqSpecRay = refract( lqRefrV, lqRefrN, mix( lqIor, 1.0, 0.5 ) );
+			float lqSpecLen = length( lqSpecRay );
+			vec3 lqSpecDir = lqSpecLen > 0.0 ? lqSpecRay / lqSpecLen : vec3( 0.0 );
 			lqSunDot = dot( lqSpecDir, lqSun );
 			float lqLobe = pow( clamp( lqSunDot, 0.0, 1.0 ), 40.0 / lqSpecRough );
 			vec3 lqSpec = lqRefrAlb * ( pow( directionalLights[ 0 ].color, vec3( 2.0 ) )
