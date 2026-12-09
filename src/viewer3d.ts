@@ -1080,6 +1080,8 @@ const BLOOM_CAP = { scene: 6, studio: 12 };
 const AGENT_RIG_BALANCE = true;
 /** How long the scene's wireframe stand-in takes to rise into view. */
 const PREVIEW_REVEAL_MS = 2200;
+/** How long the finished wireframe stands before the scene wipes it. */
+const PREVIEW_HOLD_MS = 150;
 const QUIET_EVERY = 4;
 function anisotropicGltf(gltf: Gltf) {
   for (const scene of gltf.scenes?.length ? gltf.scenes : [gltf.scene]) {
@@ -15674,6 +15676,8 @@ async function buildViewer(
    *  game's camera is where this one opened. */
   function showVanity(r: ViewerEnvironment, v: VanityScene) {
     if (!vanityBg || !r.vanity) return;
+    // The wireframe the wipe starts from stands whole (see previewFinished).
+    if (vanityPreviewNow) vanityPreviewNow.reveal.front.value = vanityPreviewNow.reveal.to;
     vanityPreviewNow = null;
     vanityNow = v;
     vanityBg.setScene(v, vanityOpenDir);
@@ -15741,6 +15745,21 @@ async function buildViewer(
     vanityBg.setView(sceneView(sceneViewKey(p.map, vanitySpot), vanitySpot === "weapon" ? r.vanity?.view : undefined));
     vanityBg.mesh.visible = !fpvCamera;
     setBackdrop(null, false);
+    // For a test rig to time the hand-over against.
+    container.dataset.vanityPreview = p.map;
+  }
+  /**
+   * THE WIREFRAME FINISHES BEFORE THE SCENE WIPES IT (user, 2026-12-09: "the
+   * wireframe should finish and then the texture should wipe it"). The scene
+   * used to take over the moment it was ready, and from the browser's cache
+   * that is 0.5-1.5 s in — the wipe cut the 2.2 s rise off a quarter to two
+   * thirds of the way up (measured: Mirage 550 ms, Train 1070 ms, Inferno
+   * 1420 ms, every load after the first). Resolves once the stand-in up, if
+   * any, has risen and stood a beat; at once when there is none.
+   */
+  function previewFinished(): Promise<void> {
+    const left = vanityPreviewNow ? previewStart + PREVIEW_REVEAL_MS + PREVIEW_HOLD_MS - performance.now() : 0;
+    return left > 0 ? new Promise((res) => setTimeout(res, left)) : Promise.resolve();
   }
   /** The scene did not come: the photograph or haze stands in again. */
   function dropVanityPreview(r: ViewerEnvironment) {
@@ -15809,6 +15828,8 @@ async function buildViewer(
         if (disposed || vanityHeld !== want || rigKey !== r.key) return;
         if (!v) return dropVanityPreview(r);
         await primeForScene(v);
+        if (disposed || vanityHeld !== want || rigKey !== r.key) return;
+        await previewFinished();
         if (disposed || vanityHeld !== want || rigKey !== r.key) return;
         showVanity(r, v);
       });
@@ -17037,7 +17058,7 @@ async function buildViewer(
     !decalFade.size &&
     !charmFadeAt &&
     !petAdjustTargets.size &&
-    !(vanityPreviewNow && performance.now() - previewStart < PREVIEW_REVEAL_MS + 200) &&
+    !(vanityPreviewNow && performance.now() - previewStart < PREVIEW_REVEAL_MS + PREVIEW_HOLD_MS + 200) &&
     !vanityBg?.animating;
   {
     const wake = () => {
