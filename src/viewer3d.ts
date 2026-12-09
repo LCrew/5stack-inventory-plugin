@@ -4616,7 +4616,10 @@ async function warmFirstPerson(
   // The idle clip, and the index it waits on: a revalidated round trip.
   void loadViewmodelClip(model, spec.action ?? "idle");
   warmFpvPresses(model);
-  const lease = (m: string, v: GltfVariant) => leaseGltf(m, { ...v, full: true }, hold).catch(() => null);
+  // As the first-person mount reads them (its `fullTextures`): originals,
+  // but the copies on a phone (`?fpvwarm=1`), or this would be a parse the
+  // switch never takes.
+  const lease = (m: string, v: GltfVariant) => leaseGltf(m, { ...v, full: !COARSE_POINTER }, hold).catch(() => null);
   // NOT the weapon. First person shares the item view's own parse wherever
   // `full` loads the same files (see leaseGltf), which is every painted
   // weapon; where it does not — a default body's 4096 maps — readying it
@@ -5071,9 +5074,26 @@ async function buildViewer(
   // (user, 2026-12-09: a 4096² M249 ORM map, measured in WebKit). A phone's
   // composite is 1024 anyway (paintComposite's coarse cap), and a copy is the
   // original's own mip 1: in a 1920px card the two are the same picture.
-  const fullTextures = !!((opts?.still && !COARSE_POINTER) || opts?.firstPerson || opts?.patches?.some(Boolean));
-  const loadGltf = (m: string, variant: GltfVariant) =>
-    leaseGltf(m, fullTextures ? { ...variant, full: true } : variant, gltfHold);
+  //
+  // NOR FIRST PERSON ON A PHONE, for the same memory: an unpainted weapon's
+  // originals there were a second parse beside the item view's copies, with
+  // the arms, the sleeve and a finish's normal map read as originals too.
+  const fullTextures = !!(((opts?.still || opts?.firstPerson) && !COARSE_POINTER) || opts?.patches?.some(Boolean));
+  /**
+   * THE WEAPON IN FIRST PERSON STARTS FROM THE ITEM VIEW'S COPIES. Its
+   * originals are an UNPAINTED weapon's 4096 maps (a painted parse never
+   * loads them), and reading them in a parse of their own made the switch
+   * into first person download, decode and upload three of them, ~85 MB a
+   * map on the GPU, while the item view's parse of the same weapon sat in
+   * the cache. So the weapon is the item view's parse, and its originals
+   * come in after the first frame, swapped in place (textureLod's watch,
+   * raised at once: see the first-frame block in renderLoop). The arms and
+   * the sleeve stay as they were: fpvWarm reads those as originals ahead of
+   * the switch.
+   */
+  const weaponFull = fullTextures && !opts?.firstPerson;
+  const loadGltf = (m: string, variant: GltfVariant, full = fullTextures) =>
+    leaseGltf(m, full ? { ...variant, full: true } : variant, gltfHold);
   /** The textures here that came from 2048 copies, watched for the zoom at
    *  which their originals would show — see src/textureLod.ts. */
   let lodWatch: LodWatch | null = null;
@@ -5204,11 +5224,15 @@ async function buildViewer(
         scene: opts?.decalGroup?.length ? buildDecalGroup(THREE, opts.decalGroup) : buildDecalQuad(THREE, kind),
         animations: [] as import("three").AnimationClip[],
       }
-    : await loadGltf(model, {
-        legacy: !!opts?.legacyPaint,
-        painted: !!weaponPaint,
-        bare: !!opts?.outline,
-      });
+    : await loadGltf(
+        model,
+        {
+          legacy: !!opts?.legacyPaint,
+          painted: !!weaponPaint,
+          bare: !!opts?.outline,
+        },
+        weaponFull,
+      );
   mt.mark("glb");
   // The last checkpoint before a GL context exists, and so the one that matters:
   // past this line an abort can only dispose a context that was already
@@ -18127,9 +18151,13 @@ async function buildViewer(
       // can ask for more. Null on every mount whose textures are the originals.
       // Never on a phone: a zoom there swapped in 4096² originals, 85 MB a map
       // on a device whose memory is what reloads the tab; it keeps the copies.
-      if (!fullTextures && !COARSE_POINTER) {
+      if (!weaponFull && !COARSE_POINTER) {
         object.updateWorldMatrix(true, true);
         lodWatch = watchLod(renderer, weaponMeshes);
+        // First person holds the weapon a hand's width from the eye, where
+        // the copies show (see weaponFull): its originals now, behind the
+        // first frame. Not by check(): that measures the orbit camera.
+        if (opts?.firstPerson) lodWatch?.raise();
       }
     }
     // Zoomed in far enough that a texel of a 2048 copy is about a pixel: fetch
