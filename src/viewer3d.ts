@@ -8485,6 +8485,8 @@ async function buildViewer(
     const vb = new THREE.Vector2();
     const vc = new THREE.Vector2();
     const tmp = new THREE.Vector3();
+    const nearTri = new THREE.Triangle();
+    const nearAt = new THREE.Vector3();
     for (const mesh of uv1Meshes) {
       const ix = uvIndexFor(mesh);
       if (!ix) continue;
@@ -8535,11 +8537,14 @@ async function buildViewer(
         // The sticker belongs to the surface under the ANCHOR, so discard
         // fragments that are nowhere near it in world space. A sticker's own
         // footprint bounds how far its geometry can legitimately reach.
-        const nearAnchor =
-          poly[0].p.distanceToSquared(anchor) < reachWorld * reachWorld ||
-          poly[1].p.distanceToSquared(anchor) < reachWorld * reachWorld ||
-          poly[2].p.distanceToSquared(anchor) < reachWorld * reachWorld;
-        if (!nearAnchor) continue;
+        //
+        // Measured to the nearest point of the TRIANGLE, not its corners. A big
+        // flat triangle — a receiver panel is a handful of them — can lie right
+        // under the anchor with every corner further away than a sticker
+        // reaches, and the corner test dropped it: a hole cut out of the
+        // sticker exactly where it sat flattest.
+        nearTri.set(poly[0].p, poly[1].p, poly[2].p).closestPointToPoint(anchor, nearAt);
+        if (nearAt.distanceToSquared(anchor) >= reachWorld * reachWorld) continue;
         poly = clipEdge(poly, "s", true, 0);
         if (poly.length < 3) continue;
         poly = clipEdge(poly, "s", false, 1);
