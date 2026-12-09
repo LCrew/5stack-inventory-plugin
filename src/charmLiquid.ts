@@ -875,6 +875,9 @@ vec3 csLiquidColor( float waterline ) {
  */
 /** Reused across frames — this runs in the render loop. */
 let scratchQuat: ThreeNS.Quaternion;
+let scratchUp: ThreeNS.Vector3;
+/** The liquid materials found this tick — cleared, not reallocated, per frame. */
+const tickMats: ThreeNS.MeshStandardMaterial[] = [];
 
 export function tickCharmLiquid(
   THREE: Three,
@@ -883,6 +886,7 @@ export function tickCharmLiquid(
   dt: number,
 ): void {
   scratchQuat ??= new THREE.Quaternion();
+  scratchUp ??= new THREE.Vector3();
   const ud = model.userData as Record<string, unknown>;
   // Collect the liquid materials FIRST, and do not cache a negative.
   //
@@ -894,7 +898,8 @@ export function tickCharmLiquid(
   // Re-walking is cheap enough to do unconditionally: a charm is ~6 nodes, and
   // the walk allocates nothing and exits before the quaternion work below for
   // the 81 charms that have no liquid at all.
-  const mats: ThreeNS.MeshStandardMaterial[] = [];
+  const mats = tickMats;
+  mats.length = 0;
   model.traverse((n) => {
     const m = (n as ThreeNS.Mesh).material as ThreeNS.MeshStandardMaterial | undefined;
     if (m?.userData?.lqUp) mats.push(m);
@@ -906,7 +911,7 @@ export function tickCharmLiquid(
   }
   if (!mats.length) return;
   const q = model.getWorldQuaternion(scratchQuat);
-  const up = worldUp.clone().normalize();
+  const up = scratchUp.copy(worldUp).normalize();
 
   // Angular speed as the agitation signal — the physical analogue of what the
   // game feeds, and it needs no hook into the solver's internals. Decays rather

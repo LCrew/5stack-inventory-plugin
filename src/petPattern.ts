@@ -353,6 +353,10 @@ export function petPoseDeltas(
  */
 export class PetPoseLayer {
   private saved = new Map<import("three").Object3D, [import("three").Vector3, import("three").Quaternion, import("three").Vector3]>();
+  /** One save slot per bone for the layer's life: apply() runs every frame,
+   *  and cloning three objects per bone per frame was garbage the collector
+   *  then paused the render loop to sweep. Weak, so a swapped model's bones go. */
+  private slots = new WeakMap<import("three").Object3D, [import("three").Vector3, import("three").Quaternion, import("three").Vector3]>();
 
   /** Put every bone back to its value before the last apply(). */
   undo() {
@@ -369,7 +373,16 @@ export class PetPoseLayer {
     for (const [name, d] of deltas) {
       const b = bones.get(name);
       if (!b || this.saved.has(b)) continue;
-      this.saved.set(b, [b.position.clone(), b.quaternion.clone(), b.scale.clone()]);
+      let slot = this.slots.get(b);
+      if (slot) {
+        slot[0].copy(b.position);
+        slot[1].copy(b.quaternion);
+        slot[2].copy(b.scale);
+      } else {
+        slot = [b.position.clone(), b.quaternion.clone(), b.scale.clone()];
+        this.slots.set(b, slot);
+      }
+      this.saved.set(b, slot);
       b.position.add(tmp.copy(d.t).multiply(b.scale).applyQuaternion(b.quaternion));
       b.quaternion.multiply(d.q);
       b.scale.multiply(d.s);
@@ -404,12 +417,17 @@ export function petTraitTable(preset: [string, number, number][]): TraitTable {
  * exponential `a`) turns a run of hops into one continuous morph, and a bone
  * that leaves the target set relaxes back to identity rather than popping.
  */
+/** The rest pose a bone relaxes to — see easePetPose. Made once: that runs
+ *  per frame, and these used to be two allocations per bone per frame. */
+let easeRest: { q: import("three").Quaternion; s: import("three").Vector3 } | null = null;
+
 export function easePetPose(
   THREE: typeof import("three"),
   shown: Map<string, PetBoneDelta>,
   target: Map<string, PetBoneDelta>,
   a: number,
 ): void {
+  const rest = (easeRest ??= { q: new THREE.Quaternion(), s: new THREE.Vector3(1, 1, 1) });
   for (const [bone, t] of target) {
     let s = shown.get(bone);
     if (!s) {
@@ -423,8 +441,8 @@ export function easePetPose(
   for (const [bone, s] of shown) {
     if (target.has(bone)) continue;
     s.t.multiplyScalar(1 - a);
-    s.q.slerp(new THREE.Quaternion(), a);
-    s.s.lerp(new THREE.Vector3(1, 1, 1), a);
+    s.q.slerp(rest.q, a);
+    s.s.lerp(rest.s, a);
     if (s.t.lengthSq() < 1e-8 && Math.abs(s.q.w) > 0.999999 && Math.abs(s.s.x - 1) + Math.abs(s.s.y - 1) + Math.abs(s.s.z - 1) < 1e-5) {
       shown.delete(bone);
     }
