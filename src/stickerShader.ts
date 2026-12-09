@@ -590,8 +590,31 @@ export async function applyStickerSfx(
          // sticker rather than floating past its edge.
          if (uHasNormRough) {
            vec3 sn = stkDecodeNormal(texture2D(uNormRoughTex, stkUv));
-           sn.y = -sn.y;
-           normal = normalize(normal + sn * stkExpandedA * 2.0);
+           // THROUGH THE STICKER'S OWN TANGENT FRAME. This used to add sn
+           // (y negated) straight onto the VIEW-space normal, which is only
+           // right for a sticker upright and square to the camera: rotate the
+           // sticker, or turn the gun, and the relief stayed lit as if it
+           // were — screen-x relief on a sticker turned 90°, and a tilt
+           // toward the viewer that has nothing to do with the surface. The
+           // frame is built per pixel from the derivatives of stkUv (the
+           // cotangent frame three itself uses when a mesh has no tangents:
+           // T along +u, B along +v of the texture being read). The y
+           // negation is gone because B already carries it: stkUv's v runs
+           // DOWN the image (see STK_UV), so on an upright, facing sticker
+           // T*x + B*y is exactly the old view-space (x, -y) — the look
+           // tuned there is kept, and now follows the sticker.
+           vec3 stkQ0 = dFdx(-vViewPosition);
+           vec3 stkQ1 = dFdy(-vViewPosition);
+           vec2 stkSt0 = dFdx(stkUv);
+           vec2 stkSt1 = dFdy(stkUv);
+           vec3 stkQ1p = cross(stkQ1, normal);
+           vec3 stkQ0p = cross(normal, stkQ0);
+           vec3 stkT = stkQ1p * stkSt0.x + stkQ0p * stkSt1.x;
+           vec3 stkB = stkQ1p * stkSt0.y + stkQ0p * stkSt1.y;
+           float stkDet = max(dot(stkT, stkT), dot(stkB, stkB));
+           float stkScale = stkDet == 0.0 ? 0.0 : inversesqrt(stkDet);
+           vec3 stkRelief = stkT * (sn.x * stkScale) + stkB * (sn.y * stkScale) + normal * sn.z;
+           normal = normalize(normal + stkRelief * stkExpandedA * 2.0);
            // Never let the relief tip the normal away from the surface: a
            // grazing normal is where the specular term blows up into the white
            // flares bloom then spreads.
