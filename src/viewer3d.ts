@@ -19112,10 +19112,31 @@ async function buildViewer(
     //
     // Not for a still viewer: a bake is offscreen, nobody sees its stall, and
     // snapshot() renders its own frame anyway.
-    try {
-      renderer.compile(scene, camera);
-    } catch {
-      // The first frame will compile as it always did.
+    //
+    // UNDER THE TARGET THE FRAMES DRAW INTO. A composited viewer (grade or
+    // bloom: every live one by default) draws its scene into the composer's
+    // HalfFloat target, never the canvas, and three keys a program on that —
+    // the canvas's is tone mapped and sRGB-encoded in the shader, a target's
+    // is linear. Compiled with no target bound, this issued only the canvas
+    // variants, which nothing then drew (7 programs on an item's open, 11 on
+    // the switch into first person, muzzle flash included), and the variants
+    // the frames needed were linked inside the composer's first render, one
+    // blocking first use after another: 73 ms of the first-person switch in
+    // Chromium, 135 ms in WebKit, whose GPU process had the eleven unused
+    // links queued ahead of them (2026-12-10). Under a target, the compile
+    // issues the programs the frames use, early, and nothing else.
+    {
+      const into = bloomOn || gradeWanted ? new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }) : null;
+      const target = renderer.getRenderTarget();
+      try {
+        renderer.setRenderTarget(into);
+        renderer.compile(scene, activeCamera());
+      } catch {
+        // The first frame will compile as it always did.
+      } finally {
+        renderer.setRenderTarget(target);
+        into?.dispose();
+      }
     }
     mt.mark("compile");
     // Upload every texture the scene references now, while the spinner is
