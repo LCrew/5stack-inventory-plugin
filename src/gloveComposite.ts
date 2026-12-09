@@ -398,7 +398,6 @@ uniform sampler2D uMask, uSurface, uNormal, uNoise, uPattern;
 uniform sampler2D uDetail, uGrunge, uDetailNormal, uDamageNormal;
 uniform int uMode;          // 0 albedo, 1 rough/metal(+ao in .r), 2 normal
 uniform float uWear;
-uniform bool uCloth;
 uniform vec4 uCurvaturePower, uCurvatureWearBoost, uDetailBlackPoint, uDetailBlackPointComp;
 uniform vec4 uDetailRoughContrast, uDetailRoughBright, uDetailMetalness;
 uniform vec4 uDamageBleaching, uDamageBrightness, uDamageSaturation, uDamageMetalness;
@@ -651,8 +650,14 @@ void main() {
     float metal = mix(blend4(uDetailMetalness, m), blend4(uDamageMetalness, m), damage);
     if (uHasPatternFlag) metal = mix(metal, uPatternMetalness, patCoverage * (1.0 - patWorn));
     float ao = surface.y;
-    // Cloth reads matte; the flag is the material's own F_CLOTH_SHADING.
-    float r = uCloth ? max(rough, 0.55) : rough;
+    // NO CLOTH FLOOR. This used to be max(rough, 0.55) on every finish with
+    // F_CLOTH_SHADING — which Driver and Sport set for the whole glove — so
+    // their leather and studs alike came out at a flat 0.55 (the measured
+    // Driver map: 140/140/140 at p10/50/90) where Valve's detail maps put
+    // leather at ~0.42 and the studs at ~0.44, and the official icon is
+    // glossy leather. In CS2 the flag adds a cloth SHEEN to the lighting; it
+    // does nothing to roughness, and the decompile has no such floor.
+    float r = rough;
     if (uHasPatternFlag) r *= mix(1.0, uPatternRoughBright, patPaintCoverage * (1.0 - patWorn));
     fragColor = vec4(ao, clamp(r, 0.0, 1.0), clamp(metal, 0.0, 1.0), 1.0);
   } else {
@@ -914,7 +919,6 @@ async function compositeGloveNow(
       uDamageNormal: { value: damageNormal },
       uMode: { value: mode },
       uWear: { value: opts.wear },
-      uCloth: { value: def.cloth },
       uCurvaturePower: { value: v4("g_fCurvaturePower") },
       uCurvatureWearBoost: { value: v4("g_fCurvatureWearBoost") },
       uDetailBlackPoint: { value: v4("g_fDetailBlackPoint") },
