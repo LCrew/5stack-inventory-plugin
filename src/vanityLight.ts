@@ -145,6 +145,10 @@ export interface SceneLighting {
   readonly counts: { lightmapped: number; vertexLit: number; unlit: number };
   /** The sun's shadow map, when the scene has a real-time sun. */
   readonly shadowMap: ThreeNS.WebGLRenderTarget | null;
+  /** The materials read CS2's baked light. False with a `light` given only
+   *  when its lightmap would not load (and it has no computed light): the
+   *  caller lights the scene with three's lights then, as a cut with none. */
+  readonly baked: boolean;
   dispose(): void;
 }
 
@@ -215,7 +219,26 @@ export async function applySceneLighting(
     // is decoded inside its upload: 57-96 ms of main thread a 2048² lightmap
     // in WebKit, while the wireframe was up (2026-12-09). The manager's URL
     // (asset version, the cut's tag) all the same.
-    const tex = await loadTextureOffThread(THREE, opts.manager.resolveURL(opts.base + t.uri), { flipY: false, maxSide: opts.texMax || undefined });
+    // ONE LAYER THAT WILL NOT LOAD IS A LAYER LEFT OFF, after a second try —
+    // not the whole scene: a 502 on the shadow map or the sky used to reject
+    // the Promise.all below and drop the scene to the photograph (the same
+    // class as layerTexture's, below). What follows already does without
+    // any of them: no shadow map, the sun drawn in its own; no sky, one
+    // painted; no lightmap, three's lights (loadVanity, SceneLighting.baked).
+    const url = opts.manager.resolveURL(opts.base + t.uri);
+    const load = () => loadTextureOffThread(THREE, url, { flipY: false, maxSide: opts.texMax || undefined });
+    let tex: ThreeNS.Texture;
+    try {
+      tex = await load();
+    } catch {
+      try {
+        await new Promise((r) => setTimeout(r, 500));
+        tex = await load();
+      } catch (e) {
+        console.warn(`[vanity] ${t.uri}: ${(e as Error).message} — that layer left off`);
+        return null;
+      }
+    }
     // glTF's UV origin (top left), no mips (a lightmap's charts would bleed
     // into each other down the chain), straight numbers.
     tex.flipY = false;
@@ -246,6 +269,17 @@ export async function applySceneLighting(
     .slice(0, MAX_LAMPS)
     .map(({ l }) => l);
   const cosd = (deg: number) => Math.cos((deg * Math.PI) / 180);
+  /**
+   * A spot's cone, its inner half-angle kept INSIDE its outer one: the shader
+   * fades between their cosines with smoothstep, which GLSL leaves undefined
+   * for equal or inverted edges: what a lamp whose entity says inner >=
+   * outer lit was up to the driver (Metal under WebKit, D3D or Metal under
+   * ANGLE), not the map.
+   */
+  const cone = (l: SceneLamp) => {
+    const outer = l.outer ?? 60;
+    return { outer, inner: Math.max(0, Math.min(l.inner ?? 30, outer - 0.5)) };
+  };
   // three's BRDF takes radiometric light (its Lambert term divides by π);
   // Source's light units already have that π in them.
   const PI = Math.PI;
@@ -266,12 +300,12 @@ export async function applySceneLighting(
     uSunColor: { value: new THREE.Vector3(...sunRgb).multiplyScalar(PI * tune.sun * tune.baked) },
     uSunMask: { value: new THREE.Vector4(...(sunOf?.mask ?? [0, 0, 0, 0])) },
     uLampPos: { value: lamps.map((l) => new THREE.Vector4(l.at[0], l.at[1], l.at[2], l.range)) },
-    uLampDir: { value: lamps.map((l) => new THREE.Vector4(...three(l.dir, [0, -1, 0]), l.dir ? cosd(l.outer ?? 60) : -2)) },
+    uLampDir: { value: lamps.map((l) => new THREE.Vector4(...three(l.dir, [0, -1, 0]), l.dir ? cosd(cone(l).outer) : -2)) },
     uLampColor: {
       value: lamps.map((l) => {
         // The brightness is the one 100 units out: × that distance squared.
         const k = PI * 2.54 * 2.54 * tune.lamp * tune.baked;
-        return new THREE.Vector4(l.color[0] * k, l.color[1] * k, l.color[2] * k, l.dir ? cosd(l.inner ?? 30) : -3);
+        return new THREE.Vector4(l.color[0] * k, l.color[1] * k, l.color[2] * k, l.dir ? cosd(cone(l).inner) : -3);
       }),
     },
     uLampMask: { value: lamps.map((l) => new THREE.Vector4(...(l.mask ?? [0, 0, 0, 0]))) },
@@ -639,7 +673,9 @@ export async function applySceneLighting(
             c = mix( c, uCloud * ( 0.75 + 0.5 * toSun ), cloud * 0.85 );
             c += uSunGlow * ( pow( toSun, 6.0 ) + 4.0 * pow( toSun, 60.0 ) );
             // Below the horizon: the haze, darkening.
-            c = mix( c, uLow * 0.6, smoothstep( 0.0, -0.3, d.y ) );
+            // (1 - smoothstep with its edges in order: inverted edges are
+            // undefined in GLSL, and left to the driver.)
+            c = mix( c, uLow * 0.6, 1.0 - smoothstep( -0.3, 0.0, d.y ) );
             gl_FragColor = vec4( c, 1.0 );
           #endif
         }`,
@@ -651,6 +687,7 @@ export async function applySceneLighting(
   }
 
   return {
+    baked,
     uniforms,
     textures,
     sky,
@@ -944,8 +981,10 @@ const FRAGMENT_LIGHT = /* glsl */ `
     if ( dist >= range ) continue;
     vec3 l = toLamp / dist;
     // Inverse square from the brightness 100 units out, faded out over the
-    // last third of the range, inside the lamp's cone.
-    float fade = ( 1.0 / max( dist * dist, 0.01 ) ) * smoothstep( range, range * 0.66, dist );
+    // last third of the range, inside the lamp's cone. Every smoothstep with
+    // its edges in order — inverted or equal ones are undefined in GLSL (the
+    // cone's are kept apart in cone(), above).
+    float fade = ( 1.0 / max( dist * dist, 0.01 ) ) * ( 1.0 - smoothstep( range * 0.66, range, dist ) );
     if ( uLampDir[ i ].w > -1.5 ) fade *= smoothstep( uLampDir[ i ].w, uLampColor[ i ].w, dot( - l, uLampDir[ i ].xyz ) );
     fade *= vnChannel( vnShadow, uLampMask[ i ] );
     if ( fade <= 0.0 ) continue;

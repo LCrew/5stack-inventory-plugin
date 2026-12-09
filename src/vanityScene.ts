@@ -1300,6 +1300,9 @@ async function loadVanity(
     fog: { max: fogMax, exp: fogExp },
   });
   for (const t of lighting.textures) textures.add(t);
+  // A cut whose baked light could not be read after all (its lightmap would
+  // not load): lit as one without, by three's lights.
+  if (baked && !lighting.baked) scene.add(lights);
   holder.undo.push(() => {
     lighting.dispose();
     for (const t of textures) disposeForGood(t);
@@ -2383,7 +2386,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       u.uNear.value = persp.near;
       u.uFar.value = persp.far;
       u.uCrisp.value = d + Math.max(0.5, v.dof.farCrisp - v.camDistance);
-      u.uBlurry.value = d + Math.max(1, v.dof.farBlurry - v.camDistance);
+      // Past the crisp edge whatever the entity says: smoothstep's edges
+      // equal or inverted are undefined in GLSL.
+      u.uBlurry.value = Math.max(u.uCrisp.value + 0.1, d + Math.max(1, v.dof.farBlurry - v.camDistance));
       u.uAspect.value = w / h;
       u.uTexelY.value = 1 / h;
       u.uMaxR.value = blur;
