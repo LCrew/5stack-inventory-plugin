@@ -197,7 +197,8 @@ export interface ResolvedLiquid {
   s: [number, number, number, number];
   /** `F_OPAQUE_REFRACT` — this is the GLASS pass, not the inner volume. */
   opaqueRefract: boolean;
-  /** The material's AUTHORED at-rest agitation; live motion adds to it. */
+  /** The material's AUTHORED at-rest agitation; live motion can only raise it
+   *  (tickCharmLiquid takes the larger of the two, not their sum). */
   agitation: number;
 }
 
@@ -968,7 +969,15 @@ export function tickCharmLiquid(
     // Live agitation feeds csLiquidWobble's amplitude — this is what turns the
     // transcribed noise from a flat constant into a moving surface.
     const d4 = u.lqD as ThreeNS.Vector4 | undefined;
-    if (d4) d4.w = Math.min(1, ((u.lqAgitBase as number | undefined) ?? 0) + decayed);
+    //
+    // The LARGER of the authored value and the live one, not their sum. With
+    // `decayed` floored at REST_AGITATION (0.7), base + decayed pinned the
+    // vessel at 1.0 whenever it authors anything above 0.3 (Butane Buddy's
+    // is 0.375): the 30px slosh of a charm being swung, all the time, while
+    // a card bake of the same charm shows max(base, 0.7) — the settled value
+    // the header argues for. Now the two agree at rest, and a swing still
+    // drives it up to 1.
+    if (d4) d4.w = Math.min(1, Math.max((u.lqAgitBase as number | undefined) ?? 0, decayed));
     // The shader's own clock: `fract((t) * 0.005) * 200` keeps it bounded so the
     // sin() phases never lose precision on a viewer left open for hours.
     const a4 = u.lqA as ThreeNS.Vector4 | undefined;
