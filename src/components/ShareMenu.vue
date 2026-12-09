@@ -73,6 +73,8 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
               : 'flex h-8 items-center gap-1.5 rounded-md border px-3 text-f10 uppercase tracking-wider text-muted-foreground',
           open ? 'tac-on' : 'border-border',
         ]"
+        :aria-label="props.icon ? tr('inventory.share.tooltip', 'Copy a link to this') : undefined"
+        :aria-expanded="open"
         @click.stop="open = !open"
       >
         <Share2 class="h-3.5 w-3.5" />

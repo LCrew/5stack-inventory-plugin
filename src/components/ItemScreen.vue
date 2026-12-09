@@ -20,7 +20,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { PanelRightOpen } from "lucide-vue-next";
 import ItemIdentity from "./ItemIdentity.vue";
-import { isCompact } from "../responsive";
+import { isCompact, isPhone } from "../responsive";
 
 const props = defineProps<{
   /** Passed through to ItemIdentity — see it for the shape. */
@@ -114,9 +114,13 @@ onBeforeUnmount(() => panelRO?.disconnect());
          see `over-art` in the stylesheet, a shadow that costs the image
          nothing. Pointer-transparent except the controls: the gap between the
          name and the buttons is stage, and dragging there turns the model. -->
-    <div class="over-art pointer-events-none absolute inset-x-0 top-0 z-[7] flex items-start justify-between gap-4" :class="headInset">
-      <div class="pointer-events-auto"><ItemIdentity v-bind="identity" /></div>
-      <div class="pointer-events-auto flex flex-none items-center gap-2.5"><slot name="actions" /></div>
+    <!-- On a phone the actions WRAP under the name instead of running off the
+         right edge: Scenery, the cog, 2D/3D, Inspect, Share and Edit are wider
+         than a 430px screen beside a name, and Edit was cut off (review,
+         2026-12-09). -->
+    <div class="over-art pointer-events-none absolute inset-x-0 top-0 z-[7] flex items-start justify-between" :class="[headInset, isPhone ? 'flex-wrap gap-x-4 gap-y-2' : 'gap-4']">
+      <div class="pointer-events-auto min-w-0"><ItemIdentity v-bind="identity" /></div>
+      <div class="pointer-events-auto flex items-center" :class="isPhone ? 'ml-auto flex-wrap justify-end gap-2' : 'flex-none gap-2.5'"><slot name="actions" /></div>
     </div>
     <div class="relative z-[2] flex min-h-0 flex-1 gap-5"><slot /></div>
 

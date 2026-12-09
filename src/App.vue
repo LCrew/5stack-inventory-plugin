@@ -6735,7 +6735,10 @@ const FLICK_V = 0.45;
 /** …and past which it is a hard throw that goes straight to the end. */
 const THROW_V = 1.1;
 
-const sheetSnap = ref<SheetSnap>("half");
+// A phone opens on the loadout itself, the sheet peeking: opened half-way it
+// covered the loadout on arrival with a picker for a slot nobody had tapped
+// yet (review, 2026-12-09). Tapping a slot raises it to half, as before.
+const sheetSnap = ref<SheetSnap>(isCompact.value ? "peek" : "half");
 /** Live translateY mid-drag; null means "resting at sheetSnap". */
 const sheetDragPx = ref<number | null>(null);
 const sheetFullPx = computed(() => Math.round(loadoutH.value * FULL_FRAC));
@@ -7284,6 +7287,29 @@ const {
 // market estimate that cannot know about float, pattern or phase, so the label
 // is always "est." and the tooltip says so in words.
 const priceStatus = ref<PriceStatus | null>(null);
+/**
+ * Whether the last visit's backend had prices on, so the header can hold the
+ * "$" button's place before the status answers. It arrives after the page
+ * has drawn, and the button appearing then pushed every icon in the header
+ * left on every load (review, 2026-12-09). Shown dimmed until it is known.
+ */
+const PRICES_READY_KEY = "cs2inv.pricesReady";
+const pricesLikelyReady = ref((() => {
+  try {
+    return localStorage.getItem(PRICES_READY_KEY) === "1";
+  } catch {
+    return false;
+  }
+})());
+watch(priceStatus, (st) => {
+  if (!st) return;
+  pricesLikelyReady.value = !!st.ready;
+  try {
+    localStorage.setItem(PRICES_READY_KEY, st.ready ? "1" : "0");
+  } catch {
+    /* private mode: the button just appears late, as before */
+  }
+});
 const PRICES_SHOWN_KEY = "inventory.prices.shown";
 const showPrices = ref(localStorage.getItem(PRICES_SHOWN_KEY) !== "0");
 /** Prices exist AND this player wants to see them. Every money surface reads
@@ -10120,6 +10146,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                 needsSteamSync ? 'border-[#f97316]/60' : 'border-border',
               ]"
               :disabled="importBusy"
+              aria-label="Sync from Steam"
               @click="runSteamImport"
             >
               <Loader2 v-if="importBusy" class="h-3.5 w-3.5 animate-spin" />
@@ -10141,10 +10168,12 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                operator hasn't turned pricing on — a dead switch is worse than
                no switch. -->
           <Tooltip
-            v-if="priceStatus?.ready"
-            :text="showPrices
-              ? `Hide estimated values (${PRICE_WINDOW_LABEL[priceStatus.window]}s — rough estimates, not sale prices)`
-              : 'Show estimated values — rough market estimates, not sale prices'"
+            v-if="priceStatus?.ready || (!priceStatus && pricesLikelyReady)"
+            :text="!priceStatus
+              ? 'Estimated values'
+              : showPrices
+                ? `Hide estimated values (${PRICE_WINDOW_LABEL[priceStatus.window]}s — rough estimates, not sale prices)`
+                : 'Show estimated values — rough market estimates, not sale prices'"
           >
             <!-- State by PRESENCE, not by hue: on, it is an ordinary action
                  button like sync and share beside it; off, it wears the disabled
@@ -10155,8 +10184,10 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               class="relative grid place-items-center rounded-md border tac-action touch-hit"
               :class="[
                 isCompact ? 'h-8 w-8' : 'h-9 w-9',
-                showPrices ? 'border-border text-foreground' : 'border-border/40 text-muted-foreground/40',
+                showPrices && priceStatus ? 'border-border text-foreground' : 'border-border/40 text-muted-foreground/40',
               ]"
+              :disabled="!priceStatus"
+              :aria-label="showPrices ? 'Hide estimated values' : 'Show estimated values'"
               @click="togglePrices"
             >
               <CircleDollarSign class="h-3.5 w-3.5" />
@@ -10170,6 +10201,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
             <button
               class="relative grid place-items-center rounded-md border border-border text-muted-foreground tac-action touch-hit"
               :class="isCompact ? 'h-8 w-8' : 'h-9 w-9'"
+              aria-label="Server admin"
               @click="go('/admin')"
             >
               <Settings class="h-3.5 w-3.5" />
@@ -10205,11 +10237,13 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
            name. Four labelled tabs wrapped the desktop header. Compact drops
            even the picked label: the words were ~70px of a ~376px row, which
            is what pushed the header into scrolling sideways. -->
+      <!-- Focus is the loadout looked at closely: the Loadout tab stays lit
+           there (it showed no tab at all, review 2026-12-09). -->
       <CollapseTabs
         v-if="!embedMode"
         :class="isCompact ? 'order-3 ml-auto' : ''"
         :items="viewTabs"
-        :active="view"
+        :active="view === 'focus' ? 'grid' : view"
         :hide-labels="isCompact"
         @select="(k) => go(viewTabs.find((t) => t.key === k)!.to)"
       />
@@ -12748,7 +12782,9 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
             title="Save these changes as a new item, leaving the original untouched"
             @click="duplicateCraft"
           >
-            <Copy class="h-3.5 w-3.5" /> Copy
+            <!-- "Save as copy", not "Copy": the bare word read as copying
+                 something to the clipboard (review, 2026-12-09). -->
+            <Copy class="h-3.5 w-3.5" /> Save as copy
           </button>
           <!-- THE COMMIT. A new craft leads with Craft & Equip — making a thing
                and then hunting for it in the inventory to put it on is the
