@@ -57,6 +57,7 @@ import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefet
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
 import { releaseInputTextures, TextureLru, trimInputTextures } from "./textureBudget";
 import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
+import { decodePictureOffThread } from "./pixelDecode";
 import {
   gltfFullLoader,
   loadAllSidecars,
@@ -1011,6 +1012,10 @@ export async function gltfTextureUrls(buf: ArrayBuffer, variant: GltfVariant): P
  * GLTFLoader clones a texture per sampler and per UV set, and a clone is not
  * always in that record.
  */
+/** A texture's original for textureLod, fetched and decoded in a worker
+ *  (pixelDecode.ts) — the bytes the copy's bitmap would have had. */
+const lodOffThread = (url: string): Promise<unknown | null> =>
+  decodePictureOffThread(url).then((d) => (!d ? null : "pixels" in d ? d.pixels : d.bitmap));
 function registerGltfLods(
   THREE: typeof import("three"),
   gltf: Gltf,
@@ -1048,7 +1053,7 @@ function registerGltfLods(
   }
   for (const [source, textures] of groups) {
     const original = originalOf.get(source)!;
-    registerLod([...textures], original, gltfFullLoader(THREE, source, original));
+    registerLod([...textures], original, gltfFullLoader(THREE, source, original, lodOffThread));
   }
 }
 

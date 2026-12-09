@@ -209,13 +209,25 @@ export function registerLod(textures: Texture[], fullUrl: string, loadFull: () =
 /** Point every texture of `lod` at `source`. The GPU copy of what they showed
  *  is freed here (three drops it with the last texture that used it); the next
  *  draw uploads `source`. */
-function swap(lod: Lod, source: Source) {
+function swap(lod: Lod, source: Source, resident = false) {
+  // Plain pixels (a loadFull that decoded off the main thread) go up as a
+  // data texture's array; the copy's bitmap as the image it is.
+  const pixels = isPlainPixels(source.data);
   for (const t of lod.textures) {
     if (t.source === source) continue;
     t.dispose();
     t.source = source;
-    t.needsUpdate = true;
+    (t as { isDataTexture?: boolean }).isDataTexture = pixels;
+    // Already on the GPU (stripUpload): the next bind takes that storage.
+    // needsUpdate would move the source's version on and upload it again.
+    if (!resident) t.needsUpdate = true;
   }
+}
+
+/** `{ data: Uint8Array, width, height }` — what pixelDecode hands back. */
+function isPlainPixels(img: unknown): boolean {
+  const p = img as { data?: unknown; width?: unknown } | null;
+  return !!p && p.data instanceof Uint8Array && typeof p.width === "number";
 }
 
 function closeSource(source: Source | null) {
@@ -230,6 +242,89 @@ function closeSource(source: Source | null) {
 }
 
 const RETRY_AFTER_MS = 60_000;
+
+/** What one frame uploads of an original that came as pixels: a 4096² map in
+ *  sixteen strips. */
+const STRIP_BYTES = 4 << 20;
+/** three's RGBAFormat and UnsignedByteType (no import of three here). */
+const RGBA_FORMAT = 1023;
+const UNSIGNED_BYTE = 1009;
+
+/**
+ * AN ORIGINAL UP TO THE GPU A STRIP A FRAME, before anything draws with it.
+ *
+ * Uploaded whole, a 4096² map is one long frame wherever it lands: measured
+ * (2026-12-10, Mac), its sRGB colour map held the main thread 95-135 ms in
+ * Chromium on Metal whether it came as a bitmap or as pixels (a linear one
+ * 8-17), and in WebKit a bitmap took 63-80 ms of main thread and the GPU
+ * process as long again; as pixels in strips WebKit spends ~1 ms a strip and
+ * Chromium 16-28.
+ *
+ * Into storage of its own, made by three — a texture with `like`'s sampling
+ * (so three's cache key is `like`'s) over `source`, allocated with
+ * Source.dataReady off, so every mip level exists and nothing is copied —
+ * then filled here a strip at a time and its mips built once at the end. The
+ * textures it is swapped into then bind that storage (same source, same
+ * key) instead of uploading. Null where the original did not come as plain
+ * RGBA pixels, or `live` went false meanwhile: the caller uploads whole.
+ */
+async function stripUpload(renderer: Renderer, like: Texture, source: Source, live: () => boolean): Promise<Texture | null> {
+  const px = source.data as { data: Uint8Array; width: number; height: number } | null;
+  if (!isPlainPixels(px) || !px || like.flipY || like.premultiplyAlpha || like.format !== RGBA_FORMAT || like.type !== UNSIGNED_BYTE || like.unpackAlignment !== 4) return null;
+  const staged = new (like.constructor as new () => Texture)();
+  staged.source = source;
+  const keyed = ["mapping", "channel", "wrapS", "wrapT", "magFilter", "minFilter", "anisotropy", "format", "internalFormat", "type", "generateMipmaps", "premultiplyAlpha", "flipY", "unpackAlignment", "colorSpace"] as const;
+  for (const k of keyed) (staged as unknown as Record<string, unknown>)[k] = (like as unknown as Record<string, unknown>)[k];
+  (staged as { isDataTexture?: boolean }).isDataTexture = true;
+  staged.needsUpdate = true;
+  source.dataReady = false;
+  try {
+    renderer.initTexture(staged);
+  } catch {
+    staged.dispose();
+    return null;
+  } finally {
+    source.dataReady = true;
+  }
+  const tex = (renderer.properties.get(staged) as { __webglTexture?: WebGLTexture }).__webglTexture;
+  const gl = renderer.getContext() as WebGL2RenderingContext;
+  if (!tex || typeof gl.texStorage2D !== "function") {
+    staged.dispose();
+    return null;
+  }
+  const { width: w, height: h, data } = px;
+  const rows = Math.max(1, Math.floor(STRIP_BYTES / (w * 4)));
+  const st = renderer.state;
+  for (let y = 0; y < h; y += rows) {
+    await nextFrame();
+    if (!live()) {
+      staged.dispose();
+      return null;
+    }
+    const n = Math.min(rows, h - y);
+    st.bindTexture(gl.TEXTURE_2D, tex);
+    st.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    st.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    st.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    st.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    st.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    st.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    st.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, w, n, gl.RGBA, gl.UNSIGNED_BYTE, data.subarray(y * w * 4, (y + n) * w * 4));
+    st.unbindTexture();
+  }
+  await nextFrame();
+  if (!live()) {
+    staged.dispose();
+    return null;
+  }
+  if (staged.generateMipmaps) {
+    st.bindTexture(gl.TEXTURE_2D, tex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    st.unbindTexture();
+  }
+  return staged;
+}
 
 /** One upload a frame: a 4096² texture with its mips is tens of milliseconds. */
 let uploads: Promise<void> = Promise.resolve();
@@ -258,15 +353,24 @@ function raise(lod: Lod, renderer: Renderer | null): Promise<void> {
       // .catch first: one upload that threw must not stop every later one.
       await (uploads = uploads.catch(() => {}).then(async () => {
         if (!lod.wanted.size || !lod.low.data) return closeSource(source);
-        lod.high = source;
-        swap(lod, source);
-        // Upload now, in a frame of its own, not inside the next draw.
         const first = lod.textures.values().next().value;
+        const live = () => !!lod.wanted.size && !!lod.low.data;
+        const staged = first && renderer ? await stripUpload(renderer, first, source, live).catch(() => null) : null;
+        if (!live()) {
+          staged?.dispose();
+          return closeSource(source);
+        }
+        lod.high = source;
+        swap(lod, source, !!staged);
+        // Upload now, in a frame of its own, not inside the next draw — or,
+        // staged, take the storage the strips went into before the staging
+        // texture lets go of it.
         try {
           if (first && renderer) renderer.initTexture(first);
         } catch {
           /* the draw will upload it */
         }
+        staged?.dispose();
         llog("full", lod.fullUrl.split("/").pop()?.split("?")[0], `${Math.round(performance.now() - t0)}ms`);
         await nextFrame();
       }));
@@ -495,8 +599,21 @@ function makeSource(THREE: Three, image: unknown): Source {
  * the copy: a bitmap with its options where the copy is a bitmap, an <img>
  * where it is one (Safari before 17).
  */
-export function gltfFullLoader(THREE: Three, low: Source, url: string): () => Promise<Source> {
+export function gltfFullLoader(
+  THREE: Three,
+  low: Source,
+  url: string,
+  /** Fetch and decode `url` off the main thread, as the copy would have
+   *  decoded (pixelDecode.ts: plain pixels where it is opaque, otherwise the
+   *  bitmap) — null where that cannot be done, and this decodes as below. */
+  offThread?: (url: string) => Promise<unknown | null>,
+): () => Promise<Source> {
   return async () => {
+    // A 4096² original decoded on the main thread held a frame for 150-500 ms
+    // in WebKit, and its bitmap's upload another 65-80; as pixels it goes up
+    // in a fraction of that (WebKit, 2026-12-10).
+    const off = offThread && typeof ImageBitmap !== "undefined" && low.data instanceof ImageBitmap ? await offThread(url).catch(() => null) : null;
+    if (off) return makeSource(THREE, off);
     const res = await fetch(url);
     if (!res.ok) throw new Error(`${res.status} ${url}`);
     const blob = await res.blob();
