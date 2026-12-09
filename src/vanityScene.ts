@@ -580,6 +580,107 @@ function stripGlb(buf: ArrayBuffer): ArrayBuffer | null {
   return out.buffer;
 }
 
+/** `?revealseen=0`: the rise runs through the stand-in's own guess, for comparing. */
+const REVEAL_SEEN = typeof location === "undefined" || new URLSearchParams(location.search).get("revealseen") !== "0";
+/** Points sampled from the stand-in's geometry for seenHeights: at most this many. */
+const SAMPLE_POINTS = 90000;
+/**
+ * Points of a scene's geometry, in world space, for measuring how high and
+ * low what a camera sees reaches (seenHeights): every n-th vertex, plus each
+ * mesh's highest and lowest — a sign or a pole that is one mesh keeps its top.
+ */
+function samplePoints(root: ThreeNS.Object3D): Float32Array {
+  const meshes: ThreeNS.Mesh[] = [];
+  let total = 0;
+  root.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    const p = m.isMesh ? m.geometry.getAttribute("position") : null;
+    if (p) {
+      meshes.push(m);
+      total += p.count;
+    }
+  });
+  const stride = Math.max(1, Math.ceil(total / SAMPLE_POINTS));
+  const out = new Float32Array((Math.ceil(total / stride) + meshes.length * 2 + 2) * 3);
+  let n = 0;
+  const put = (e: ArrayLike<number>, x: number, y: number, z: number) => {
+    out[n++] = e[0] * x + e[4] * y + e[8] * z + e[12];
+    out[n++] = e[1] * x + e[5] * y + e[9] * z + e[13];
+    out[n++] = e[2] * x + e[6] * y + e[10] * z + e[14];
+  };
+  for (const m of meshes) {
+    const p = m.geometry.getAttribute("position") as ThreeNS.BufferAttribute;
+    const e = m.matrixWorld.elements;
+    let hi = -1;
+    let lo = -1;
+    let hy = -Infinity;
+    let ly = Infinity;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i);
+      const y = p.getY(i);
+      const z = p.getZ(i);
+      const wy = e[1] * x + e[5] * y + e[9] * z + e[13];
+      if (wy > hy) {
+        hy = wy;
+        hi = i;
+      }
+      if (wy < ly) {
+        ly = wy;
+        lo = i;
+      }
+      if (i % stride === 0) put(e, x, y, z);
+    }
+    if (hi >= 0) put(e, p.getX(hi), p.getY(hi), p.getZ(hi));
+    if (lo >= 0) put(e, p.getX(lo), p.getY(lo), p.getZ(lo));
+  }
+  return out.subarray(0, n);
+}
+
+/**
+ * HOW HIGH AND HOW LOW WHAT THIS CAMERA SEES REACHES, in the map: over the
+ * sampled points in front of it and across the frame (a little beyond, for a
+ * line that crosses the frame between two points outside it), the highest
+ * and lowest — a point above the frame's top counting at the height the top
+ * edge crosses at its depth, as the line up to it is drawn to there; one below
+ * the bottom, likewise. Null when nothing is in view.
+ *
+ * The stand-in's rise used to end 9 m over the item whatever the view (user,
+ * 2026-12-09): Inferno's sign at the end of the street, higher than that and
+ * in frame, was never drawn, and the front's bright edge rested on it.
+ */
+function seenHeights(points: Float32Array, cam: ThreeNS.PerspectiveCamera, view: ThreeNS.Matrix4): { lo: number; hi: number } | null {
+  const v = view.elements;
+  const pr = cam.projectionMatrix.elements;
+  const w2 = cam.matrixWorld.elements;
+  let hi = -Infinity;
+  let lo = Infinity;
+  for (let i = 0; i < points.length; i += 3) {
+    const x = points[i];
+    const y = points[i + 1];
+    const z = points[i + 2];
+    const xv = v[0] * x + v[4] * y + v[8] * z + v[12];
+    const yv = v[1] * x + v[5] * y + v[9] * z + v[13];
+    const zv = v[2] * x + v[6] * y + v[10] * z + v[14];
+    const w = -zv;
+    if (w <= cam.near) continue;
+    const cx = pr[0] * xv + pr[8] * zv;
+    if (Math.abs(cx) > 1.3 * w) continue;
+    const cy = pr[5] * yv + pr[9] * zv;
+    if (cy > w) {
+      // Where the top edge crosses, at this point's depth.
+      const ye = (w - pr[9] * zv) / pr[5];
+      hi = Math.max(hi, w2[1] * xv + w2[5] * ye + w2[9] * zv + w2[13]);
+    } else if (cy < -w) {
+      const ye = (-w - pr[9] * zv) / pr[5];
+      lo = Math.min(lo, w2[1] * xv + w2[5] * ye + w2[9] * zv + w2[13]);
+    } else {
+      hi = Math.max(hi, y);
+      lo = Math.min(lo, y);
+    }
+  }
+  return hi >= lo ? { lo, hi } : null;
+}
+
 /** How the wireframe looks: a cool blue, brightest at the rising front, fading
  *  with distance from the item so the far map does not turn into a white mesh. */
 const PREVIEW_COLOR = 0x6fb7ff;
@@ -639,10 +740,13 @@ async function buildPreview(
   // The front rises through the height the camera sees — from the ground a
   // little under the item to about the top of the frame (the game camera is
   // level with the item, its 35° view ~10 m tall at the scene's depth) — so
-  // the whole rise is on screen.
+  // the whole rise is on screen. A first guess: each backdrop measures what
+  // its own camera sees (seenHeights) from `points`.
   const box = new THREE.Box3().setFromObject(root);
   const from = Math.max(box.min.y, spot.marker.y - 2.5);
   const to = Math.min(box.max.y, spot.marker.y + 9);
+  // ~5-11 ms (Mirage 65k points, Inferno 80k; WebKit, phone emulation).
+  const points = REVEAL_SEEN ? samplePoints(root) : undefined;
   return {
     map,
     scene,
@@ -650,7 +754,7 @@ async function buildPreview(
     // Crisp: the stand-in is lines, and depth of field would smear them away.
     dof: { farCrisp: 1e5, farBlurry: 2e5 },
     sky: new THREE.Color(0x05070a),
-    reveal: { front, from, to },
+    reveal: { front, from, to, points },
     dispose() {
       root.traverse((o) => {
         const m = o as ThreeNS.Mesh;
@@ -1341,7 +1445,7 @@ export type VanityStage = Pick<VanityScene, "map" | "scene" | "marker" | "toCame
  * the backdrop drives it (REVEAL_MS), on under the scene as that rises in.
  */
 export type VanityPreview = VanityStage & {
-  reveal: { front: ThreeNS.IUniform<number>; from: number; to: number };
+  reveal: { front: ThreeNS.IUniform<number>; from: number; to: number; points?: Float32Array };
 };
 
 export interface VanityBackdrop {
@@ -1417,6 +1521,8 @@ export const REVEAL_MS = 2200;
  * wipe always drew.
  */
 const WIPE_MS = 1100;
+/** How far off the sky counts as standing for the scene's rise (heightAt). */
+const SKY_WALL_M = 40;
 /** Metres the scene's front keeps under the wireframe's while that rises. */
 const WIPE_GAP = 1.0;
 /** Metres over which the scene fades in at its front. */
@@ -1461,11 +1567,19 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   let revealStart = 0;
   let lastRevealT = 1;
   const isPreview = (s: VanityStage | null): s is VanityPreview => !!s && "reveal" in s;
+  /** The heights the rise runs through for this camera (seenHeights, on the
+   *  stand-in's first frame here), or the stand-in's own guess until then. */
+  let range: { from: number; to: number } | null = null;
+  const rangeOf = (p: VanityPreview) => range ?? p.reveal;
+  const viewInv = new THREE.Matrix4();
   /** The wireframe's front, `now`. */
-  const wireFront = (p: VanityPreview, now: number) => p.reveal.from + (p.reveal.to - p.reveal.from) * easeInOut((now - revealStart) / REVEAL_MS);
+  const wireFront = (p: VanityPreview, now: number) => {
+    const { from, to } = rangeOf(p);
+    return from + (to - from) * easeInOut((now - revealStart) / REVEAL_MS);
+  };
   /** The scene's front, `now` (see WIPE_MS), and whether it is over the top. */
   const sceneFront = (p: VanityPreview, now: number) => {
-    const { from, to } = p.reveal;
+    const { from, to } = rangeOf(p);
     const lo = from - WIPE_SOFT;
     // Over the top by more than the soft edge and the rounding take off.
     const hi = to + WIPE_SOFT + 0.4;
@@ -1575,6 +1689,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       uRange: { value: new THREE.Vector2() },
       uInvProj: { value: new THREE.Matrix4() },
       uCamWorld: { value: new THREE.Matrix4() },
+      uTexel: { value: new THREE.Vector2(1 / 512, 1 / 512) },
     },
     vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 1.0, 1.0); }",
     fragmentShader: /* glsl */ `
@@ -1587,6 +1702,21 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       uniform vec2 uRange;
       uniform mat4 uInvProj;
       uniform mat4 uCamWorld;
+      uniform vec2 uTexel;
+      // The height in the map a pixel of the scene stands at. THE SKY (nothing
+      // drawn: the far plane) as a wall SKY_WALL_M away: it comes in from the
+      // horizon up, as the map in front of it does — it used to wait for the
+      // whole rise, black over a lit street (user, 2026-12-09).
+      float heightAt( vec2 uv, out bool sky ) {
+        float z = texture2D( tDepth, uv ).x;
+        vec4 p = uInvProj * vec4( uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
+        vec3 w = ( uCamWorld * vec4( p.xyz / p.w, 1.0 ) ).xyz;
+        sky = z >= 0.99999;
+        if ( !sky ) return w.y;
+        vec3 eye = uCamWorld[ 3 ].xyz;
+        vec3 d = w - eye;
+        return eye.y + d.y / max( length( d.xz ), 1e-4 ) * ${SKY_WALL_M.toFixed(1)};
+      }
       void main() {
         vec3 c = texture2D( tScene, vUv ).rgb;
         // THE SCENE RISING OVER ITS WIREFRAME (see WIPE_MS): shown below a
@@ -1595,13 +1725,19 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         // own: the wireframe's leads a metre above, and one here lit a whole
         // floor at once (a floor is all one height).
         if ( uWiping > 0.5 ) {
-          float z = texture2D( tDepth, vUv ).x;
-          vec4 p = uInvProj * vec4( vUv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
-          float y = ( uCamWorld * vec4( p.xyz / p.w, 1.0 ) ).y;
-          // The sky (nothing drawn: the far plane), and what stands above
-          // the rise, come in last, as the front clears the top.
-          bool sky = z >= 0.99999;
-          float h = sky ? uRange.y : clamp( y, uRange.x, uRange.y );
+          bool sky;
+          float h = heightAt( vUv, sky );
+          if ( sky ) {
+            // A gap in foliage, or the sky's edge on the skyline, comes in
+            // with what is round it: the leaves are drawn blurred, and on
+            // their own over the wireframe's black they read as speckle.
+            bool s;
+            h = min( h, heightAt( vUv + uTexel * vec2( 3.0, 3.0 ), s ) );
+            h = min( h, heightAt( vUv + uTexel * vec2( -3.0, 3.0 ), s ) );
+            h = min( h, heightAt( vUv + uTexel * vec2( 3.0, -3.0 ), s ) );
+            h = min( h, heightAt( vUv + uTexel * vec2( -3.0, -3.0 ), s ) );
+          }
+          h = clamp( h, uRange.x, uRange.y );
           float shown = 1.0 - smoothstep( uWipe - ${WIPE_SOFT.toFixed(2)}, uWipe, h );
           c = mix( texture2D( tPrev, vUv ).rgb, c, shown );
         }
@@ -1642,6 +1778,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     });
     rtBlur = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false });
     quadMat.uniforms.tScene.value = rtBlur.texture;
+    quadMat.uniforms.uTexel.value.set(1 / w, 1 / h);
     dirty = true;
   };
 
@@ -1665,6 +1802,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         if (isPreview(next)) {
           revealStart = performance.now();
           lastRevealT = -1;
+          range = null;
         }
       }
       v = next;
@@ -1722,6 +1860,17 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       const blur = SCENE_TUNE.blur * (cam.blur ?? 1);
       persp.updateProjectionMatrix();
       frame.updateMatrixWorld(true);
+      // A stand-in's first frame here: how high and low what this camera sees
+      // reaches, for its rise (and the scene's after it) to run through.
+      if (isPreview(v) && !range) {
+        const r = v.reveal;
+        const seen = r.points ? seenHeights(r.points, persp, viewInv.copy(persp.matrixWorld).invert()) : null;
+        const from = seen ? Math.max(seen.lo, r.from - 30) - 0.4 : r.from;
+        // Past the top by the front's bright edge, so it does not rest on
+        // anything when the rise ends.
+        const to = seen ? Math.min(Math.max(seen.hi + 0.6, from + 2), from + 80) : r.to;
+        range = { from, to };
+      }
       const wm = persp.matrixWorld.elements;
       const pm = persp.projectionMatrix.elements;
       // While the wireframe rises, or the scene over it, every frame is a
@@ -1780,7 +1929,8 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         q.tDepth.value = rtScene!.depthTexture;
         q.uInvProj.value.copy(persp.projectionMatrixInverse);
         q.uCamWorld.value.copy(persp.matrixWorld);
-        q.uRange.value.set(wipeFrom.reveal.from, wipeFrom.reveal.to);
+        const rr = rangeOf(wipeFrom);
+        q.uRange.value.set(rr.from, rr.to);
         q.uWipe.value = wipe.front;
         q.uWiping.value = 1;
       } else if (wipeFrom) endWipe();
