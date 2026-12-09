@@ -255,6 +255,11 @@ export function buildArms(
   // a SkinnedMesh cloned from another file still points at ITS skeleton and
   // would animate on the agent's bones while the gloves animate on ours.
   if (opts.sleeve) graftSleeve(THREE, cloneSkeleton, root, opts.sleeve.scene);
+  // The gloves' and the sleeve's all-zero COLOR_0 off, as the item view takes
+  // it off its own meshes (viewer3d.ts, AN ALL-ZERO COLOR_0 IS NOT A VERTEX
+  // COLOUR): first person went round that, so gloves or a sleeve exported
+  // with one would have had their whole base colour multiplied away.
+  stripZeroVertexColours(root);
   // AFTER the sleeve, so the sleeve fades with the arm it covers rather than
   // hanging on past the point the skin underneath has vanished.
   fadeArmStumps(THREE, root);
@@ -401,16 +406,16 @@ export function buildArms(
     dispose: () => {
       mx?.removeEventListener("finished", onFinished as (e: unknown) => void);
       mx?.stopAllAction();
-      root.traverse((n) => {
-        const mesh = n as import("three").Mesh;
-        if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
-        // Geometry is CLONED per rig by cloneSkeleton, so it is ours to free.
-        // Materials are NOT — they come straight off the cached GLTF and are
-        // shared with every other viewer holding the same gloves, so disposing
-        // them would empty the textures out from under a live render. Same
-        // contract the posed-geometry cache keeps in viewer3d.
-        mesh.geometry?.dispose();
-      });
+      // NOTHING OF THE MESHES IS OURS TO FREE. cloneSkeleton (SkeletonUtils
+      // .clone) copies the tree, the meshes and the skeleton, but a cloned
+      // Mesh keeps its source's GEOMETRY by reference — so the arms' and the
+      // grafted sleeve's buffers are the cached parse's (gltfCache), shared
+      // with every other viewer holding the same gloves or agent, and freed
+      // by that cache when the last lease on it goes. Disposing them here
+      // (as this did, believing them cloned) pulled the buffers out from
+      // under a live viewer — a re-upload in its next frame — and out from
+      // under the parse cache's own count. Materials, likewise, are the
+      // parse's.
       root.parent?.remove(root);
     },
   };
@@ -748,6 +753,34 @@ export function buildGripSolver(
       turn(hand, handGoal.multiply(hq.invert()));
     },
   };
+}
+
+/**
+ * A COLOR_0 that is zero on every component of every vertex is Source 2's
+ * per-vertex data in the colour slot, not a colour: GLTFLoader turns
+ * `vertexColors` on for it and three multiplies the base colour by zero. The
+ * attribute goes and the materials stop asking for it — both, or WebGL feeds
+ * the default (0,0,0,1) and the mesh stays black. The same narrow rule as
+ * the item view's (viewer3d.ts): any real vertex colour is non-zero
+ * somewhere. The geometry and materials are the cached parse's; the change is
+ * the one every user of that parse wants, and running it again finds nothing.
+ */
+function stripZeroVertexColours(root: import("three").Object3D): void {
+  root.traverse((node) => {
+    const mesh = node as import("three").Mesh;
+    if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
+    const attr = mesh.geometry?.getAttribute("color");
+    if (!attr) return;
+    const a = attr.array as ArrayLike<number>;
+    for (let i = 0; i < a.length; i++) if (a[i] !== 0) return;
+    mesh.geometry.deleteAttribute("color");
+    for (const m of (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as import("three").Material[]) {
+      if (m && (m as { vertexColors?: boolean }).vertexColors) {
+        (m as { vertexColors?: boolean }).vertexColors = false;
+        m.needsUpdate = true;
+      }
+    }
+  });
 }
 
 /**

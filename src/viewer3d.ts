@@ -913,9 +913,12 @@ function discardableImages(json: Record<string, unknown>, variant: GltfVariant):
     const name = `${fromNode} ${m.name ?? ""}`;
     for (const p of m.primitives ?? []) tag(p.material, name);
   });
-  // Only the sleeve is drawn. An agent with no sleeve mesh keeps the usual
-  // rule rather than nothing — unrecognised keeps everything, as below.
-  const sleeveOnly = !!variant.sleeve && sleeveMats.size > 0;
+  // Only the sleeve is drawn. An agent with NO sleeve mesh draws nothing at
+  // all from this parse (graftSleeve finds none and grafts none), so none of
+  // its pictures are needed: it used to keep the usual rule, and with it the
+  // whole agent's textures (~30 MB) for a parse nothing shows.
+  if (variant.sleeve && !sleeveMats.size) return new Set(images.map((img) => img.uri).filter((u): u is string => !!u));
+  const sleeveOnly = !!variant.sleeve;
 
   const bodies = new Set([...variantOf.values()].flatMap((s) => [...s]));
   const bothBodies = bodies.has("hd") && bodies.has("legacy");
