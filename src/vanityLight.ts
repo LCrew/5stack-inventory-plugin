@@ -53,6 +53,9 @@ import type * as ThreeNS from "three";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
 
+/** Meshes drawn into the sun's shadow map per frame (see applySceneLighting). */
+const SHADOW_SLICE = 64;
+
 type Three = typeof ThreeNS;
 
 /** A texture of the lighting set: `uri` is relative to the models root. */
@@ -289,7 +292,11 @@ export async function applySceneLighting(
   const layerTexture = (ref: { index: number } | undefined, into: ThreeNS.IUniform, srgb: boolean) => {
     if (!ref) return;
     pending.push(
-      (gltf.parser.getDependency("texture", ref.index) as Promise<ThreeNS.Texture>).then((t) => {
+      (gltf.parser.getDependency("texture", ref.index) as Promise<ThreeNS.Texture | null>).then((t) => {
+        // A texture that failed to load (GLTFLoader answers null — a 502 on
+        // one of Cobblestone's 300 files, 2026-12-09) is a layer left off,
+        // not the whole scene: this used to throw and drop the scene.
+        if (!t) return;
         t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         t.anisotropy = opts.anisotropy;
         t.needsUpdate = true;
@@ -508,13 +515,25 @@ export async function applySceneLighting(
       r.setRenderTarget(prev);
       await programsReady(r, before);
     }
-    const prevTarget = r.getRenderTarget();
-    const prevAuto = r.autoClear;
-    r.autoClear = true;
-    r.setRenderTarget(shadowMap);
-    r.render(stage, cam);
-    r.setRenderTarget(prevTarget);
-    r.autoClear = prevAuto;
+    // IN SLICES, A FRAME APIECE: the whole cut into the depth map in one go
+    // was a 237 ms frame in WebKit (505 draws, Cobblestone, 2026-12-09) while
+    // the wireframe was up. Cleared once, then SHADOW_SLICE meshes a frame,
+    // each slice's depth testing against the ones before it.
+    const drawable = swapped.filter(([mesh]) => mesh.visible).map(([mesh]) => mesh);
+    for (const mesh of drawable) mesh.visible = false;
+    for (let i = 0; i === 0 || i < drawable.length; i += SHADOW_SLICE) {
+      const slice = drawable.slice(i, i + SHADOW_SLICE);
+      for (const mesh of slice) mesh.visible = true;
+      const prevTarget = r.getRenderTarget();
+      const prevAuto = r.autoClear;
+      r.autoClear = i === 0;
+      r.setRenderTarget(shadowMap);
+      r.render(stage, cam);
+      r.setRenderTarget(prevTarget);
+      r.autoClear = prevAuto;
+      for (const mesh of slice) mesh.visible = false;
+      if (i + SHADOW_SLICE < drawable.length) await new Promise<void>((res) => requestAnimationFrame(() => res()));
+    }
     for (const [mesh, mat, vis] of swapped) {
       mesh.material = mat;
       mesh.visible = vis;
