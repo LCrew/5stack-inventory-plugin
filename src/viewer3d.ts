@@ -1058,20 +1058,26 @@ const SCENE_BLOOM = { threshold: 1.1, strength: 0.65 };
  *  the bright-pass in buildComposer. `?bloomcap=` to tune. */
 const BLOOM_CAP = { scene: 6, studio: 12 };
 /**
- * AN AGENT IN A 3D SCENE TAKES ITS REFLECTIONS AT A FRACTION of what a weapon
- * does. A scene's probe is the bright outdoor place it was captured in, and
- * its strength (`vanity.env`, 1.2-1.6) was set against painted metal: on an
- * agent's cloth and webbing the same reflections read as wet vinyl next to
- * the matte suit the studio shows (user, 2026-12-09, NZSAS on Train). `?agentsceneenv=` to tune.
+ * AN AGENT IN A 3D SCENE IS LIT AT THE CS2 RIG'S BALANCE, not the weapon's.
+ *
+ * A scene relights the item with its own lamps — the key from the map's sun,
+ * the rim from the slot's item lamp — "as bright as they light the scene"
+ * (aimLamps), and its own probe at `vanity.env`. That balance is a weapon's:
+ * CS2's item lamp (an 800 lm barn behind and above the slot) is there to catch
+ * a gun's edges, and it is ~11.8 here on every map against the CS2 rig's 0.35
+ * rim, with the sun up to ~5 against its 0.8 key, over reflections at 0.7
+ * against its 2.1. On an agent the lamps then make the look: a body-sized
+ * grazing specular down every sleeve and trouser leg — the "wet agent" (user,
+ * 2026-12-09). Measured on the NZSAS (ctm_sas_variantg; roughness map 0.51-0.73
+ * on the trousers, metal 0 — the same materials under both rigs): with the
+ * scene's reflections off the sheen stays, with its lamps off it goes; Train's
+ * sun is 0 and its rim alone does it; bloom and grade off change nothing. The
+ * scene's lamps at the rig's own numbers (the preset's `lighting`, which every
+ * 3D scenery carries from CS2_LIGHT) with their direction and colour kept, and
+ * the scene's probe at the preset's `env`, read as the cloth the CS2 rig
+ * shows. `?agentscenelit=0` puts the weapon's balance back, for comparing.
  */
-const AGENT_SCENE_ENV = 0.5;
-/**
- * And its lamps likewise: a scene's key (the map's sun) and rim (the slot's
- * item lamp) are set as bright as they light the scene, which is right for an
- * inspected weapon — the game's item lamp outshines its sun — and left long
- * glossy streaks down an agent's sleeves and trousers. `?agentscenelamps=`.
- */
-const AGENT_SCENE_LAMPS = 0.6;
+const AGENT_RIG_BALANCE = true;
 /** How long the scene's wireframe stand-in takes to rise into view. */
 const PREVIEW_REVEAL_MS = 2200;
 const QUIET_EVERY = 4;
@@ -15529,6 +15535,8 @@ async function buildViewer(
    * `vanity.lamps` scales them. Off a scene, the rig's own directions,
    * colours and numbers.
    */
+  /** An agent lit at the CS2 rig's balance in a 3D scene (AGENT_RIG_BALANCE). */
+  const agentRigBalance = () => kind === "agent" && AGENT_RIG_BALANCE && debugNumber("agentscenelit", 1) !== 0;
   function aimLamps(r: ViewerEnvironment) {
     keyBase.copy(keyHome);
     rimBase.copy(rimHome);
@@ -15540,10 +15548,11 @@ async function buildViewer(
     // (tools/shadertest).
     const lit = { ...r.lighting, ...(opts?.lighting ?? {}) };
     const mult = r.vanity?.lamps ?? {};
-    // An agent takes a scene's lamps at a share of a weapon's: see AGENT_SCENE_LAMPS.
-    const who = kind === "agent" ? debugNumber("agentscenelamps", AGENT_SCENE_LAMPS) : 1;
-    key.intensity = L?.sun && opts?.lighting?.key === undefined ? L.sun.intensity * (mult.key ?? 1) * who : lit.key;
-    rim.intensity = L?.rim && opts?.lighting?.rim === undefined ? L.rim.intensity * (mult.rim ?? 1) * who : lit.rim;
+    // An agent keeps the lamps' direction and colour but at the rig's own
+    // strength: see AGENT_RIG_BALANCE.
+    const rigBalance = agentRigBalance();
+    key.intensity = L?.sun && opts?.lighting?.key === undefined && !rigBalance ? L.sun.intensity * (mult.key ?? 1) : lit.key;
+    rim.intensity = L?.rim && opts?.lighting?.rim === undefined && !rigBalance ? L.rim.intensity * (mult.rim ?? 1) : lit.rim;
     if (L && vanityBg) {
       lampTurn.setFromAxisAngle(lampUp, vanityBg.yaw);
       if (L.sun) {
@@ -15673,7 +15682,9 @@ async function buildViewer(
     setBackdrop(null, false);
     scene.environment = v.env;
     // `opts.lighting` still wins, as everywhere (tools/shadertest).
-    scene.environmentIntensity = (opts?.lighting?.env ?? r.vanity.env) * (kind === "agent" ? debugNumber("agentsceneenv", AGENT_SCENE_ENV) : 1);
+    // An agent at the rig's balance (AGENT_RIG_BALANCE): the scene's probe at
+    // the preset's own `env`, not the weapon's `vanity.env`.
+    scene.environmentIntensity = opts?.lighting?.env ?? (agentRigBalance() ? r.lighting.env : r.vanity.env);
     // The probe was captured in the scene's frame; the scene is turned by
     // `yaw` into this one, and so are its reflections. Rest pose too, or the
     // inspect motion's clearInspect would put the old one back.
