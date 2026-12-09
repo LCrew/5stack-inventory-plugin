@@ -692,7 +692,7 @@ async function flat() {
   // out from under whatever else is mounted.
   const gl = new three.WebGLRenderer({ antialias: false, alpha: true, preserveDrawingBuffer: true });
   gl.setSize(512, 512);
-  const comp = await compositeGlove(three, gl, def, { wear: Number(params.get("wear") ?? 0), size: 1024 });
+  const comp = await compositeGlove(three, gl, def, { wear: Number(params.get("wear") ?? 0), size: 1024, keepDebug: true });
   if (!comp) {
     line("compositeGlove returned null", "fail");
     gl.dispose();
@@ -755,8 +755,8 @@ void main(){
   geo.setAttribute("position", new three.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
   for (const [label, tex] of [
     ["albedo", comp.albedo], ["rough/metal", comp.rm], ["normal", comp.normal],
-    ["resolved detail", comp.debug.detail], ["resolved grunge", comp.debug.grunge],
-    ["resolved detailNormal", comp.debug.detailNormal],
+    ["resolved detail", comp.debug!.detail], ["resolved grunge", comp.debug!.grunge],
+    ["resolved detailNormal", comp.debug!.detailNormal],
   ] as const) {
     const mat = new three.RawShaderMaterial({
       glslVersion: three.GLSL3,
@@ -860,6 +860,7 @@ async function flatModern(
   const comp = await modern.compositeGloveModern(three, gl, def, {
     wear: Number(params.get("wear") ?? 0),
     size: 1024,
+    keepDebug: true,
   });
   if (!comp) {
     line("compositeGloveModern returned null", "fail");
@@ -874,7 +875,7 @@ async function flatModern(
   geo.setAttribute("position", new three.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
   const views: [string, import("three").Texture][] = [
     ["albedo", comp.albedo], ["rough/metal", comp.rm], ["normal", comp.normal],
-    ...Object.entries(comp.debug).map(([k, v]) => [`resolved ${k.replace("g_t", "")}`, v] as [string, import("three").Texture]),
+    ...Object.entries(comp.debug ?? {}).map(([k, v]) => [`resolved ${k.replace("g_t", "")}`, v] as [string, import("three").Texture]),
   ];
   for (const [label, tex] of views) {
     const mat = new three.RawShaderMaterial({
