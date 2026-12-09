@@ -9180,7 +9180,11 @@ async function buildViewer(
     // A held sticker keeps the glow (it reads as "you have this"); everything
     // else is lit only while the pointer is actually over it.
     const litSlot = drag?.type === "sticker" ? drag.slot : hoverSlot;
-    decalGlow.step(now, liveMesh, (slot) => slot === litSlot);
+    // Its answer is "still animating", and the idle throttle has to hear it:
+    // discarded, a hover held still for half a second dropped to every fourth
+    // frame and the "grab me" pulse visibly stuttered, as did a placement
+    // flash that outlived the pointer's last move.
+    if (decalGlow.step(now, liveMesh, (slot) => slot === litSlot)) quietFrames = 0;
   }
 
   /**
@@ -12266,8 +12270,11 @@ async function buildViewer(
     // thought it was being looked at from above, and the Butane Buddy flooded
     // to the brim. A charm shown on its own does not hang, and keeps world up.
     const up = kind === "charm" ? WORLD_Y : lqCameraUp.set(0, 1, 0).applyQuaternion(eyeQuaternion());
-    tickCharmLiquid(THREE, root, up, dt);
+    charmLiquidLive = tickCharmLiquid(THREE, root, up, dt);
   }
+  /** The hung charm carries a liquid, whose surface keeps moving after the
+   *  charm itself has gone to sleep — see quietNow. */
+  let charmLiquidLive = false;
 
   function updateCharmVisuals() {
     if (!charm || charm.sim) return;
@@ -17674,7 +17681,13 @@ async function buildViewer(
     !arms &&
     !flash &&
     !fpvCamera &&
-    !charm &&
+    // A charm only while it MOVES. Any charm at all used to count, so a viewer
+    // with one hung and settled — asleep, pixel-still by design — drew every
+    // frame forever: 144 full draws a second on a desktop panel, a warm phone.
+    // Held (the ring pulses under the pointer) and liquid (the surface runs on
+    // its own clock) still count as moving; a camera move wakes it through
+    // controls.update(), which ends the throttle on its own.
+    !(charm && (!charmAsleep || charmDragging || charmLiquidLive)) &&
     kind !== "charm" &&
     kind !== "agent" &&
     !decalFade.size &&

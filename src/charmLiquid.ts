@@ -884,7 +884,7 @@ export function tickCharmLiquid(
   model: ThreeNS.Object3D,
   worldUp: ThreeNS.Vector3,
   dt: number,
-): void {
+): boolean {
   scratchQuat ??= new THREE.Quaternion();
   scratchUp ??= new THREE.Vector3();
   const ud = model.userData as Record<string, unknown>;
@@ -909,7 +909,7 @@ export function tickCharmLiquid(
     g.__lqTick = (g.__lqTick ?? 0) + 1;
     g.__lqFound = mats.length;
   }
-  if (!mats.length) return;
+  if (!mats.length) return false;
   const q = model.getWorldQuaternion(scratchQuat);
   const up = scratchUp.copy(worldUp).normalize();
 
@@ -988,6 +988,10 @@ export function tickCharmLiquid(
     const a4 = u.lqA as ThreeNS.Vector4 | undefined;
     if (a4) a4.y = (elapsed * 0.005) % 1.0 * 200.0;
   }
+  // A liquid never stops: its surface runs on its own clock at the resting
+  // agitation even while the charm hangs dead still. The caller's idle
+  // throttle needs to know that.
+  return true;
 }
 
 /**
