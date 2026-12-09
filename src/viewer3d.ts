@@ -4363,6 +4363,14 @@ type ArmsCompositeEntry = {
  * is wearing, on a context loss, and when a phone sheds idle memory.
  */
 const armsComposites = new Map<string, ArmsCompositeEntry>();
+/** What the arms parse's glove materials shipped with — see paintGloveOnto. */
+const armsGloveShipped = new WeakMap<
+  import("three").Material,
+  Pick<
+    import("three").MeshStandardMaterial,
+    "map" | "color" | "roughnessMap" | "metalnessMap" | "aoMap" | "roughness" | "metalness" | "normalMap"
+  >
+>();
 /** Idle composites kept: a 2048 set is three targets with mips, ~65 MB. */
 const ARMS_COMPOSITE_SPARE = COARSE_POINTER ? 1 : 2;
 function trimArmsComposites(keep: number) {
@@ -6068,15 +6076,34 @@ async function buildViewer(
         // would leave the live one leaked and the dead one double-freed.
         gloveRelease = () => (gloveCtx?.current ?? first).dispose();
         const gloveMats: import("three").MeshStandardMaterial[] = [];
+        // CLONED, as the weapon path's painted materials are. `object` is a
+        // clone of the CACHED parse, and a clone shares its materials: painting
+        // them in place put this finish on every other viewer of the same
+        // glove model (a card bake of another finish, the next mount), and
+        // left them pointing at this viewer's render targets once it freed
+        // them — a disposed target samples as black. One clone per source
+        // material, so meshes that share one still share it. Not disposed with
+        // the viewer, for the weapon path's reason: three keeps a program while
+        // a material holding it lives, which is what makes the next mount's
+        // first frame free of a recompile.
+        const gloveClones = new Map<import("three").Material, import("three").MeshStandardMaterial>();
         object.traverse((n) => {
           const mesh = n as import("three").Mesh;
           if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
-          const mat = mesh.material as import("three").MeshStandardMaterial;
+          const source = mesh.material as import("three").MeshStandardMaterial;
           // The bare-arm meshes are NOT painted — they are skin, and the finish
           // has no say over them. Matched on the material the exporter named.
-          if (/bare_arm/i.test(mat?.name ?? "")) return;
+          if (!source || Array.isArray(source) || /bare_arm/i.test(source.name ?? "")) return;
+          const had = gloveClones.get(source);
+          if (had) {
+            mesh.material = had;
+            return;
+          }
+          const mat = source.clone();
+          gloveClones.set(source, mat);
+          mesh.material = mat;
           // The exporter names them <glove>_left / <glove>_right.
-          const comp = /_left\b/i.test(mat?.name ?? "") ? left : right;
+          const comp = /_left\b/i.test(mat.name ?? "") ? left : right;
           mat.map = comp.albedo;
           mat.color.setScalar(1);
           mat.roughnessMap = comp.rm;
@@ -14195,8 +14222,18 @@ async function buildViewer(
    * hands is still a weapon being held, whereas a glove that fails to composite
    * is a black blob under a named finish. A failed composite arrives as null
    * and leaves the arms in their own textures.
+   *
+   * ...which it did not, once any mount had painted them. The arms' glove
+   * materials are the cached arms parse's own, painted IN PLACE — and they
+   * stay that way, not cloned as the item view's are: the arms rig's agent-
+   * balance lighting (lightSleeveAsAgent) patches these very materials and
+   * finds its per-draw uniforms by material identity, so a clone would draw
+   * at the gun's lamps again. So the null case restores what the parse
+   * shipped (recorded the first time a material is painted) rather than
+   * leaving the last mount's maps on — maps whose render targets that mount's
+   * lease may since have freed, which sample as black.
    */
-  function paintGloveOnto(root: import("three").Object3D, comp: ArmsMaps) {
+  function paintGloveOnto(root: import("three").Object3D, comp: ArmsMaps | null) {
     root.traverse((n) => {
       const mesh = n as import("three").Mesh;
       if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
@@ -14210,6 +14247,20 @@ async function buildViewer(
       // model's own, the agent wore it too. Matched positively, and the
       // sleeve mesh is skipped by name as well.
       if (!mat || !/^glove_/i.test(mat.name ?? "") || /firstperson_sleeves/i.test(mesh.name ?? "")) return;
+      let shipped = armsGloveShipped.get(mat);
+      if (!shipped) {
+        shipped = {
+          map: mat.map, color: mat.color.clone(), roughnessMap: mat.roughnessMap, metalnessMap: mat.metalnessMap,
+          aoMap: mat.aoMap, roughness: mat.roughness, metalness: mat.metalness, normalMap: mat.normalMap,
+        };
+        armsGloveShipped.set(mat, shipped);
+      }
+      if (!comp) {
+        if (mat.map === shipped.map) return;
+        Object.assign(mat, { ...shipped, color: mat.color.copy(shipped.color) });
+        mat.needsUpdate = true;
+        return;
+      }
       mat.map = comp.albedo;
       mat.color.setScalar(1);
       mat.roughnessMap = comp.rm;
@@ -14462,7 +14513,7 @@ async function buildViewer(
         // way round it is being looked at. Composited since the paint stage
         // (fpvGlove), or kept from the last time first person was on.
         const gloveMaps = fpvGlove ? await fpvGlove.maps : null;
-        if (gloveMaps) paintGloveOnto(rig.root, gloveMaps);
+        paintGloveOnto(rig.root, gloveMaps);
         mt.mark("armspaint");
         arms = rig;
 
