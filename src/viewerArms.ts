@@ -815,7 +815,9 @@ export interface SleeveLight {
 const sleeveLights = new WeakMap<import("three").Material, SleeveLight>();
 
 /**
- * THE SLEEVE LIT AS ITS AGENT IS, in a 3D scene.
+ * THE ARMS LIT AS THEIR AGENT IS, in a 3D scene: the sleeve, the gloves and
+ * the bare skin — every mesh of the rig. The weapon is not in it (it rides the
+ * frame beside the rig), so it keeps the scene's own lamps.
  *
  * A 3D scene lights the held weapon with its own lamps at the weapon's balance
  * (viewer3d's aimLamps): on Mirage a key of 8.3 and a rim of 19.6 against the
@@ -827,6 +829,10 @@ const sleeveLights = new WeakMap<import("three").Material, SleeveLight>();
  * program draws the key and rim at the agent's numbers instead, and its
  * reflections at the agent's probe strength; `update` says what those are for
  * the camera about to draw (null-free: `on` 0 for "as the scene has it").
+ *
+ * The whole rig, not the sleeve alone (2026-12-09): the visual audit found
+ * the gloves' leather wet and a white rim down the bare forearm under the
+ * same lamps, gone at the agent's balance.
  *
  * Known by DIRECTION, not by index: three's directional lights are ordered by
  * scene traversal, which is nothing this module can see. The direction is
@@ -845,7 +851,7 @@ export function lightSleeveAsAgent(
 ): void {
   root.traverse((n) => {
     const mesh = n as import("three").Mesh;
-    if (!(mesh as unknown as { isMesh?: boolean }).isMesh || !/firstperson_sleeves/i.test(mesh.name ?? "")) return;
+    if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
     const mats = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as import("three").Material[];
     for (const m of mats) {
       if (!m || sleeveLights.has(m)) continue;

@@ -14408,8 +14408,9 @@ async function buildViewer(
       if (signal?.aborted) throw new DOMException("aborted", "AbortError");
       mt.mark("armsload");
       const rig = buildArms(THREE, cloneSkeleton, armsGltf, { hand, still: opts?.still, viewmodel: vm, noTwist: debugFlag("notwist"), sleeve: sleeveGltf });
-      // The sleeve is its agent's cloth: lit at the agent's balance in a 3D
-      // scene, not the weapon's (lightSleeveAsAgent, sleeveLamps).
+      // The arms — the sleeve is its agent's cloth, the gloves leather and
+      // fabric — lit at the agent's balance in a 3D scene, not the weapon's
+      // (lightSleeveAsAgent, sleeveLamps).
       if (rig && AGENT_RIG_BALANCE && debugNumber("agentscenelit", 1) !== 0) lightSleeveAsAgent(THREE, rig.root, lightSleeve);
       // The seat is computed against the weapon AS IT STANDS — after bakePose,
       // after the recentre — because that is the transform the wrapper has to
@@ -15833,8 +15834,19 @@ async function buildViewer(
    * `vanity.lamps` scales them. Off a scene, the rig's own directions,
    * colours and numbers.
    */
-  /** An agent lit at the CS2 rig's balance in a 3D scene (AGENT_RIG_BALANCE). */
-  const agentRigBalance = () => kind === "agent" && AGENT_RIG_BALANCE && debugNumber("agentscenelit", 1) !== 0;
+  /**
+   * Lit at the CS2 rig's balance in a 3D scene (AGENT_RIG_BALANCE): agents,
+   * and every item whose slot lamp was made for a gun and overpowers it —
+   * gloves and pets (their cloth, leather and feathers washed out to near
+   * white), and a knife in the knife slot, whose lamp is ~54 (the weapon
+   * slot's ~20, the rig's 0.35) and blew a black polymer handle to silver
+   * (visual audit, 2026-12-09). Guns keep the scene's own strength, which is
+   * what makes an inspected weapon's edges catch.
+   */
+  const agentRigBalance = () =>
+    (kind === "agent" || kind === "glove" || kind === "pet" || vanitySpotUsed === "knife") &&
+    AGENT_RIG_BALANCE &&
+    debugNumber("agentscenelit", 1) !== 0;
   function aimLamps(r: ViewerEnvironment) {
     keyBase.copy(keyHome);
     rimBase.copy(rimHome);
