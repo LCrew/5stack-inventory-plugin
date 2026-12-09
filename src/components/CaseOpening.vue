@@ -76,6 +76,8 @@ let stage: CaseStageHandle | null = null;
 /** The case is on screen as its model, not its picture. */
 const in3d = ref(false);
 const stageReady = ref(false);
+/** Unlock is waiting on the case (its list, its model, its room) — not refused. */
+const preparing = computed(() => !loadError.value && (!detail.value || !stageReady.value));
 
 const GOLD = "#ffd700";
 /** The game's own order: the list starts at the lowest tier and climbs toward
@@ -473,9 +475,18 @@ const revealBoxPx = computed(() => {
 });
 const revealBox = computed(() => ({ width: `${revealBoxPx.value.width}px`, height: `${revealBoxPx.value.height}px` }));
 
+/**
+ * DISCARD ASKS FIRST. It deleted the item you had just won the moment it was
+ * pressed, from a button sitting right beside Close, with no confirm and no
+ * undo (usability audit, 2026-12-10). It is now on the other side of the bar,
+ * by "Added to your inventory", and pressing it turns that spot into "Delete
+ * this item? Delete / Keep" — the delete is the second press, on purpose.
+ */
+const confirmDiscard = ref(false);
 function discard() {
   const r = result.value;
   if (!r) return;
+  confirmDiscard.value = false;
   emit("discard", r.item);
   again();
 }
@@ -487,6 +498,7 @@ function markOpened() {
 }
 
 function again() {
+  confirmDiscard.value = false;
   revealViewer.teardown();
   revealBuild = null;
   revealReady.value = false;
@@ -563,6 +575,11 @@ function toggleMute() {
     <!-- ============ the case ============ -->
     <div class="case-stage absolute inset-0" :class="{ 'case-stage--dim': phase === 'rolling' }">
       <div ref="stageEl" class="absolute inset-0" />
+      <!-- THE PICTURE FADES INTO THE MODEL. It was removed the instant the 3D
+           case was up, so the case jumped from the picture to the model (shot
+           m-case1); the canvas already fades in over 0.4s (case-reveal-in), and
+           the picture now fades out over the same beat beneath it. -->
+      <Transition leave-active-class="transition-opacity duration-500 ease-out" leave-to-class="opacity-0">
       <div
         v-if="!in3d && phase !== 'reveal'"
         class="absolute inset-x-0 top-0 grid place-items-center p-10"
@@ -578,6 +595,7 @@ function toggleMute() {
           :class="{ 'case-picture--open': phase === 'opening' }"
         />
       </div>
+      </Transition>
     </div>
 
     <!-- ============ header ============ -->
@@ -704,14 +722,18 @@ function toggleMute() {
             <img v-if="summary.key.image" :src="summary.key.image" alt="" draggable="false" class="h-8 w-auto" />
             <span class="truncate">Use {{ summary.key.name }}</span>
           </div>
-          <!-- The site's primary action (tac-cta), as Save and Equip are. -->
+          <!-- The site's primary action (tac-cta), as Save and Equip are.
+               SAYS WHY IT WAITS: it sat greyed out for ~4s while the case and
+               its room loaded, with nothing on it to say so, which reads as
+               "you can't" rather than "in a moment" (usability audit). -->
           <button
             class="tac-cta flex h-9 items-center gap-1.5 rounded-md border border-transparent px-5 text-f11 font-bold uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-40"
             :disabled="!detail || !!loadError || !stageReady"
+            :title="preparing ? 'Getting the case ready' : undefined"
             @click="unlock"
           >
-            <Loader2 v-if="detail && !stageReady" class="h-3.5 w-3.5 animate-spin" />
-            Unlock Container
+            <Loader2 v-if="preparing" class="h-3.5 w-3.5 animate-spin" />
+            {{ preparing ? "Preparing…" : "Unlock Container" }}
           </button>
         </div>
       </div>
@@ -749,13 +771,30 @@ function toggleMute() {
         </div>
       </div>
       <div class="absolute inset-x-0 bottom-0 z-[2] flex flex-wrap items-center justify-end gap-2 px-5 py-4">
-        <span class="mr-auto text-f11 text-muted-foreground">Added to your inventory.</span>
-        <!-- For testing: throw this one away again. -->
-        <button
-          class="case-discard flex h-9 items-center rounded-md border border-border px-4 text-f11 font-semibold uppercase tracking-wider text-muted-foreground transition-colors"
-          title="Delete this unboxed item from your inventory"
-          @click="discard"
-        >Discard</button>
+        <!-- LEFT: what happened, and (for testing) taking it back — asked
+             first, and on the far side of the bar from Close. -->
+        <div class="mr-auto flex min-w-0 flex-wrap items-center gap-2">
+          <template v-if="!confirmDiscard">
+            <span class="text-f11 text-muted-foreground">Added to your inventory.</span>
+            <button
+              class="case-discard flex h-9 items-center rounded-md border border-border/60 px-3 text-f11 uppercase tracking-wider text-muted-foreground transition-colors"
+              title="Delete this unboxed item from your inventory"
+              @click="confirmDiscard = true"
+            >Discard…</button>
+          </template>
+          <template v-else>
+            <span class="text-f11 text-foreground">Delete {{ wonName }} from your inventory?</span>
+            <button
+              class="flex h-9 items-center rounded-md border px-3 text-f11 font-semibold uppercase tracking-wider transition-colors"
+              style="border-color: rgba(235, 75, 75, 0.6); color: #eb4b4b; background: rgba(235, 75, 75, 0.1)"
+              @click="discard"
+            >Delete</button>
+            <button
+              class="flex h-9 items-center rounded-md border border-border px-3 text-f11 font-semibold uppercase tracking-wider text-foreground transition-colors"
+              @click="confirmDiscard = false"
+            >Keep it</button>
+          </template>
+        </div>
         <button
           class="flex h-9 items-center rounded-md border border-transparent px-4 text-f11 font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
           @click="close"
