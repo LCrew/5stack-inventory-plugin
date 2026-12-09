@@ -208,6 +208,13 @@ DELETE FROM inventory.loadout_preset_slots
 -- drop the links and mint a fresh set each time — the inventory would grow a
 -- new copy of every sticker on every sync. Those keep their inline `w` forever,
 -- which is exactly what that fallback is for.
+--
+-- A SOUVENIR's stickers are skipped too: they are the event's own, stored on
+-- purpose with `inst: null` (linkAttachments) — never owned, never movable.
+-- The branch below took that null for "not linked yet" and minted every one
+-- into the inventory on the next boot. And a row is only written when its
+-- array actually changed: this runs on every boot, and rewriting every row
+-- that has stickers was a write per item per restart.
 DO $$
 DECLARE
   r       RECORD;
@@ -216,14 +223,14 @@ DECLARE
   new_id  bigint;
 BEGIN
   FOR r IN
-    SELECT id, steam_id, stickers, patches, charm_id, charm_offset
+    SELECT id, steam_id, stickers, patches, charm_id, charm_offset, souvenir
       FROM inventory.owned_items
      WHERE origin <> 'steam'
        AND (jsonb_typeof(stickers) = 'array'
          OR jsonb_typeof(patches) = 'array'
          OR charm_id IS NOT NULL)
   LOOP
-    IF jsonb_typeof(r.stickers) = 'array' THEN
+    IF jsonb_typeof(r.stickers) = 'array' AND NOT r.souvenir THEN
       out_arr := '[]'::jsonb;
       FOR el IN SELECT value FROM jsonb_array_elements(r.stickers) LOOP
         IF jsonb_typeof(el) = 'null' THEN
@@ -241,7 +248,9 @@ BEGIN
           out_arr := out_arr || (el || jsonb_build_object('inst', new_id));
         END IF;
       END LOOP;
-      UPDATE inventory.owned_items SET stickers = out_arr WHERE id = r.id;
+      IF out_arr IS DISTINCT FROM r.stickers THEN
+        UPDATE inventory.owned_items SET stickers = out_arr WHERE id = r.id;
+      END IF;
     END IF;
 
     IF jsonb_typeof(r.patches) = 'array' THEN
@@ -261,7 +270,9 @@ BEGIN
           out_arr := out_arr || (el || jsonb_build_object('inst', new_id));
         END IF;
       END LOOP;
-      UPDATE inventory.owned_items SET patches = out_arr WHERE id = r.id;
+      IF out_arr IS DISTINCT FROM r.patches THEN
+        UPDATE inventory.owned_items SET patches = out_arr WHERE id = r.id;
+      END IF;
     END IF;
 
     -- The charm's own PATTERN moves onto its row, same as a sticker's scratch.
