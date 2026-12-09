@@ -113,6 +113,28 @@ vec3 sfxSparkle(vec3 R) {
 `;
 
 /**
+ * The uniforms each patched material's program reads, kept per material.
+ *
+ * THE SAME OBJECTS FOR THE MATERIAL'S LIFE. three calls onBeforeCompile only
+ * when it builds a program for a key the material has not had; on a re-patch
+ * with the same key (every wear or pattern change: the def is the same) it
+ * hands back the program it already has, WITH THE UNIFORMS IT CAPTURED THE
+ * FIRST TIME. Fresh `{ value }` objects made by a second patch never reach it,
+ * so after a repaint the glitter and pearlescence kept reading the FIRST
+ * composite's rough/metal map for their mask — the one the repaint had just
+ * released, and the LRU may since have freed. Writing `.value` on the objects
+ * the program holds is what reaches it. A WeakMap rather than userData:
+ * Material.copy round-trips userData through JSON, which a texture in it
+ * would turn into an image encode.
+ */
+type SfxUniforms = Record<
+  | "uGlitterTex" | "uSfxMap" | "uGlitterIntensity" | "uGlitterScale" | "uGlitterBalance"
+  | "uGlitterSpread" | "uPearlScale" | "uUvScale1" | "uHasGlitter",
+  { value: unknown }
+>;
+const sfxUniforms = new WeakMap<import("three").Material, SfxUniforms>();
+
+/**
  * Patch a painted weapon material with glitter + pearlescence.
  * `sfxMap` is the composited rough/metal texture — the same one already bound as
  * roughnessMap/metalnessMap; we read its .r for the mask.
@@ -131,16 +153,29 @@ export async function applyPaintSfx(
   const hasGlitter = !!glitterTex && def.glitterIntensity > 0;
   if (!hasGlitter && def.pearlescent === 0) return;
 
+  // See sfxUniforms: refreshed in place, never replaced.
+  let u = sfxUniforms.get(mat);
+  if (!u) {
+    u = {
+      uGlitterTex: { value: null }, uSfxMap: { value: null }, uGlitterIntensity: { value: 0 },
+      uGlitterScale: { value: 0 }, uGlitterBalance: { value: 0 }, uGlitterSpread: { value: 0 },
+      uPearlScale: { value: 0 }, uUvScale1: { value: 1 }, uHasGlitter: { value: false },
+    };
+    sfxUniforms.set(mat, u);
+  }
+  u.uGlitterTex.value = glitterTex;
+  u.uSfxMap.value = sfxMap;
+  u.uGlitterIntensity.value = def.glitterIntensity;
+  u.uGlitterScale.value = def.glitterScale;
+  u.uGlitterBalance.value = def.glitterRainbowBalance;
+  u.uGlitterSpread.value = def.glitterRainbowSpread;
+  u.uPearlScale.value = def.pearlescent;
+  u.uUvScale1.value = uvScale1;
+  u.uHasGlitter.value = hasGlitter;
+  const held = u;
+
   mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uGlitterTex = { value: glitterTex };
-    shader.uniforms.uSfxMap = { value: sfxMap };
-    shader.uniforms.uGlitterIntensity = { value: def.glitterIntensity };
-    shader.uniforms.uGlitterScale = { value: def.glitterScale };
-    shader.uniforms.uGlitterBalance = { value: def.glitterRainbowBalance };
-    shader.uniforms.uGlitterSpread = { value: def.glitterRainbowSpread };
-    shader.uniforms.uPearlScale = { value: def.pearlescent };
-    shader.uniforms.uUvScale1 = { value: uvScale1 };
-    shader.uniforms.uHasGlitter = { value: hasGlitter };
+    Object.assign(shader.uniforms, held);
 
     shader.fragmentShader = shader.fragmentShader
       .replace("#include <common>", `#include <common>\n${COMMON}\nvec3 vSfxSparkle;\nfloat vSfxK;`)
