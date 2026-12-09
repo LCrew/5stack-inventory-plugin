@@ -32,7 +32,14 @@ export function sceneIndex(): Promise<SceneIndexEntry[]> {
   // next full extraction. The server answers the bare URL `no-cache` with an
   // ETag: one small revalidation per page load.
   index ??= fetch(`${getAssetOrigin()}/models/scenes/index.json`, { cache: "no-cache" })
-    .then((r) => (r.ok ? r.json() : { scenes: [] }))
+    .then((r) => {
+      if (r.ok) return r.json();
+      // Not there (404/410) is "no scenes" for this page. Anything else — a
+      // 502 while the server restarts — is not an answer: asked again next
+      // time, where it used to hide every 3D scene until a reload.
+      if (r.status !== 404 && r.status !== 410) index = null;
+      return { scenes: [] };
+    })
     .then((j: { scenes?: SceneIndexEntry[] }) => (Array.isArray(j?.scenes) ? j.scenes : []))
     .catch(() => {
       index = null; // a network blip is not "no scenes": ask again next time

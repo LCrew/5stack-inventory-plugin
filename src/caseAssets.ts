@@ -30,10 +30,17 @@ export interface CaseManifest {
 let manifest: Promise<CaseManifest | null> | null = null;
 
 export function caseManifest(): Promise<CaseManifest | null> {
+  // Not there (404) is the answer "no case assets on this mount" and is kept.
+  // A failed request is not: kept, it opened every case on its picture and
+  // in silence for the rest of the session.
+  const retry = () => {
+    manifest = null;
+    return null;
+  };
   manifest ??= fetch(withAssetVersion(`${getAssetOrigin()}/models/cases.json`))
-    .then((r) => (r.ok ? (r.json() as Promise<CaseManifest>) : null))
+    .then((r) => (r.ok ? (r.json() as Promise<CaseManifest>) : r.status >= 500 ? retry() : null))
     .then((m) => (m && typeof m === "object" && m.cases ? m : null))
-    .catch(() => null);
+    .catch(retry);
   return manifest;
 }
 
@@ -91,15 +98,30 @@ function audio(): AudioContext | null {
 function buffer(path: string): Promise<AudioBuffer | null> {
   let b = buffers.get(path);
   if (!b) {
-    b = fetch(withAssetVersion(`${getAssetOrigin()}/${path}`))
-      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
+    // A file that is not there (4xx) or will not decode stays silent for the
+    // session; a request that failed on the way (offline, a 5xx) is asked
+    // again by the next sound — it used to silence that sound for good.
+    let final = true;
+    const load: Promise<AudioBuffer | null> = fetch(withAssetVersion(`${getAssetOrigin()}/${path}`))
+      .then((r) => {
+        if (r.ok) return r.arrayBuffer();
+        final = r.status < 500;
+        throw new Error(String(r.status));
+      }, (e) => {
+        final = false;
+        throw e;
+      })
       .then((bytes) => {
         const c = audio();
         // The callback form: Safari's decodeAudioData only gained the promise
         // form late, and this is the one every version has.
         return c ? new Promise<AudioBuffer>((ok, fail) => c.decodeAudioData(bytes, ok, fail)) : null;
       })
-      .catch(() => null);
+      .catch(() => {
+        if (!final && buffers.get(path) === load) buffers.delete(path);
+        return null;
+      });
+    b = load;
     buffers.set(path, b);
   }
   return b;

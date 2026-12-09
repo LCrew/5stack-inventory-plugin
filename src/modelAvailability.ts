@@ -52,14 +52,24 @@ export function hasModel(model: string): Promise<boolean> {
   if (isQuadModel(model)) return Promise.resolve(true);
   let cached = availability.get(model);
   if (!cached) {
-    cached = fetch(modelUrlFor(model), { method: "HEAD" })
-      .then((res) => res.ok && !(res.headers.get("content-type") ?? "").includes("text/html"))
-      .catch(() => false)
-      .then((ok) => {
-        settled.set(model, ok);
+    // ONLY AN ANSWER IS KEPT. A request that failed (offline for a moment, a
+    // 5xx while the server restarts) said nothing about the model, and kept
+    // as "no 3D model" it showed the item flat for the rest of the session.
+    // It answers false now, and the next ask goes to the server again.
+    const ask: Promise<boolean> = fetch(modelUrlFor(model), { method: "HEAD" })
+      .then((res) => ({
+        ok: res.ok && !(res.headers.get("content-type") ?? "").includes("text/html"),
+        // A 2xx or a 4xx is the server's word on it; a 5xx is not.
+        final: res.status < 500,
+      }))
+      .catch(() => ({ ok: false, final: false }))
+      .then(({ ok, final }) => {
+        if (final) settled.set(model, ok);
+        else if (availability.get(model) === ask) availability.delete(model);
         return ok;
       });
-    availability.set(model, cached);
+    cached = ask;
+    availability.set(model, ask);
   }
   return cached;
 }
