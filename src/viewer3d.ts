@@ -5833,6 +5833,8 @@ async function buildViewer(
   // a first-person body is never counted as a position.
   let patchDispose: (() => void) | null = null;
   let patchSlotCount = 0;
+  /** Bumped by every applyPatches and by dispose — see applyPatches. */
+  let patchGen = 0;
   /**
    * Re-composite the agent's patches from scratch.
    *
@@ -5841,14 +5843,31 @@ async function buildViewer(
    * same reason stickers, StatTrak and the name tag all have setters. The
    * previous composite is disposed first, which also puts the original
    * materials back, so a second call replaces rather than stacking.
+   *
+   * ONLY THE LATEST CALL APPLIES. The dispose used to run at the top, before
+   * the awaits, and a second call landing inside them (the craft form firing
+   * on each pick) found nothing to dispose yet: both then composited, the
+   * second ON TOP of the first's patched maps, and the first's targets were
+   * overwritten in patchDispose and never freed. Now each call takes a
+   * generation, gives up after any await if a newer one exists, and swaps the
+   * old composite for the new in one synchronous step — which also keeps the
+   * current patches on screen while the next ones load, instead of a bare
+   * agent between picks. dispose bumps the generation too, so a call still
+   * loading when the viewer goes cannot apply to it.
    */
   const applyPatches = async (images: (string | null)[]) => {
-    patchDispose?.();
-    patchDispose = null;
+    const gen = ++patchGen;
     const { readPatchSlots, applyAgentPatches } = await import("./agentPatches");
+    if (gen !== patchGen) return;
+    // Slots are read off the vmat extras, which a patched clone carries too,
+    // so reading them before the old composite comes off is safe.
     const slots = readPatchSlots(object, PATCH_FLIP_V);
     patchSlotCount = slots.length;
-    if (!slots.length || (!images.some(Boolean) && !PATCH_BOXES)) return;
+    if (!slots.length || (!images.some(Boolean) && !PATCH_BOXES)) {
+      patchDispose?.();
+      patchDispose = null;
+      return;
+    }
     const arts = await Promise.all(
       slots.map(async (_, i) => {
         const img = images[i];
@@ -5870,6 +5889,11 @@ async function buildViewer(
         return { art, backing };
       }),
     );
+    if (gen !== patchGen) return;
+    // Originals back on, then the new composite over them — synchronously, so
+    // nothing draws in between and nothing stacks.
+    patchDispose?.();
+    patchDispose = null;
     const applied = applyAgentPatches(THREE, renderer, object, slots, arts, PATCH_BOXES);
     patchDispose = applied.dispose;
     const wanted = images.filter(Boolean).length;
@@ -18581,6 +18605,8 @@ async function buildViewer(
       gloveRelease = null;
       // Same for the patched agent maps. The SOURCE texture underneath them is
       // the shared glTF one and is deliberately not touched — see agentPatches.
+      // The bump first: an applyPatches still loading must not land after this.
+      patchGen++;
       patchDispose?.();
       // The renderer, its context, its compiled programs, its uploaded textures
       // and the environment map all OUTLIVE this viewer now — see getSharedGL.
