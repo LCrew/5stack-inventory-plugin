@@ -90,6 +90,18 @@ const props = withDefaults(
 
 const tr = inject<(k: string, f: string, n?: Record<string, unknown>) => string>("tr", (_k, f) => f);
 
+/**
+ * THE NAME WITHOUT THE WEAPON, WHENEVER THE HEADER ALREADY SAYS IT.
+ *
+ * With `showHeader` the line above the art is the weapon ("AGENT", "M4A4"),
+ * and the name under it repeated it: "AGENT" then "Agent | Sir Bloody Mia…",
+ * where the repeat is exactly the part of a long name that pushed the part
+ * you need off the end (usability audit, macchrome-21-inv). The item picker
+ * strips it; the inventory's cards now do too. `stripWeaponName` still forces
+ * it where a column header, not this tile, says the weapon.
+ */
+const stripName = computed(() => props.stripWeaponName || props.showHeader);
+
 /** Always "est." and always says which window it came from. A bare "$41" on a
  *  skin implies a precision a whole-wear-bracket average does not have. */
 const priceTitle = computed(() => {
@@ -275,7 +287,7 @@ const audioSrc = computed(() => (props.musicTrack === "mvp" ? props.inst.item?.m
           {{ weaponName(inst.item) || inst.slot }}
         </div>
         <div class="flex items-center gap-1.5">
-          <ItemName :item="inst.item" :strip="stripWeaponName" :nametag="inst.item?.type === 'pet' ? inst.nametag : null" class="min-w-0 flex-1" />
+          <ItemName :item="inst.item" :strip="stripName" :nametag="inst.item?.type === 'pet' ? inst.nametag : null" class="min-w-0 flex-1" />
           <ItemBadges :inst="inst" :max="4" />
         </div>
         <!-- Inline, not stacked: the stacked variant spends a second line on
@@ -358,7 +370,7 @@ const audioSrc = computed(() => (props.musicTrack === "mvp" ? props.inst.item?.m
          both cases: against a plain name it is exact, and against a name with a
          phase line above it (Doppler) the cluster centres on the pair. -->
     <div class="relative z-[2] flex items-center gap-1.5">
-      <ItemName :item="inst.item" :strip="stripWeaponName" :nametag="inst.item?.type === 'pet' ? inst.nametag : null" class="min-w-0 flex-1" />
+      <ItemName :item="inst.item" :strip="stripName" :nametag="inst.item?.type === 'pet' ? inst.nametag : null" class="min-w-0 flex-1" />
       <!-- ST™ and the chips are ONE centred group: apart, the badge floated
            against a row whose height is set by the tallest chip. -->
       <ItemBadges :inst="inst" :max="6" class="ml-auto" />
