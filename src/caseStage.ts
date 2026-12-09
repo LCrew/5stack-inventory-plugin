@@ -103,10 +103,11 @@ interface CaseGL {
 /** A phone (coarse pointer): its memory is what the tab is killed over. */
 const COARSE = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
 /** How long the context (and the room in it) outlives the last stage: a
- *  minute on a desktop; on a phone 15s — "Open another" re-holds it at once,
- *  and otherwise the room's ~270 MB would sit beside the reveal and whatever
- *  the inventory opens next (user's iPhone crashing, 2026-12-09). */
-const GL_LINGER_MS = COARSE ? 15_000 : 60_000;
+ *  minute on a desktop; on a phone not at all — the stage has already given
+ *  it back at the reel (freeze), "Open another" builds a new one either way,
+ *  and a room kept on after the popup closes sat beside the unboxed items'
+ *  card bakes (user's iPhone crashing "after unboxing", 2026-12-09). */
+const GL_LINGER_MS = COARSE ? 0 : 60_000;
 let caseGL: CaseGL | null = null;
 
 function holdGL(THREE: Three): CaseGL {

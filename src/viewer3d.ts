@@ -4652,7 +4652,16 @@ async function buildViewer(
   // agent mounted with patches, whose maps are redrawn into a target the size
   // of the texture they come from (agentPatches.ts) and then replace it — a
   // target made from a copy would stay 2048 however far the zoom went.
-  const fullTextures = !!(opts?.still || opts?.firstPerson || opts?.patches?.some(Boolean));
+  //
+  // NOT A CARD BAKE ON A PHONE. There the bake reads the 2048 copies like
+  // every viewer, and so shares their parse: the originals are 85 MB a map on
+  // the GPU (and as much again decoded), and the bake that follows an unboxing
+  // loaded them in a second parse of the very weapon the reveal had just
+  // shown, beside it — what reloaded an iPhone 15 Pro Max "after unboxing"
+  // (user, 2026-12-09: a 4096² M249 ORM map, measured in WebKit). A phone's
+  // composite is 1024 anyway (paintComposite's coarse cap), and a copy is the
+  // original's own mip 1: in a 1920px card the two are the same picture.
+  const fullTextures = !!((opts?.still && !COARSE_POINTER) || opts?.firstPerson || opts?.patches?.some(Boolean));
   const loadGltf = (m: string, variant: GltfVariant) =>
     leaseGltf(m, fullTextures ? { ...variant, full: true } : variant, gltfHold);
   /** The textures here that came from 2048 copies, watched for the zoom at
@@ -17096,7 +17105,9 @@ async function buildViewer(
       mt.mark("first");
       // After the first frame, so the model is on screen before anything here
       // can ask for more. Null on every mount whose textures are the originals.
-      if (!fullTextures) {
+      // Never on a phone: a zoom there swapped in 4096² originals, 85 MB a map
+      // on a device whose memory is what reloads the tab; it keeps the copies.
+      if (!fullTextures && !COARSE_POINTER) {
         object.updateWorldMatrix(true, true);
         lodWatch = watchLod(renderer, weaponMeshes);
       }

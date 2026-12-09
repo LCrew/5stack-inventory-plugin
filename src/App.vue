@@ -3363,10 +3363,26 @@ function onCaseOpened(inst: InventoryItem) {
   // it in the inventory unmarked and editable until the next reload.
   const unboxed: InventoryItem = { ...inst, origin: "unboxed" };
   inventory.value = [unboxed, ...inventory.value];
-  void generateRender(unboxed);
+  if (casePopupOpen.value) unboxedBakes.push(unboxed);
+  else void generateRender(unboxed);
 }
+/**
+ * AN UNBOXED ITEM'S CARD IS BAKED ONCE THE CASE POPUP HAS CLOSED. Nobody sees
+ * the card before then, and a bake waits only for the item viewers to go
+ * (viewersIdle) — which "Open another" does, so the bake ran beside the next
+ * case's room loading in the stage's own context, and on a phone the two
+ * together were what reloaded the tab after an unboxing (user, 2026-12-09).
+ */
+const casePopupOpen = computed(() => route.value.name === "cases" && route.value.caseId != null);
+const unboxedBakes: InventoryItem[] = [];
+watch(casePopupOpen, (open) => {
+  if (open) return;
+  for (const inst of unboxedBakes.splice(0)) void generateRender(inst);
+});
 // LCrew fork, for testing: Discard on the reveal deletes what was just unboxed.
 async function onCaseDiscard(inst: InventoryItem) {
+  const pending = unboxedBakes.findIndex((i) => String(i.id) === String(inst.id));
+  if (pending >= 0) unboxedBakes.splice(pending, 1);
   try {
     await deleteInstance(Number(inst.id));
     inventory.value = inventory.value.filter((i) => String(i.id) !== String(inst.id));
