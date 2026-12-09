@@ -14052,7 +14052,20 @@ async function buildViewer(
 
   const stattrakDisposables: { dispose: () => void }[] = [];
   let stattrakMod: import("three").Object3D | null = null;
-  async function mountStatTrak(spec: { count: number | null }) {
+  /**
+   * Which StatTrak / name-plate change is the current one.
+   *
+   * Both mounts await a GLB before they build anything, and nothing ordered
+   * them: flipping the StatTrak switch twice, or typing a name, put two mounts
+   * in flight and BOTH landed — two modules or two plates on the gun, the
+   * first of them no longer in stattrakMod/nametagMod and so never removed. One
+   * landing after the viewer was disposed added clones to a scene nobody would
+   * ever free. Every change bumps its number; a mount that lands under an older
+   * one, or after dispose, builds nothing.
+   */
+  let stattrakGen = 0;
+  let nametagGen = 0;
+  async function mountStatTrak(spec: { count: number | null }, gen = stattrakGen) {
     const picked = pickAnchor(STATTRAK_ANCHORS as Record<string, import("./stattrakModule").StatTrakAnchorSet | undefined>, model, !!opts?.legacyPaint);
     if (!picked) return; // no attachment (the C4 has none) — nothing to hang
     const { anchor, knife, bone } = picked;
@@ -14078,6 +14091,7 @@ async function buildViewer(
       return; // module art missing from the mount: render the weapon regardless
     }
     const knifeArt = knife ? await loadKnifeDigitArt() : null;
+    if (disposed || gen !== stattrakGen) return;
     // clone(true) shares materials with the cached glTF, so the display
     // material MUST be cloned before its maps are swapped or every other
     // viewer's counter changes to this item's.
@@ -14322,7 +14336,7 @@ async function buildViewer(
   let nametagMod: import("three").Object3D | null = null;
   /** The anchor the plate was mounted from — probeNameplate reports it. */
   let nametagPicked: { anchor: import("./stattrakModule").StatTrakAnchor; bone?: string } | null = null;
-  async function mountNameTag(text: string) {
+  async function mountNameTag(text: string, gen = nametagGen) {
     const picked = pickAnchor(
       NAMETAG_ANCHORS as Record<string, import("./stattrakModule").StatTrakAnchorSet | undefined>,
       model,
@@ -14335,6 +14349,8 @@ async function buildViewer(
     } catch {
       return; // plate art missing from the mount — render the weapon regardless
     }
+    // Superseded or torn down while the GLB was out — see stattrakGen.
+    if (disposed || gen !== nametagGen) return;
     /**
      * Built from the MESH, not from the glTF scene.
      *
@@ -14510,17 +14526,15 @@ async function buildViewer(
     // Probes hang off `object`, not off the module — clear them too or they pile
     // up one set per keystroke.
     for (const p of object.children.filter((c) => c.name === "__nameplateProbe")) object.remove(p);
-    // Probes hang off `object`, not off the module — clear them too or they pile
-    // up one set per keystroke.
-    for (const p of object.children.filter((c) => c.name === "__nameplateProbe")) object.remove(p);
     for (const d of nametagDisposables) d.dispose();
     nametagDisposables.length = 0;
   }
 
   /** Swap the plate on a live viewer, the way setStatTrak does. */
   async function setNameTag(text: string | null) {
+    const gen = ++nametagGen;
     removeNameTag();
-    if (text && text.trim()) await mountNameTag(text.trim());
+    if (text && text.trim()) await mountNameTag(text.trim(), gen);
   }
 
   function removeStatTrak() {
@@ -14540,8 +14554,9 @@ async function buildViewer(
    * so it can be swapped in place.
    */
   async function setStatTrak(spec: { count: number | null } | null) {
+    const gen = ++stattrakGen;
     removeStatTrak();
-    if (spec) await mountStatTrak(spec);
+    if (spec) await mountStatTrak(spec, gen);
     // no explicit redraw: the rAF loop picks the change up, same as setCharm
   }
 
@@ -18956,6 +18971,7 @@ async function buildViewer(
       for (const slot of new Set([...decals.keys(), ...liveMesh.keys()])) removeDecal(slot);
       removeCharm();
       removeStatTrak();
+      removeNameTag();
       perfHud?.remove();
       charmCollider?.geometry.dispose();
       charmColliderMat.dispose();
