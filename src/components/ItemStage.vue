@@ -120,8 +120,16 @@ defineExpose({ stageEl, hostEl });
  * that was on screen is copied out before it goes and held over the pane until
  * the new one is drawing, then faded. Nothing about the viewer changes; the gap
  * is covered by what was there a moment ago.
+ *
+ * COPIED CANVAS TO CANVAS, not through a PNG. It was `toDataURL("image/png")`
+ * of every canvas in the pane — a full-resolution PNG encode on the main thread
+ * at the very moment of the click, twice in Safari (the shared WebGL canvas
+ * sits in the pane there too): 50-130 ms before the switch into first person
+ * could even begin (Chromium, WebKit, 2026-12-09). A drawImage is a GPU copy
+ * of the same pixels.
  */
-const frozen = ref<string | null>(null);
+const frozen = ref(false);
+const frozenEl = ref<HTMLCanvasElement | null>(null);
 let freezeTimer: ReturnType<typeof setTimeout> | undefined;
 watch(
   () => props.busy,
@@ -129,25 +137,40 @@ watch(
     clearTimeout(freezeTimer);
     if (busy) {
       if (frozen.value) return;
+      const out = frozenEl.value;
+      if (!out) return;
       // A viewer drawing straight to the screen (`directgl`, Safari's default)
       // keeps nothing in its 2D canvas; this asks it to copy one frame there
-      // first. Synchronous, so the frame is in place for the read below.
+      // first. Synchronous, so the frame is in place for the copy below.
       hostEl.value?.dispatchEvent(new Event("cs2-hold-frame"));
       for (const c of hostEl.value?.querySelectorAll("canvas") ?? []) {
+        // The blit target is the viewer's 2D canvas. A WebGL canvas answers
+        // null here (it has its own context), and without
+        // preserveDrawingBuffer it would read back blank anyway.
+        if (!c.width || !c.height || !c.getContext("2d")) continue;
         try {
-          const url = (c as HTMLCanvasElement).toDataURL("image/png");
-          // A WebGL canvas without preserveDrawingBuffer reads back blank, so
-          // take the longest — the blit target is the one with the picture.
-          if (url.length > (frozen.value?.length ?? 0)) frozen.value = url;
+          out.width = c.width;
+          out.height = c.height;
+          out.getContext("2d")?.drawImage(c, 0, 0);
+          frozen.value = true;
         } catch {
           /* a tainted canvas is not worth failing a transition over */
         }
+        break;
       }
       return;
     }
     // A beat of overlap: `busy` clears when the mount RESOLVES, and the first
     // frame lands after that.
-    freezeTimer = setTimeout(() => (frozen.value = null), 140);
+    freezeTimer = setTimeout(() => {
+      frozen.value = false;
+      // The copy is a full-resolution frame: give it back once it has faded.
+      freezeTimer = setTimeout(() => {
+        if (frozen.value || !frozenEl.value) return;
+        frozenEl.value.width = 0;
+        frozenEl.value.height = 0;
+      }, 400);
+    }, 140);
   },
 );
 onBeforeUnmount(() => clearTimeout(freezeTimer));
@@ -266,7 +289,7 @@ const backdropStyle = computed(() => {
     <!-- The held frame, over the gap. `object-contain` so a pane that resized
          mid-swap shows the old frame at its own shape rather than stretched. -->
     <Transition enter-active-class="transition-opacity duration-150" leave-active-class="transition-opacity duration-200" leave-to-class="opacity-0">
-      <img v-if="is3d && frozen" :src="frozen" alt="" class="pointer-events-none absolute inset-0 z-[3] h-full w-full object-contain" />
+      <canvas v-show="is3d && frozen" ref="frozenEl" aria-hidden="true" class="pointer-events-none absolute inset-0 z-[3] h-full w-full object-contain" />
     </Transition>
     <div v-if="is3d && busy && !frozen" class="absolute inset-0 z-[3] grid place-items-center">
       <div class="over-art flex flex-col items-center gap-3 text-muted-foreground">
