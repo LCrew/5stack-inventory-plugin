@@ -300,8 +300,13 @@ export function useAttachmentPicker(opts: AttachmentPickerOptions) {
    * Vote a store craft up or down; the same vote again takes it back. Shown at
    * once and put right from the server's answer, or undone if it fails.
    */
+  /** Crafts with a vote on its way: a second tap waits for the first's
+   *  answer, or two answers landing out of order left the arrow and the count
+   *  disagreeing with the server. */
+  const voting = new Set<number | string>();
   async function voteOn(c: StoreCraft, v: -1 | 1) {
-    if (c.mine) return;
+    if (c.mine || voting.has(c.id)) return;
+    voting.add(c.id);
     const before = { ups: c.ups, downs: c.downs, score: c.score, myVote: c.myVote };
     const next = c.myVote === v ? 0 : v;
     c.ups += (next === 1 ? 1 : 0) - (c.myVote === 1 ? 1 : 0);
@@ -314,6 +319,8 @@ export function useAttachmentPicker(opts: AttachmentPickerOptions) {
     } catch (e) {
       Object.assign(c, before);
       opts.fail(e);
+    } finally {
+      voting.delete(c.id);
     }
   }
   /** The craft open in the 3D preview, if any (CraftPreview.vue). */

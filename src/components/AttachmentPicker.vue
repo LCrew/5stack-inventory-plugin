@@ -14,7 +14,7 @@
 import { computed } from "vue";
 import { Box, LayoutGrid, Link2, Loader2, Search, Store, X } from "lucide-vue-next";
 import { CARD_ART, glowStyle } from "../itemVisuals";
-import { isCompact } from "../responsive";
+import { isCoarse, isCompact } from "../responsive";
 import { ATTACH_SORTS } from "../sortModes";
 import { Z } from "../zLayers";
 import { PICKER_PAGE, type AttachmentPickerView, type PickerRow } from "../composables/useAttachmentPicker";
@@ -334,16 +334,21 @@ function useCraft(c: SavedCraft | StoreCraft) {
           <!-- Inspect before committing. A `button` inside the tile's button
                is invalid HTML, so this is a span with a click that stops
                propagation — otherwise picking is the only thing a tile can
-               do, and choosing a holo sticker from a flat icon is a guess. -->
+               do, and choosing a holo sticker from a flat icon is a guess.
+               On a touch screen it is always shown, at thumb size: there is
+               no hover to reveal it, and it was unreachable on a phone. -->
           <span
             v-if="!hidePreview"
             role="button"
             tabindex="0"
-            class="absolute right-1 top-1 z-[3] hidden items-center justify-center rounded border border-border bg-background/90 p-1 text-muted-foreground tac-action group-hover:flex"
+            class="absolute right-1 top-1 z-[3] items-center justify-center rounded border border-border bg-background/90 text-muted-foreground tac-action"
+            :class="isCoarse ? 'flex h-9 w-9' : 'hidden p-1 group-hover:flex'"
             :title="`View ${it.name} in 3D`"
+            :aria-label="`View ${it.name} in 3D`"
             @click.stop="$emit('preview', it, picker?.kind ?? 'sticker')"
             @keydown.enter.stop.prevent="$emit('preview', it, picker?.kind ?? 'sticker')"
-          ><Box class="h-3.5 w-3.5" /></span>
+            @keydown.space.stop.prevent="$emit('preview', it, picker?.kind ?? 'sticker')"
+          ><Box :class="isCoarse ? 'h-4 w-4' : 'h-3.5 w-3.5'" /></span>
           <!-- The capsule it came in, over the art — the place the knife and
                glove craft cards put their model label, in the same grey caps.
                The name under the art says WHAT it is; this says where it is

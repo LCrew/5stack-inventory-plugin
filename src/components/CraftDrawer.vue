@@ -9,6 +9,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ChevronUp, Globe, Layers, Loader2, Lock, Pencil, Search, Trash2 } from "lucide-vue-next";
 import { deleteCraft, loadStickerCrafts, saveCraft, setPublished, type SavedCraft } from "../stickerCraftsModel";
+import { isCoarse } from "../responsive";
 
 const props = defineProps<{
   /** The gun in the editor (its model key), for "crafts made for this gun". */
@@ -19,6 +20,9 @@ const props = defineProps<{
   fit: (c: SavedCraft) => { slots: number[]; moved: number } | null;
   compact: boolean;
 }>();
+/** A craft card's Publish / Rename / Delete: thumb-sized on a touch screen,
+ *  where at 24 px Delete sat 2 px from Rename. */
+const tapSize = computed(() => (isCoarse.value ? "h-8 w-8" : "h-6 w-6"));
 const emit = defineEmits<{
   (e: "place", craft: SavedCraft): void;
   (e: "notify", message: string, kind: "error" | "success"): void;
@@ -250,11 +254,11 @@ const vFocus = { mounted: (el: HTMLInputElement) => (el.focus(), el.select()) };
               </span>
               <span
                 class="absolute right-1 top-1 flex gap-0.5 rounded bg-background/85 transition-opacity"
-                :class="compact ? '' : 'opacity-0 focus-within:opacity-100 group-hover/card:opacity-100'"
+                :class="compact || isCoarse ? '' : 'opacity-0 focus-within:opacity-100 group-hover/card:opacity-100'"
               >
                 <button
-                  class="grid h-6 w-6 place-items-center rounded transition-colors disabled:opacity-40"
-                  :class="published.has(c.id) ? 'text-[hsl(var(--success,142_70%_55%))]' : 'text-muted-foreground hover:text-foreground'"
+                  class="grid place-items-center rounded transition-colors disabled:opacity-40"
+                  :class="[published.has(c.id) ? 'text-[hsl(var(--success,142_70%_55%))]' : 'text-muted-foreground hover:text-foreground', tapSize]"
                   :disabled="publishing.has(c.id)"
                   :aria-pressed="published.has(c.id)"
                   :aria-label="published.has(c.id) ? 'In the Craft Store — make it private' : 'Publish to the Craft Store'"
@@ -265,10 +269,10 @@ const vFocus = { mounted: (el: HTMLInputElement) => (el.focus(), el.select()) };
                   <Globe v-else-if="published.has(c.id)" class="h-3.5 w-3.5" />
                   <Lock v-else class="h-3.5 w-3.5" />
                 </button>
-                <button class="grid h-6 w-6 place-items-center rounded text-muted-foreground transition-colors hover:text-foreground" :aria-label="'Rename ' + c.name" title="Rename (F2)" @click.stop="renaming = c.id">
+                <button class="grid place-items-center rounded text-muted-foreground transition-colors hover:text-foreground" :class="tapSize" :aria-label="'Rename ' + c.name" title="Rename (F2)" @click.stop="renaming = c.id">
                   <Pencil class="h-3.5 w-3.5" />
                 </button>
-                <button class="grid h-6 w-6 place-items-center rounded text-muted-foreground transition-colors hover:text-[#ff7a6a]" :aria-label="'Delete ' + c.name" title="Delete — you can undo it" @click.stop="remove(c)">
+                <button class="grid place-items-center rounded text-muted-foreground transition-colors hover:text-[#ff7a6a]" :class="[tapSize, isCoarse ? 'ml-2' : '']" :aria-label="'Delete ' + c.name" title="Delete — you can undo it" @click.stop="remove(c)">
                   <Trash2 class="h-3.5 w-3.5" />
                 </button>
               </span>

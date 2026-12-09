@@ -456,7 +456,11 @@ async function refreshExtractStatus() {
     const s = extractStatus.value;
     emit("extract-stale", s.stale !== true ? null : s.extracted === false ? "missing" : "stale");
   } catch {
-    extractStatus.value = null; // older backend — the section says so
+    // An older backend has no status route — the section says so. But a poll
+    // that fails DURING a live run is a network blip: dropping the status
+    // stopped the poll for good and showed the "older backend" card over a
+    // run that was still going. Keep the last answer and keep polling.
+    if (!wasLive) extractStatus.value = null;
   }
   // Slowly while the backend waits on the CS2 install, so the card flips to the
   // run when it starts instead of still claiming the install is missing.
@@ -486,7 +490,18 @@ async function refreshExtractStatus() {
 // doing that every 5 seconds would have the panel competing with the extraction
 // for the same disk. 15s is still visibly "growing" for a run this long.
 let cacheTick = 0;
+/** A tick still waiting on its answer: a slow response must not overlap the next. */
+let pollInFlight = false;
 async function pollTick() {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    await pollTickOnce();
+  } finally {
+    pollInFlight = false;
+  }
+}
+async function pollTickOnce() {
   await refreshExtractStatus();
   // Only a live run grows the mount. Waiting on the CS2 install can last as long
   // as the node has none, and the walk would repeat for nothing.
@@ -985,6 +1000,7 @@ async function doClearPrices() {
 async function pollPricesUntilSynced() {
   for (let i = 0; i < 20; i++) {
     await new Promise((r) => setTimeout(r, 3000));
+    if (unmounted) return;
     await refreshPrices();
     if (!prices.value?.syncing && (prices.value?.listings || prices.value?.failedAt)) return;
   }
@@ -1029,9 +1045,14 @@ watch(
 onMounted(() => {
   if (isAdmin.value && activeKey.value !== "models") refreshExtractStatus();
 });
+/** Set on unmount, for the loops that outlive a click (pollPricesUntilSynced). */
+let unmounted = false;
 onBeforeUnmount(() => {
+  unmounted = true;
   stopPoll();
   if (clockTimer) clearInterval(clockTimer);
+  // jobsTimer is left to fire: it carries the worker count just clicked, and
+  // leaving the tab within its debounce must not drop that change.
 });
 
 // Class strings lifted from the panel's settings components, so this tracks the

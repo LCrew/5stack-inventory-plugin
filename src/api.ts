@@ -427,14 +427,45 @@ let cardsTakeWebp = false;
 let bakeEnvironment: string | null = null;
 export const getBakeEnvironment = () => bakeEnvironment;
 
+/**
+ * How long a call may go unanswered before it fails with a message. Without a
+ * limit a stalled connection — a phone walking off the Wi-Fi mid-request —
+ * never settles, and whatever waits on it (a case opening, a save, an admin
+ * button) spins for good. Admin calls get longer: some do their work while
+ * they hold the request (a price sync downloads a whole price dump).
+ */
+const REQUEST_TIMEOUT_MS = 60_000;
+const ADMIN_REQUEST_TIMEOUT_MS = 10 * 60_000;
+
+/** The caller's own signal, if any, and the time limit: whichever fires first.
+ *  Where the browser cannot combine two signals, the caller's wins. */
+function requestSignal(path: string, own: AbortSignal | null | undefined): AbortSignal | undefined {
+  if (typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") return own ?? undefined;
+  const limit = AbortSignal.timeout(path.startsWith("/admin/") ? ADMIN_REQUEST_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
+  if (!own) return limit;
+  const any = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any;
+  return any ? any([own, limit]) : own;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}/api${path}`, {
-    credentials: "include",
-    // Only claim a JSON body when we actually send one — Fastify 400s on
-    // body-less DELETEs that carry a JSON content-type.
-    headers: init?.body ? { "Content-Type": "application/json" } : undefined,
-    ...init,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api${path}`, {
+      credentials: "include",
+      // Only claim a JSON body when we actually send one — Fastify 400s on
+      // body-less DELETEs that carry a JSON content-type.
+      headers: init?.body ? { "Content-Type": "application/json" } : undefined,
+      ...init,
+      signal: requestSignal(path, init?.signal),
+    });
+  } catch (e) {
+    // The caller's own cancel stays what it was — callers test for it.
+    if (init?.signal?.aborted) throw e;
+    // Safari says "Load failed" and Chrome "Failed to fetch": neither means
+    // anything to the person reading it.
+    if ((e as Error)?.name === "TimeoutError") throw new Error("The server took too long to answer. Try again.");
+    throw new Error("Can't reach the server. Check your connection and try again.");
+  }
   if (!response.ok) {
     // Surface the backend's human-readable error message when there is one.
     let message = `Something went wrong (${response.status}).`;
@@ -446,7 +477,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(message);
   }
-  const body = await response.json();
+  // A success with no body (a 204, an empty DELETE) is a success: parsing
+  // nothing as JSON threw "Unexpected end of JSON input" after the change had
+  // already been made.
+  const text = await response.text();
+  const body = text ? JSON.parse(text) : {};
   // The catalog's OWN images are rewritten by the walk below, so the origin and
   // version it carries have to be in place before that runs — applying them in
   // fetchCatalog afterwards left the first response's URLs unstamped (stale art

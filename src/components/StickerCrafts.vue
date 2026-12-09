@@ -18,6 +18,7 @@
 // board (stickerBoard.ts) is a renderer that is handed the list on every change
 // and reports the pointer.
 import { stripName } from "../itemVisuals";
+import { isCoarse } from "../responsive";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, toRef, watch } from "vue";
 import {
   BookmarkPlus,
@@ -100,6 +101,9 @@ const props = defineProps<{
   /** Your equipped skin of this gun, if any (App's loadout): its name and 2D art. */
   equippedSkin?: (model: string) => { name: string; image: string | null; legacy: boolean } | null;
 }>();
+/** A craft card's Publish / Rename / Delete: thumb-sized on a touch screen,
+ *  where at 24 px Delete sat 2 px from Rename. */
+const tapSize = computed(() => (isCoarse.value ? "h-8 w-8" : "h-6 w-6"));
 /** Messages go up to the host's toast, like every other screen's (AdminConsole). */
 const emit = defineEmits<{
   (e: "notify", message: string, kind: "error" | "success"): void;
@@ -1639,11 +1643,11 @@ const FIELD =
                   <Loader2 v-else class="absolute inset-0 m-auto h-4 w-4 animate-spin text-muted-foreground" />
                   <span
                     class="absolute right-1 top-1 flex gap-0.5 rounded bg-background/85 transition-opacity"
-                    :class="compact ? '' : 'opacity-0 focus-within:opacity-100 group-hover/craft:opacity-100'"
+                    :class="compact || isCoarse ? '' : 'opacity-0 focus-within:opacity-100 group-hover/craft:opacity-100'"
                   >
                     <button
-                      class="grid h-6 w-6 place-items-center rounded transition-colors disabled:opacity-40"
-                      :class="published.has(entry.id) ? 'text-[hsl(var(--success,142_70%_55%))]' : 'text-muted-foreground hover:text-foreground'"
+                      class="grid place-items-center rounded transition-colors disabled:opacity-40"
+                      :class="[published.has(entry.id) ? 'text-[hsl(var(--success,142_70%_55%))]' : 'text-muted-foreground hover:text-foreground', tapSize]"
                       :disabled="publishing.has(entry.id)"
                       :aria-pressed="published.has(entry.id)"
                       :aria-label="published.has(entry.id) ? 'In the Craft Store — make it private' : 'Publish to the Craft Store'"
@@ -1654,10 +1658,10 @@ const FIELD =
                       <Globe v-else-if="published.has(entry.id)" class="h-3.5 w-3.5" />
                       <Lock v-else class="h-3.5 w-3.5" />
                     </button>
-                    <button class="grid h-6 w-6 place-items-center rounded text-muted-foreground transition-colors hover:text-foreground" :aria-label="'Rename ' + entry.name" title="Rename (F2)" @click.stop="renaming = entry.id">
+                    <button class="grid place-items-center rounded text-muted-foreground transition-colors hover:text-foreground" :class="tapSize" :aria-label="'Rename ' + entry.name" title="Rename (F2)" @click.stop="renaming = entry.id">
                       <Pencil class="h-3.5 w-3.5" />
                     </button>
-                    <button class="grid h-6 w-6 place-items-center rounded text-muted-foreground transition-colors hover:text-[#ff7a6a]" :aria-label="'Delete ' + entry.name" title="Delete — you can undo it" @click.stop="deleteSaved(entry.id)">
+                    <button class="grid place-items-center rounded text-muted-foreground transition-colors hover:text-[#ff7a6a]" :class="[tapSize, isCoarse ? 'ml-2' : '']" :aria-label="'Delete ' + entry.name" title="Delete — you can undo it" @click.stop="deleteSaved(entry.id)">
                       <Trash2 class="h-3.5 w-3.5" />
                     </button>
                   </span>

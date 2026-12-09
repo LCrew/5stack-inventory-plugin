@@ -19,7 +19,7 @@
 // whatever you're pointing at, big, with the rarity bleeding into the backdrop.
 // Browsing becomes inspecting, and the page announces itself as a different
 // kind of surface without borrowing a single new colour or typeface to do it.
-import { computed, inject, nextTick, ref, shallowRef, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { makeRail, railTransition } from "../pill";
 import { Check, ChevronRight, Loader2, Search, X } from "lucide-vue-next";
 import {
@@ -201,12 +201,16 @@ const rows = shallowRef<Skin[]>([]);
 const total = ref(0);
 const loading = ref(false);
 const loadingMore = ref(false);
+/** The last load failed: the grid says so and offers another go, rather than
+ *  reading as an empty catalog. For a load-more it also stops the sentinel
+ *  from asking again on every scroll. */
+const loadError = ref<"first" | "more" | null>(null);
 /** Every response is checked against this, so a slow fetch for a section you
  *  have since navigated away from can't append its rows to another one's list. */
 let token = 0;
 
 const ATTACH_PAGE = 120;
-const attachDone = computed(() => rows.value.length >= total.value);
+const attachDone = computed(() => rows.value.length >= total.value || loadError.value === "more");
 
 // ---- facets ------------------------------------------------------------------
 // Two sources, one shape. The attachment catalogs are faceted by the SERVER
@@ -460,6 +464,7 @@ const tiles = computed<Tile[]>(() => {
 async function load(offset = 0) {
   const sec = section.value;
   const mine = ++token;
+  loadError.value = null;
   if (offset === 0) {
     loading.value = true;
     rows.value = [];
@@ -519,12 +524,16 @@ async function load(offset = 0) {
     sheetGroups.value = res.groups ?? [];
     sheetTints.value = res.tints ?? [];
   } catch {
-    // A catalog that fails to load leaves an empty grid and its own message —
-    // this screen is a browser, and a toast over a blank page says less than
-    // the blank page does.
+    // A catalog that fails to load says so in the grid, with a retry — this
+    // screen is a browser, and a toast over a blank page says less than the
+    // page itself does. A failed load-MORE keeps every row already shown:
+    // emptying them threw a reader on page three back to an empty grid.
     if (mine === token) {
-      rows.value = [];
-      total.value = 0;
+      if (offset === 0) {
+        rows.value = [];
+        total.value = 0;
+      }
+      loadError.value = offset === 0 ? "first" : "more";
     }
   } finally {
     if (mine === token) {
@@ -547,16 +556,26 @@ watch([sectionKey, model, collectionKey], () => {
   facet.value = {};
   scroller.value?.scrollTo({ top: 0 });
   void load();
+  // Resetting the filters above re-arms the debounced fetch below, which
+  // would ask for the same first page a second time.
+  skipFilterFetch = true;
 });
 // Only the server-faceted catalogs re-fetch. The rest hold their whole list, so
 // search and facets are a local filter and re-fetching would be a round trip to
 // arrive at the same rows.
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
+/** Set when a section change has just loaded and reset the filters itself. */
+let skipFilterFetch = false;
 watch([q, group, facet, sort, dir], () => {
+  if (skipFilterFetch) {
+    skipFilterFetch = false;
+    return;
+  }
   if (section.value.kind !== "attach") return;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => void load(), 220);
 }, { deep: true });
+onBeforeUnmount(() => clearTimeout(searchTimer));
 void load();
 
 function openSection(key: string) {
@@ -980,7 +999,11 @@ const count = computed(() =>
               </button>
             </div>
 
-            <div v-if="!tiles.length" class="py-16 text-center text-f13 text-muted-foreground">
+            <div v-if="!tiles.length && loadError === 'first'" class="flex flex-col items-center gap-3 py-16 text-center text-f13 text-muted-foreground">
+              Couldn't load this list.
+              <button type="button" class="rounded-md border border-border px-4 py-2 text-f12 text-foreground hover:bg-white/5" @click="load()">Try again</button>
+            </div>
+            <div v-else-if="!tiles.length" class="py-16 text-center text-f13 text-muted-foreground">
               <template v-if="q">No {{ section.label.toLowerCase() }} match “{{ q }}”.</template>
               <template v-else>Nothing here yet.</template>
             </div>
@@ -994,6 +1017,10 @@ const count = computed(() =>
               root-margin="1200px"
               @hit="loadMore"
             />
+            <div v-if="loadError === 'more'" class="flex items-center justify-center gap-3 py-4 text-f12 text-muted-foreground">
+              Couldn't load more.
+              <button type="button" class="rounded-md border border-border px-3 py-1.5 text-foreground hover:bg-white/5" @click="load(rows.length)">Try again</button>
+            </div>
             <div v-if="loadingMore" class="flex items-center justify-center gap-2 py-4 text-f10 uppercase tracking-cs1 text-muted-foreground">
               <Loader2 class="h-3.5 w-3.5 animate-spin" /> Loading more…
             </div>

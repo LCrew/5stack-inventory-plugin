@@ -40,7 +40,7 @@ const emit = defineEmits<{ (e: "undo"): void; (e: "dismiss"): void }>();
         Undo
       </button>
       <button
-        class="flex-none text-muted-foreground transition-colors hover:text-foreground"
+        class="-my-1 -mr-2 flex-none rounded-sm px-2.5 py-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         :title="dismissTitle ?? 'Dismiss'"
         :aria-label="dismissTitle ?? 'Dismiss'"
         @click="emit('dismiss')"
