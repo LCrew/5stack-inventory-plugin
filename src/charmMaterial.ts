@@ -576,11 +576,14 @@ export function tuneCharmShading(
     // the flag would otherwise be indistinguishable from an untuned material.
     owned.userData.charmSeedDriven = seedDriven;
     if (v.metalness !== undefined) owned.metalness = v.metalness;
-    // Roughness rides the uniform whole — `roughness` stays 1 — because the
-    // game's adjust is `((r - 0.5) * contrast + 0.5) * brightness` and neither
-    // knob is a plain multiplier three can carry. One uniform, so every tuned
-    // charm still shares one program.
-    owned.roughness = 1;
+    // The adjust rides a uniform because the game's is
+    // `((r - 0.5) * contrast + 0.5) * brightness` and neither knob is a plain
+    // multiplier three can carry. One uniform, so every tuned charm still
+    // shares one program. It applies to roughnessFactor AFTER the map, i.e. to
+    // `roughness * map.g`, so the material's own `roughness` stays as authored:
+    // this used to force it to 1, which a GLB with a map authors anyway but a
+    // DRESSED blank (dressCharm) without a roughness map does not — it carries
+    // its 0.6 in that constant, and every one of those went dead matte.
     owned.userData.roughAdjust = new THREE.Vector2(v.roughContrast, v.roughBright);
     owned.userData.colorAdjust = new THREE.Vector4(v.hueRad, v.sat, v.contrast, v.bright);
     // The sampler is declared and BOUND on every tuned charm, masked or not —
