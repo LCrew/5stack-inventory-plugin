@@ -4641,17 +4641,32 @@ async function warmFirstPerson(
   if (live()) {
     const textures = new Set<import("three").Texture>();
     if (normal) textures.add(normal);
+    // Not the glove's own maps when a finish goes over them: paintGloveOnto
+    // replaces every one of them with the finish's composite, so they would
+    // be uploaded for nothing.
+    const skip = spec.armsPaint?.material ? /^glove_/i : null;
     for (const g of parses) {
       g?.scene.traverse((o) => {
         const mats = (o as import("three").Mesh).material;
         for (const m of Array.isArray(mats) ? mats : mats ? [mats] : []) {
+          if (skip?.test(m.name ?? "") && !/firstperson_sleeves/i.test(o.name ?? "")) continue;
           for (const v of Object.values(m as unknown as Record<string, unknown>)) {
             if ((v as import("three").Texture | null)?.isTexture) textures.add(v as import("three").Texture);
           }
         }
       });
     }
-    await uploadAcrossFrames(renderer, textures);
+    // Nothing over 2048 a side: uploadAcrossFrames yields only between
+    // textures, and one 4096² map (a finish's normal map, as first person
+    // reads it) is a single 63-80 ms upload in WebKit, plus as long again in
+    // its GPU process (2026-12-10) — a stall in an item view that may be
+    // being turned. It stays decoded in its cache, and the first-person
+    // mount uploads it behind the frame the switch holds.
+    const small = [...textures].filter((t) => {
+      const img = t.image as { width?: number; height?: number } | null;
+      return Math.max(img?.width ?? 0, img?.height ?? 0) <= 2048;
+    });
+    await uploadAcrossFrames(renderer, small);
   }
   return glove?.release ?? null;
 }
