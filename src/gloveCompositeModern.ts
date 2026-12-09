@@ -78,6 +78,16 @@ import { prefetchedUrl } from "./prefetchStore";
 
 type Three = typeof ThreeNS;
 
+/**
+ * A glove composite's resolution ceiling on this device, for both generations
+ * (gloveComposite imports it from here). Three targets at 2048 with mips are
+ * ~67 MB; a phone (coarse pointer) composites at 1024, a quarter of that, the
+ * same cap paintComposite puts on weapon composites — at a phone's screen size
+ * the difference does not show, and the tab-kill does.
+ */
+export const GLOVE_COMPOSITE_MAX =
+  typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches ? 1024 : 2048;
+
 const LAYERS = [1, 2, 3, 4] as const;
 
 /** The per-layer texture families, each collapsed to one RT by a resolve pass. */
@@ -944,8 +954,9 @@ export interface GloveModernComposite {
   rm: ThreeNS.Texture;
   normal: ThreeNS.Texture;
   /** The eight resolve targets, for tools/shadertest's flat-map view — the
-   *  boundary between "the composite maths is wrong" and "its inputs were". */
-  debug: Record<string, ThreeNS.Texture>;
+   *  boundary between "the composite maths is wrong" and "its inputs were".
+   *  Only with `keepDebug`; otherwise freed once the shading passes ran. */
+  debug?: Record<string, ThreeNS.Texture>;
   /** A texture this finish NAMES failed to load — see GloveComposite. A missing
    *  g_tTintId is exactly this: the glove still composites, as its bare
    *  untinted gradient. */
@@ -1008,10 +1019,12 @@ async function compositeGloveModernNow(
   THREE: Three,
   renderer: ThreeNS.WebGLRenderer,
   def: GloveModernDef,
-  /** `seed` is the item's pattern. Absent, the finish's authored placement. */
-  opts: { wear: number; size?: number; seed?: number | null },
+  /** `seed` is the item's pattern. Absent, the finish's authored placement.
+   *  `keepDebug` keeps the resolve targets for the shader rig — see debug. */
+  opts: { wear: number; size?: number; seed?: number | null; keepDebug?: boolean },
 ): Promise<GloveModernComposite | null> {
-  const size = opts.size ?? 2048;
+  // Capped per device exactly as the older generation is — see GLOVE_COMPOSITE_MAX.
+  const size = Math.min(opts.size ?? GLOVE_COMPOSITE_MAX, GLOVE_COMPOSITE_MAX);
   const place = glovePlacement(def, opts.seed);
   const rad = (deg: number) => (deg * Math.PI) / 180;
 
@@ -1043,6 +1056,8 @@ async function compositeGloveModernNow(
       minFilter: THREE.LinearMipmapLinearFilter,
       magFilter: THREE.LinearFilter,
       generateMipmaps: true,
+      // Fullscreen passes, no depth test: see gloveComposite's makeRT.
+      depthBuffer: false,
     });
     // REPEAT, matching how the sources are addressed. A render target defaults
     // to ClampToEdge, which smears the u=0 edge across the whole negative-u
@@ -1178,13 +1193,19 @@ async function compositeGloveModernNow(
   renderer.setRenderTarget(prevTarget);
   quad.geometry.dispose();
   blank.dispose();
+  // The eight resolve targets fed the three passes above and are never read
+  // again: freed now rather than with the glove (eleven targets with depth
+  // buffers was ~420 MB at 2048). See gloveComposite for why this is safe.
+  const outTargets = targets.slice(FAMILIES.length);
+  if (!opts.keepDebug) targets.slice(0, FAMILIES.length).forEach((t) => t.dispose());
+  const kept = opts.keepDebug ? targets : outTargets;
 
   return {
     albedo: out[0],
     rm: out[1],
     normal: out[2],
-    debug: resolved,
+    debug: opts.keepDebug ? resolved : undefined,
     incomplete,
-    dispose: () => targets.forEach((t) => t.dispose()),
+    dispose: () => kept.forEach((t) => t.dispose()),
   };
 }

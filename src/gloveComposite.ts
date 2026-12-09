@@ -77,7 +77,7 @@ import { paintFetch, paintTextureUrl, texXform } from "./paintComposite";
 import { inputBudget, TextureLru } from "./textureBudget";
 import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
 import { prefetchedUrl } from "./prefetchStore";
-import { gloveRolled, gloveRolls, passMaterial, type GloveRoll } from "./gloveCompositeModern";
+import { GLOVE_COMPOSITE_MAX, gloveRolled, gloveRolls, passMaterial, type GloveRoll } from "./gloveCompositeModern";
 
 type Three = typeof ThreeNS;
 
@@ -702,8 +702,9 @@ export interface GloveComposite {
   normal: ThreeNS.Texture;
   /** The four resolve targets, for tools/shadertest's flat-map view. Looking at
    *  these is how you tell "the composite maths is wrong" from "its inputs
-   *  were" — they are the boundary between the two. */
-  debug: { detail: ThreeNS.Texture; grunge: ThreeNS.Texture; detailNormal: ThreeNS.Texture; damageNormal: ThreeNS.Texture };
+   *  were" — they are the boundary between the two. Only with `keepDebug`:
+   *  otherwise they are freed as soon as the shading passes have read them. */
+  debug?: { detail: ThreeNS.Texture; grunge: ThreeNS.Texture; detailNormal: ThreeNS.Texture; damageNormal: ThreeNS.Texture };
   /** A texture this finish NAMES failed to load, so this is not the real glove
    *  — the same flag a weapon composite carries, and what stops a card bake
    *  storing it. */
@@ -767,9 +768,11 @@ async function compositeGloveNow(
   THREE: Three,
   renderer: ThreeNS.WebGLRenderer,
   def: GlovePaintDef,
-  opts: { wear: number; size?: number; seed?: number | null },
+  /** `keepDebug`: keep the resolve targets alive and hand them back (the
+   *  shader rig's flat-map view). Nothing else reads them. */
+  opts: { wear: number; size?: number; seed?: number | null; keepDebug?: boolean },
 ): Promise<GloveComposite | null> {
-  const size = opts.size ?? 2048;
+  const size = Math.min(opts.size ?? GLOVE_COMPOSITE_MAX, GLOVE_COMPOSITE_MAX);
   const need = (n: string) => def.tex[n];
   if (!need("g_tLayerMask") || !need("g_tSurface")) return null;
 
@@ -803,6 +806,9 @@ async function compositeGloveNow(
       minFilter: THREE.LinearMipmapLinearFilter,
       magFilter: THREE.LinearFilter,
       generateMipmaps: true,
+      // Fullscreen passes with depth test off: a depth buffer here was 16 MB
+      // per 2048 target of nothing, seven times over.
+      depthBuffer: false,
     });
     // REPEAT, matching how the source textures are addressed. A render target
     // defaults to ClampToEdge, which smeared the u=0 edge across the whole hand
@@ -956,14 +962,22 @@ async function compositeGloveNow(
 
   renderer.setRenderTarget(prevTarget);
   quad.geometry.dispose();
+  // The four resolve targets are INPUTS to the three passes above and nothing
+  // samples them again — yet they used to live as long as the glove did, which
+  // with depth buffers made a worn glove ~270 MB of GPU memory where its three
+  // outputs need ~67. GL defers the delete until the queued draws that read
+  // them are done, so freeing them here is safe.
+  const resolveTargets = targets.slice(0, 4);
+  const kept = opts.keepDebug ? targets : targets.slice(4);
+  if (!opts.keepDebug) resolveTargets.forEach((t) => t.dispose());
   return {
     albedo,
     rm,
     normal,
-    debug: { detail, grunge, detailNormal, damageNormal },
+    debug: opts.keepDebug ? { detail, grunge, detailNormal, damageNormal } : undefined,
     incomplete,
     dispose: () => {
-      targets.forEach((t) => t.dispose());
+      kept.forEach((t) => t.dispose());
       blank.dispose();
     },
   };
