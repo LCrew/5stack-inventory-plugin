@@ -118,8 +118,11 @@ export const FLAGS: DevFlag[] = [
   },
   {
     name: "bloom",
-    label: "Bloom",
-    hint: "A soft glow on the brightest parts of a skin. Applies to the 3D viewer; item cards are always rendered without it.",
+    label: "Glow",
+    // ONE PLAIN LINE for every hint a user sees (usability audit, 2026-12-10):
+    // the settings panel is read by someone choosing how a skin looks, not by
+    // someone tuning the renderer. The why lives in these comments.
+    hint: "A soft glow on the brightest parts of a skin.",
     dflt: true,
     // Live: the viewer builds and frees the composer on the switch. Stated as
     // `false` rather than left out, because ABSENT MEANS "needs a remount" — the
@@ -132,8 +135,11 @@ export const FLAGS: DevFlag[] = [
   },
   {
     name: "cs2grade",
-    label: "Game colour grading",
-    hint: "CS2's own tone curve and colour grading for each scene, read from the game's files: the darks the game keeps and its softer highlights. Off: a neutral curve. Item cards are always rendered without it.",
+    label: "Game colours",
+    // CS2's own tone curve and colour grading for each scene, read from the
+    // game's files: the darks the game keeps and its softer highlights. Off is
+    // a neutral curve. Item cards are always rendered without it.
+    hint: "Colour each scene the way the game does. Off: plain, neutral colours.",
     dflt: true,
     // Live, like Bloom: the viewer reads it every frame through its composer.
     remount: false,
@@ -142,8 +148,12 @@ export const FLAGS: DevFlag[] = [
   },
   {
     name: "directgl",
-    label: "Draw straight to screen",
-    hint: "Show the 3D view's own canvas instead of copying every frame into the page. On by default in Safari, where that copy is slow (12-20fps against a steady 60 on an M3 Pro); off elsewhere, where it costs nothing. Reopen the item after switching it.",
+    label: "Faster 3D in Safari",
+    // What it does: show the 3D view's own canvas instead of copying every
+    // frame into the page. On by default in Safari, where that copy is slow
+    // (12-20fps against a steady 60 on an M3 Pro); off elsewhere, where the
+    // copy costs nothing. The label says what a user gets from it.
+    hint: "Draws the 3D view straight to the screen. On by default in Safari.",
     // Safari, and every browser on an iPhone (all of them are WebKit, and all
     // of them say Apple here). Chrome and Firefox keep the copy.
     dflt: typeof navigator !== "undefined" && navigator.vendor === "Apple Computer, Inc.",
@@ -155,12 +165,15 @@ export const FLAGS: DevFlag[] = [
     label: "Motion",
     hint: "Play a model's own inspect animation in the 3D viewer instead of turning it on a turntable — where it has one, which measurement says is nowhere in the weapon tree: every weapon's inspect clip is a single static keyframe. Item cards are always rendered from the still pose.",
     dflt: true,
+    // DEVELOPER TOOLS since 2026-12-10: on a weapon it does nothing (its own
+    // hint says so), and a switch that does nothing is the first thing a
+    // non-technical user stops trusting the panel over.
     // Live: the clip drives the camera and the light rig, never the mesh, so the
     // viewer makes and unmakes a mixer instead of being rebuilt. Explicit for the
     // same reason as bloom above — absent reads as "needs a remount".
     remount: false,
     group: "3D viewer",
-    audience: "user",
+    audience: "developer",
   },
   {
     name: "notwist",
@@ -189,7 +202,9 @@ export const FLAGS: DevFlag[] = [
   {
     name: "fpvsound",
     label: "Weapon sounds",
-    hint: "Play the weapon's own sounds in first person — the shot, the mag out and in, the bolt — at the moments the game's animation asks for them.",
+    // The weapon's own sounds in first person — the shot, the mag out and in,
+    // the bolt — at the moments the game's animation asks for them.
+    hint: "Shots, reloads and the bolt, in first person.",
     dflt: true,
     // Live: the flag is read at the moment a cue fires, nothing is built on it.
     remount: false,
@@ -282,6 +297,13 @@ export interface DevNumber {
   requires?: string;
   /** See DevFlag.audience. */
   audience?: "user" | "developer";
+  /**
+   * A USER setting that Developer tools also draw as a dial. Bloom strength is
+   * the one: the Settings panel's Glow (Off / Subtle / Strong) writes it, so it
+   * is the user's — counted and reset with their settings — and the dial is
+   * still there for whoever is tuning the glow by hand.
+   */
+  tools?: boolean;
 }
 
 export const NUMBERS: DevNumber[] = [
@@ -294,21 +316,21 @@ export const NUMBERS: DevNumber[] = [
     label: "Bloom strength",
     hint: "How much the glow adds. Tiny is the whole trick: csgoskins use 1.2, which at our exposure turns a bright slide solid white.",
     dflt: 0.05, min: 0, max: 0.5, step: 0.01,
-    group: "3D viewer", requires: "bloom", audience: "user",
+    group: "3D viewer", requires: "bloom", audience: "user", tools: true,
   },
   {
     name: "bloomradius",
     label: "Bloom radius",
     hint: "How far the glow spreads.",
     dflt: 0.3, min: 0, max: 1.5, step: 0.05,
-    group: "3D viewer", requires: "bloom", audience: "user",
+    group: "3D viewer", requires: "bloom", audience: "developer",
   },
   {
     name: "bloomthreshold",
     label: "Bloom threshold",
     hint: "How bright a pixel must be to glow, in LINEAR light. Low (~0.2) blooms almost everything a little, which is what reads as the material being luminous; ~1.0 means 'brighter than white' and picks out only specular hits.",
     dflt: 0.18, min: 0, max: 1.5, step: 0.02,
-    group: "3D viewer", requires: "bloom", audience: "user",
+    group: "3D viewer", requires: "bloom", audience: "developer",
   },
   // The level of the first-person sounds. ONE DIAL, TWO HANDLES: this knob and
   // the slider beside the fire button in the viewer bar read and write the same
@@ -320,8 +342,8 @@ export const NUMBERS: DevNumber[] = [
   // anyone reach for the system volume; the slider is right there for louder.
   {
     name: "fpvvolume",
-    label: "Weapon volume",
-    hint: "How loud the first-person sounds play — the shot, the mag, the bolt. The speaker slider in the viewer's own control bar is this same setting.",
+    label: "Volume",
+    hint: "Same as the volume slider in first person.",
     dflt: 0.2, min: 0, max: 1, step: 0.05,
     group: "3D viewer", requires: "fpvsound", audience: "user",
   },
@@ -411,9 +433,14 @@ export const NUMBERS: DevNumber[] = [
   },
   {
     name: "idlespin",
-    label: "Idle spin delay",
-    hint: "How long the item sits still before the turntable starts. Any drag restarts the wait. Zero spins immediately, as it always used to; the whole point of a wait is that the first look at a skin is a still one.",
-    dflt: 6, min: 0, max: 30, step: 1,
+    label: "Auto-rotate",
+    // How long the item sits still before the turntable starts; any drag
+    // restarts the wait. Zero spins immediately, as it always used to — the
+    // point of a wait is that the first look at a skin is a still one.
+    // NEGATIVE IS NEVER (2026-12-10): the settings panel offers Never / 3 s /
+    // 6 s / 10 s, and "never" is -1 (viewer3d.ts syncIdleSpin).
+    hint: "Turn the item slowly once it has been still for a while.",
+    dflt: 6, min: -1, max: 30, step: 1,
     group: "3D viewer", audience: "user",
   },
   // CS2's weapon rain (src/weaponWeather.ts), on presets that rain. Developer
@@ -556,7 +583,13 @@ export const CHOICES: DevChoice[] = [
   {
     name: "env",
     label: "Lighting",
-    hint: "Which rig the viewer lights an item under: CS2's own lighting, or a scenery with its light (the Scenery button over the viewer picks those too). Item CARDS are baked under the server's rig (Studio unless it names another), whatever this says — a card is cached against its render key, so a preset baked into one could never be told apart from a bug.",
+    // Which rig the viewer lights an item under: CS2's own lighting, or a
+    // scenery with its light (the Scenery button over the viewer picks the 3D
+    // ones). Item CARDS are baked under the server's rig (Studio unless it
+    // names another), whatever this says — a card is cached against its
+    // render key, so a preset baked into one could never be told apart from a
+    // bug.
+    hint: "Where the item is shown, and the light it is shown in.",
     dflt: DEFAULT_ENVIRONMENT,
     // CS2 lighting and the sceneries: a stored studio rig from an older build
     // falls back to the default (choiceValue validates against these).
@@ -635,33 +668,94 @@ export function setChoice(name: string, v: string): void {
 export const userChoices = (): DevChoice[] => CHOICES.filter((c) => c.audience === "user");
 export const devChoices = (): DevChoice[] => CHOICES.filter((c) => c.audience !== "user");
 
-/** Back to defaults, and forget every stored answer. */
-export function resetFlags(): void {
-  for (const n of NUMBERS) {
+/**
+ * WHO A SETTING IS FOR, as the panel splits them: "user" is the Settings
+ * panel itself, everything else is Developer tools. Absent means developer —
+ * the safe way round, as with DevFlag.audience.
+ */
+export type Audience = "user" | "developer";
+const audienceOf = (x: { audience?: Audience }): Audience => (x.audience === "user" ? "user" : "developer");
+
+/**
+ * THE LIGHTING PICK IS NOT A SETTING HERE. It is the scenery — chosen from
+ * the Scenery deck as much as from this panel — and a Reset that threw the
+ * user's chosen scene away along with a stray switch was the complaint
+ * (usability audit, 2026-12-10). It is not counted on the badge either: a
+ * picked scene is a choice, not something left on by accident.
+ */
+const NOT_COUNTED = new Set(["env"]);
+
+/**
+ * Back to defaults, for one audience — forget their stored answers.
+ *
+ * Was one `resetFlags()` that cleared EVERYTHING: the lighting, the volume,
+ * every diagnostic, with no confirmation. Now the Settings panel's Reset
+ * clears the user's settings and the developer section's Reset clears its
+ * own, and neither touches the lighting.
+ */
+export function resetSettings(audience: Audience): void {
+  const drop = (name: string) => {
     try {
-      localStorage.removeItem(key(n.name));
+      localStorage.removeItem(key(name));
     } catch {
       /* ignore */
     }
-  }
+  };
+  for (const n of NUMBERS) if (audienceOf(n) === audience) drop(n.name);
   numbersVersion.value++;
-  for (const f of FLAGS) {
-    try {
-      localStorage.removeItem(key(f.name));
-    } catch {
-      /* ignore */
-    }
-  }
+  for (const f of FLAGS) if (audienceOf(f) === audience) drop(f.name);
   flagsVersion.value++;
-  for (const c of CHOICES) {
-    try {
-      localStorage.removeItem(key(c.name));
-    } catch {
-      /* ignore */
-    }
-  }
+  for (const c of CHOICES) if (audienceOf(c) === audience && !NOT_COUNTED.has(c.name)) drop(c.name);
   choicesVersion.value++;
 }
+
+/**
+ * How many settings are off their default — flags, numbers and choices, the
+ * lighting excepted (NOT_COUNTED). What the badge on the cog shows.
+ *
+ * It counted switches only, so a volume turned up, a slower turntable or a
+ * forced weather were all "0 changed" (usability audit, 2026-12-10). A number
+ * compares by value, not by being stored: the volume slider writes the
+ * default back as a stored value and that is not a change.
+ */
+export function changedSettings(audience?: Audience): number {
+  const mine = (x: { audience?: Audience }) => !audience || audienceOf(x) === audience;
+  let n = 0;
+  for (const f of FLAGS) if (mine(f) && flagValue(f.name) !== f.dflt) n++;
+  for (const x of NUMBERS) if (mine(x) && Math.abs(numberValue(x.name) - x.dflt) > 1e-9) n++;
+  for (const c of CHOICES) if (mine(c) && !NOT_COUNTED.has(c.name) && choiceValue(c.name) !== c.dflt) n++;
+  return n;
+}
+
+/** Forget a stored number: it reads its default again. */
+export function clearNumber(name: string): void {
+  try {
+    localStorage.removeItem(key(name));
+  } catch {
+    /* ignore */
+  }
+  numbersVersion.value++;
+}
+
+/**
+ * DEVELOPER TOOLS ARE OPT-IN: `?dev=1` once, and the browser remembers it;
+ * `?dev=0` forgets it. (Or the app says the user is an admin — the panel's
+ * `admin` prop.) The diagnostics and the dials make a correct render look
+ * broken on purpose, and the owner's own audit found them mixed in with the
+ * settings a non-technical user is meant to touch.
+ */
+const DEV_TOOLS_KEY = "cs2inv.devTools";
+function readDevToolsOptIn(): boolean {
+  try {
+    const q = new URLSearchParams(location.search).get("dev");
+    if (q === "1") localStorage.setItem(DEV_TOOLS_KEY, "1");
+    else if (q === "0") localStorage.removeItem(DEV_TOOLS_KEY);
+    return localStorage.getItem(DEV_TOOLS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+export const devToolsOptIn = ref(readDevToolsOptIn());
 
 /** Bumped on every numeric write, so a slider re-renders and the viewer re-reads. */
 export const numbersVersion = ref(0);
@@ -704,7 +798,8 @@ export const userNumbers = (): DevNumber[] => NUMBERS.filter((n) => n.audience =
 export const devFlags = (): DevFlag[] => FLAGS.filter((f) => f.audience !== "user");
 export const devNumbers = (): DevNumber[] => NUMBERS.filter((n) => n.audience !== "user");
 
-/** Flags currently differing from their default — what the HUD badge counts. */
+/** Flags currently differing from their default. The admin console's count;
+ *  the settings badge counts more than switches (changedSettings). */
 export const activeFlags = (): DevFlag[] => FLAGS.filter((f) => flagValue(f.name) !== f.dflt);
 
 /**

@@ -125,6 +125,54 @@
     box-shadow: 0 0 4px rgba(255, 255, 255, 0.7);
     cursor: ew-resize;
   }
+
+  /* A setting's slider (the settings panel): a plain amber fill up to the
+     value on a quiet track. The settings borrowed `.wear-range`, and the wear
+     scale's green-to-red says "good to bad" about a volume or a glow, which is
+     not a thing a volume can be (usability audit, 2026-12-10). The fill is
+     `--fill`, a percentage the panel sets inline. The input is taller than
+     its track — the track is a background band through the middle — so a
+     finger has a 28px strip to land on. */
+  [data-cs2-inventory] .setting-range {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 28px;
+    outline: none;
+    background:
+      linear-gradient(90deg, hsl(var(--tac-amber, 33 94% 58%)) 0 var(--fill, 0%), rgba(255, 255, 255, 0.16) var(--fill, 0%) 100%)
+      center / 100% 6px no-repeat;
+    border-radius: 9999px;
+    cursor: pointer;
+  }
+  [data-cs2-inventory] .setting-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    height: 18px;
+    width: 18px;
+    border-radius: 9999px;
+    background: #fff;
+    box-shadow: 0 0 0 3px hsl(var(--tac-amber, 33 94% 58%) / 0.35), 0 1px 3px rgba(0, 0, 0, 0.5);
+  }
+  [data-cs2-inventory] .setting-range::-moz-range-thumb {
+    height: 18px;
+    width: 18px;
+    border: none;
+    border-radius: 9999px;
+    background: #fff;
+    box-shadow: 0 0 0 3px hsl(var(--tac-amber, 33 94% 58%) / 0.35), 0 1px 3px rgba(0, 0, 0, 0.5);
+  }
+  [data-cs2-inventory] .setting-range:focus-visible::-webkit-slider-thumb {
+    box-shadow: 0 0 0 4px hsl(var(--tac-amber, 33 94% 58%) / 0.6);
+  }
+  /* A finger gets 40px of strip and a bigger thumb. */
+  @media (pointer: coarse) {
+    [data-cs2-inventory] .setting-range {
+      height: 40px;
+    }
+    [data-cs2-inventory] .setting-range::-webkit-slider-thumb {
+      height: 24px;
+      width: 24px;
+    }
+  }
 }
 
 

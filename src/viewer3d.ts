@@ -16721,6 +16721,8 @@ async function buildViewer(
     // Read per call rather than captured at mount, so changing the setting takes
     // effect on the viewer already open.
     const wait = debugNumber("idlespin", 6) * 1000;
+    // Negative is NEVER: the settings panel's Auto-rotate offers it (-1).
+    if (wait < 0) return;
     if (wait <= 0) {
       controls.autoRotate = true;
       return;
@@ -17474,6 +17476,7 @@ async function buildViewer(
   let flagsAt = flagsVersion.value;
   let choicesAt = choicesVersion.value;
   let numbersAt = -1;
+  let spinAt: number | undefined;
   const syncLiveSettings = () => {
     if (
       flagsVersion.value === flagsAt &&
@@ -17505,6 +17508,11 @@ async function buildViewer(
     // themselves every frame inside drawFrame instead, which predates the gate
     // and is left alone — they are only read when bloom is actually on.
     applyFpvTuning();
+    // A changed Auto-rotate takes effect now, not at the next drag (Never
+    // stops a turntable already turning).
+    const spin = debugNumber("idlespin", 6);
+    if (spinAt !== undefined && spin !== spinAt) syncIdleSpin();
+    spinAt = spin;
     flagsAt = flagsVersion.value;
     choicesAt = choicesVersion.value;
     numbersAt = numbersVersion.value;
