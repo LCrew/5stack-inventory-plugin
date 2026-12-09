@@ -708,11 +708,22 @@ const INV_CHIP_OFF = "border-border/60 text-muted-foreground";
                  too. Still drawn when it is the ACTIVE filter, and still clickable
                  then, or turning a filter on could strand you with no way to turn
                  it back off. -->
+            <!-- EACH TILE SAYS WHAT IT IS. A silhouette and a count was all a
+                 tile had (the name was a native tooltip a second's hover away),
+                 and an MP9 and an MAC-10, or the five rifles, are told apart by
+                 the name, not the outline (usability audit, 2026-12-10). The name
+                 rides under the picture, the count beside it, and the app's own
+                 tooltip says it in full on hover. -->
             <div class="grid grid-cols-2 gap-1.5">
-              <button
+              <Tooltip
                 v-for="it in grp.items"
                 :key="it.model"
-                class="group relative grid aspect-square place-items-center overflow-hidden rounded-md border transition-[color,background-color,border-color,opacity] duration-200"
+                :text="it.count ? `${it.name} · ${it.count}` : `${it.name} — none match the current filters`"
+                side="right"
+                :delay="250"
+              >
+              <button
+                class="group relative flex flex-col overflow-hidden rounded-md border transition-[color,background-color,border-color,opacity] duration-200"
                 :class="[
                   invModels.includes(it.model)
                     ? 'border-[color:var(--acc)] bg-secondary/70'
@@ -723,23 +734,29 @@ const INV_CHIP_OFF = "border-border/60 text-muted-foreground";
                 ]"
                 :disabled="!it.count && !invModels.includes(it.model)"
                 :style="selRing(invModels.includes(it.model))"
-                :title="it.count ? `${it.name} · ${it.count}` : `${it.name} — none match the current filters`"
+                :aria-label="it.count ? `${it.name}, ${it.count}` : `${it.name}, none match the current filters`"
                 @click="toggleModel(it.model)"
               >
-                <img
-                  v-if="it.image"
-                  :src="it.image"
-                  alt=""
-                  :class="cn(
-                    'relative z-[2] max-h-full max-w-full object-contain p-1 transition-opacity',
-                    !invModels.includes(it.model) && 'opacity-60 group-hover:opacity-90',
-                  )"
-                />
-                <span v-else class="relative z-[2] px-0.5 text-center text-f8 uppercase leading-tight text-muted-foreground/60">
-                  {{ it.name }}
+                <span class="grid w-full place-items-center" style="aspect-ratio: 4 / 3">
+                  <img
+                    v-if="it.image"
+                    :src="it.image"
+                    alt=""
+                    :class="cn(
+                      'relative z-[2] max-h-full max-w-full object-contain p-1 transition-opacity',
+                      !invModels.includes(it.model) && 'opacity-60 group-hover:opacity-90',
+                    )"
+                  />
                 </span>
-                <span class="absolute bottom-0.5 right-1 z-[3] font-mono text-f8 text-muted-foreground">{{ it.count }}</span>
+                <span class="relative z-[3] flex w-full items-baseline gap-1 px-1 pb-0.5">
+                  <span
+                    class="min-w-0 flex-1 truncate text-left text-f9 leading-tight"
+                    :class="invModels.includes(it.model) ? 'text-foreground' : 'text-muted-foreground'"
+                  >{{ it.name }}</span>
+                  <span class="flex-none font-mono text-f8 text-muted-foreground">{{ it.count }}</span>
+                </span>
               </button>
+              </Tooltip>
             </div>
           </section>
 
