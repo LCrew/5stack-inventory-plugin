@@ -71,13 +71,24 @@ export class TextureLru {
     this.drop(key, false);
     const e: Entry = { promise, bytes: 0, use: this.use };
     this.entries.set(key, e);
-    void promise.then((t) => {
+    const settle = (t: Texture | null) => {
       // Dropped (or replaced) while it loaded: whoever asked still gets the
       // texture, and it is theirs alone — nothing here will dispose it.
       if (this.entries.get(key) !== e) return;
+      // A FAILED LOAD IS NOT KEPT. It used to stay as a resolved null, and
+      // with no bytes it was also the one thing `trim` never evicts (it reads
+      // a zero as "still loading") — so a texture that failed once, on a blip
+      // or mid-extraction, failed for the rest of the session, and every
+      // composite after drew its fallback. Whoever is already waiting gets the
+      // null; the next ask fetches again.
+      if (!t) {
+        this.drop(key, false);
+        return;
+      }
       e.bytes = textureBytes(t);
       this.total += e.bytes;
-    });
+    };
+    void promise.then(settle, () => settle(null));
   }
 
   /** Forget an entry without freeing its texture's GPU copy. */
@@ -132,7 +143,7 @@ export class TextureLru {
     if (!e) return;
     this.entries.delete(key);
     this.total -= e.bytes;
-    if (dispose) void e.promise.then((t) => t?.dispose());
+    if (dispose) void e.promise.then((t) => t?.dispose(), () => {});
   }
 }
 
