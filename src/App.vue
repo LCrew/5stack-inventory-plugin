@@ -8625,6 +8625,14 @@ watch([craft, overlayOpen], ([c, l]) => focusViewer.current()?.setSuspended(!!c 
 watch(focusPanelW, (w) => focusViewer.current()?.setFrameInset(w));
 watch(craftPanelW, (w) => modalViewer.current()?.setFrameInset(w));
 const teardownViewer = focusViewer.teardown;
+// The equipped instance behind the focused slot. Own loadout only: viewer mode
+// withholds the instance id (it is the owner's row handle), so nothing here can
+// resolve — see focusAttachments for where a visitor's stickers come from.
+// ABOVE focusLook: the remount watch below reads focusLook as it is created,
+// and a `const` read before its line throws (it blanked the app on load).
+const focusInstance = computed(() => {
+  return instanceById(focusRow.value?.item_instance_id) ?? null;
+});
 /**
  * The focused item's look as its render key, like the Spotlight's (spot3dLook):
  * a saved edit — a sticker, the wear, a name tag — remounts the model. The
@@ -8658,12 +8666,6 @@ watch([focusModelKey, focusPaint, focusLook], async ([key]) => {
     // switching slots needs the remount called explicitly.
     if (focus3d.value && wasOn) await mount3d();
   }
-});
-// The equipped instance behind the focused slot. Own loadout only: viewer mode
-// withholds the instance id (it is the owner's row handle), so nothing here can
-// resolve — see focusAttachments for where a visitor's stickers come from.
-const focusInstance = computed(() => {
-  return instanceById(focusRow.value?.item_instance_id) ?? null;
 });
 /**
  * Where the focused slot's attachments come from, whichever loadout it is.
