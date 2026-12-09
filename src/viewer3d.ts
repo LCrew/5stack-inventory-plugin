@@ -6982,6 +6982,21 @@ async function buildViewer(
   // Neither of them is `change`: that is what the turntable itself fires sixty
   // times a second, so hanging any of this off it would make the spin
   // perpetually defer itself and never run at all.
+  //
+  // DECLARED HERE, NOT WHERE THEY ARE USED. These listeners (and the pointer
+  // and cursor ones further down) go live the moment they are added, and the
+  // build still has thousands of lines and several awaits to go: the StatTrak
+  // module and the name plate, then first person's arms, each a network fetch.
+  // A `let` read before its line has run is a ReferenceError, not undefined,
+  // so a press during any of those waits threw inside OrbitControls' own
+  // pointer handler (holdIdleSpin reads the timer, syncIdleSpin the clip, the
+  // reticle the first-person camera) — every move over the canvas logged an
+  // error until the build finished. Hoisted, they simply read as "none yet".
+  let idleSpinTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The inspect clip, once the animator near the render loop has built it. */
+  let inspectAction: import("three").AnimationAction | null = null;
+  /** First person's eye — built in the first-person block near the end. */
+  let fpvCamera: import("three").PerspectiveCamera | null = null;
   controls.addEventListener("start", () => holdIdleSpin());
   controls.addEventListener("end", () => syncIdleSpin());
   /** Pan by a pointer delta in CSS pixels. */
@@ -14350,7 +14365,7 @@ async function buildViewer(
   // around the EYE at the origin, looking down -Z. So the camera is placed at
   // the origin and nothing has to be framed or solved.
   let arms: ArmsRig | null = null;
-  let fpvCamera: import("three").PerspectiveCamera | null = null;
+  // fpvCamera is declared with the orbit controls' listeners — see there.
   /** What carries the ARMS AND THE EYE in first person — never the weapon.
    *  See syncFpvSeat. */
   let fpvFrame: import("three").Object3D | null = null;
@@ -15600,7 +15615,7 @@ async function buildViewer(
   const INSPECT_LOOP_TOLERANCE = 0.15;
 
   let inspectMixer: import("three").AnimationMixer | null = null;
-  let inspectAction: import("three").AnimationAction | null = null;
+  // inspectAction is declared with the orbit controls' listeners — see there.
   let inspectBone: import("three").Object3D | null = null;
   let inspectPlaying = false;
   let inspectLastT = 0;
@@ -16692,7 +16707,7 @@ async function buildViewer(
     return !placeable && !opts?.still && !inspectAction && !reducedMotion.value;
   }
 
-  let idleSpinTimer: ReturnType<typeof setTimeout> | undefined;
+  // idleSpinTimer is declared with the orbit controls' listeners — see there.
 
   /**
    * Stop turning NOW, and do not arm the wait.
