@@ -2021,15 +2021,98 @@ export function weaponInputsAt(weapon: WeaponInputs | null | undefined, sizeCap:
   return weapon?.at2048 && sizeCap <= 2048 ? { ...weapon, ...weapon.at2048 } : weapon;
 }
 
+/**
+ * WHICH FINISH a def is, as a number — for the in-memory key below.
+ *
+ * The key used to name the finish only by what it SAMPLES (pattern sheet,
+ * overlay, style, CH ramp), never by what it does with them: palette,
+ * roughness, metalness, durability. Two finishes of one style sharing a sheet
+ * — or sharing none, as every solid colour does — on the same gun at the same
+ * wear and seed therefore had the same key, and the second one opened was
+ * handed the first one's composite. Identity rather than the material path
+ * because the def is all compositePaint is given, and loadPaintDef hands out
+ * one object per path for the session, so this is the path in all but name;
+ * a def built any other way (the shader rigs' overrides) is simply its own
+ * finish, which is what it is.
+ */
+const defIds = new WeakMap<PaintDef, number>();
+let nextDefId = 0;
+function defIdentity(def: PaintDef): number {
+  let id = defIds.get(def);
+  if (id === undefined) {
+    id = ++nextDefId;
+    defIds.set(def, id);
+  }
+  return id;
+}
+
+type CompositeOpts = Parameters<typeof compositePaintNow>[3];
+
+/** The in-memory LRU's key for this request — everything that changes the
+ *  pixels. compositePaint asks too, to find a render already in flight. */
+function compositeMemoryKey(def: PaintDef, opts: CompositeOpts): string {
+  const wear = Math.min(Math.max(opts.wear, 0), 1);
+  const seed = Math.max(0, Math.trunc(opts.seed));
+  const wkey = opts.weapon ? (opts.weapon.color ?? "w") : "";
+  const sizeCap = compositeSizeCap(def, opts.maxSize);
+  return `f${defIdentity(def)}|${def.pattern ?? "-"}|${def.overlay ?? "-"}|${def.style}|${wear.toFixed(4)}|${seed}|${wkey}|d${opts.debug ?? 0}|${def.caseHardening ? `ch${def.caseHardeningRamp ?? "-"}${def.chRampOffset}` : ""}|a${def.patternAddrH}_${def.patternAddrV}|c${sizeCap}`;
+}
+
+/** Renders under way, per renderer, by memory key — see compositePaint. */
+const inflight = new WeakMap<import("three").WebGLRenderer, Map<string, Promise<CompositeResult | null>>>();
+
 export async function compositePaint(...args: Parameters<typeof compositePaintNow>): Promise<CompositeResult | null> {
+  const [, renderer, def, opts] = args;
+  // ONE RENDER PER KEY AT A TIME. Two viewers opening the same skin (the item
+  // view and its own card bake, a prefetch and the open it was for) both
+  // missed the LRU, both rendered, and the second cache.set replaced the first
+  // entry — whose pair then had no owner: its release() decremented the
+  // newcomer's count, and its two render targets were never freed. A request
+  // that finds the same key already rendering now waits for it, and then takes
+  // a reference to what it filed. Test renders (reference, forcePort) bypass
+  // the LRU, so they bypass this too.
+  const shareable = !opts.reference && !opts.forcePort;
+  const key = shareable ? compositeMemoryKey(def, opts) : null;
+  if (key) {
+    const pending = inflight.get(renderer)?.get(key);
+    if (pending) await pending.catch(() => null);
+  }
   // The input cache keeps whatever this composite reads, and gives back the
   // least recently used of the rest when it is done — see texCache.
   const use = texCache.begin();
+  const run = compositePaintNow(...args);
+  let flights: Map<string, Promise<CompositeResult | null>> | undefined;
+  if (key) {
+    flights = inflight.get(renderer);
+    if (!flights) inflight.set(renderer, (flights = new Map()));
+    flights.set(key, run);
+  }
   try {
-    return await compositePaintNow(...args);
+    return await run;
   } finally {
+    if (key && flights?.get(key) === run) flights.delete(key);
     texCache.trim(use);
   }
+}
+
+/**
+ * File a finished pair in the LRU and hand out a reference to it — or, when
+ * the same key landed first (two waiters released together by one failed
+ * render, say), adopt that one and free this. Overwriting it orphaned the
+ * earlier pair: nothing could reach it to dispose it.
+ */
+function fileComposite(cache: RendererCache, key: string, entry: CacheEntry): CompositeResult {
+  const had = cache.get(key);
+  if (had) {
+    entry.dispose();
+    had.refs++;
+    cache.delete(key);
+    cache.set(key, had);
+    return { ...had.result, release: makeRelease(cache, key) };
+  }
+  cache.set(key, entry);
+  evictIfNeeded(cache);
+  return { ...entry.result, release: makeRelease(cache, key) };
 }
 
 async function compositePaintNow(
@@ -2076,7 +2159,6 @@ async function compositePaintNow(
   const THREE = three;
   const wear = Math.min(Math.max(opts.wear, 0), 1);
   const seed = Math.max(0, Math.trunc(opts.seed));
-  const wkey = opts.weapon ? (opts.weapon.color ?? "w") : "";
   // Resolved BEFORE the cache key, because it is part of the identity: a scrub
   // composites at a proxy resolution on purpose, and without the cap in the key
   // the small pair would be handed straight back to the full-size request that
@@ -2094,7 +2176,7 @@ async function compositePaintNow(
   // weaponInputsAt). Only the four paint-UV maps have 2048 copies; everything
   // else is the full set unchanged.
   const inputs = weaponInputsAt(opts.weapon, sizeCap);
-  const key = `${def.pattern ?? "-"}|${def.overlay ?? "-"}|${def.style}|${wear.toFixed(4)}|${seed}|${wkey}|d${opts.debug ?? 0}|${def.caseHardening ? `ch${def.caseHardeningRamp ?? "-"}${def.chRampOffset}` : ""}|a${def.patternAddrH}_${def.patternAddrV}|c${sizeCap}`;
+  const key = compositeMemoryKey(def, opts);
   const cache = cacheFor(renderer);
   const hit = opts.reference || opts.forcePort ? undefined : cache.get(key);
   if (hit) {
@@ -2120,14 +2202,11 @@ async function compositePaintNow(
     if (stored) {
       // Filed in the same refcounted LRU as a rendered pair so callers see one
       // lifetime contract and release() means the same thing either way.
-      const entry: CacheEntry = {
+      return fileComposite(cache, key, {
         result: { albedo: stored.albedo, rm: stored.rm, incomplete: false },
         refs: 1,
         dispose: stored.dispose,
-      };
-      cache.set(key, entry);
-      evictIfNeeded(cache);
-      return { ...entry.result, release: makeRelease(cache, key) };
+      });
     }
   }
 
@@ -2399,92 +2478,106 @@ async function compositePaintNow(
     diag.failedTextures = [...failedUrls];
     console.warn(`[paint] ${modelKey}: compositing with defaults — ${diag.missing.join(", ")}`);
   }
-  u.tPattern.value = pattern ?? white;
-  u.tWear.value = wearT ?? black;
-  u.tGrunge.value = grunge ?? white;
-  u.tMasks.value = masks ?? black;
-  u.uHasMasks.value = !!masks;
-  // NOT `!!ao`: with no weapon inputs the paint's GENERIC ao texture loads in
-  // its place, so a texture always exists. What matters is whether it is this
-  // WEAPON's cavity map — the generic one is roughly uniform, and a uniform
-  // cavity means every pixel wears at the same instant instead of edges first.
-  u.uHasAo.value = !!opts.weapon?.ao;
-  u.uHasBaseRM.value = !!opts.weapon?.metalness;
-  u.tOverlay.value = overlayTex ?? white;
-  u.tOverlayMask.value = overlayMaskTex ?? white;
-  u.uHasOverlay.value = !!overlayTex;
-  u.uOverlayBlend.value = def.overlayBlendMode;
-  u.uOverlayMaskMode.value = def.overlayMaskMode;
-  u.uOverlayStrength.value = def.overlayStrength;
-  u.uOverlayBrightness.value = def.overlayBrightness;
-  u.uOverlayDurability.value = def.overlayDurability;
-  u.uOverlayUv.value = def.overlayUsesUniqueUv ? 2 : def.overlayUsesPatternUv ? 1 : 0;
-  {
-    // Overlay placement: the authored constants, or the seeded draw when the
-    // vcompmat rolls it (ovRot / ovOff above).
-    const ovX = texXform(ovRot, def.overlayScale * sizeScale, ovOff[0] ?? 0, ovOff[1] ?? 0);
-    u.uOvX0.value.fromArray(ovX[0]);
-    u.uOvX1.value.fromArray(ovX[1]);
-  }
-  u.tAO.value = ao ?? aoDefault;
-  u.tBaseColor.value = baseColor ?? grayDefault;
-  u.tBaseRM.value = baseRM ?? rmDefault;
-  u.tPaintRough.value = roughTex ?? white;
-  u.tPaintMetal.value = metalTex ?? white;
-  u.uHasRoughTex.value = !!roughTex;
-  u.uHasMetalTex.value = !!metalTex;
-  u.uPatX0.value.fromArray(patX[0]);
-  u.uPatX1.value.fromArray(patX[1]);
-  u.uWearX0.value.fromArray(wearX[0]);
-  u.uWearX1.value.fromArray(wearX[1]);
-  u.uGrgX0.value.fromArray(grgX[0]);
-  u.uGrgX1.value.fromArray(grgX[1]);
-  const cols = def.colors;
-  u.uC0.value.fromArray(cols[0] ?? [0.5, 0.5, 0.5]);
-  u.uC1.value.fromArray(cols[1] ?? cols[0] ?? [0.5, 0.5, 0.5]);
-  u.uC2.value.fromArray(cols[2] ?? cols[0] ?? [0.5, 0.5, 0.5]);
-  u.uC3.value.fromArray(cols[3] ?? cols[0] ?? [0.5, 0.5, 0.5]);
-  u.uDurability.value.fromArray(def.durability);
-  u.uPerColorRough.value = !!def.roughPerColor;
-  if (def.roughPerColor) u.uRoughPerColor.value.fromArray(def.roughPerColor);
-  u.uPerColorMetal.value = !!def.metalPerColor;
-  if (def.metalPerColor) u.uMetalPerColor.value.fromArray(def.metalPerColor);
-  u.uPaintRough.value = def.roughness;
-  u.uPaintMetal.value = def.metalness;
-  u.uWearAmt.value = wear;
-  u.uWearSoft.value = def.wearSoftness;
-  u.uColorBrightness.value = def.colorBrightness;
-  u.uStyle.value = def.style;
-  u.uHalftone.value = def.halftone;
-  u.tMagMask.value = magTex ?? black;
-  u.uHasMag.value = !!magTex;
-  u.tPosition.value = posTex ?? black;
-  // Shares the tPaintNormal unit — see the uniform declaration.
-  if (surfTex) u.tPaintNormal.value = surfTex;
-  u.uHasPosition.value = !!posTex;
-  u.uHasSurface.value = !!surfTex;
-  u.uBiasSpray.value = def.biasSpray;
-  u.uSprayBlend.value.fromArray(def.sprayBlend);
-  u.uPatMirrorOnce.value.set(def.patternAddrH === 4 ? 1 : 0, def.patternAddrV === 4 ? 1 : 0);
-  u.tPearlMask.value = pearlMaskTex ?? black;
-  u.uHasPearlMask.value = !!pearlMaskTex;
-  u.uPearlPatternUv.value = def.pearlMaskPatternUv;
-  u.uPearlOnMetallicOnly.value = def.pearlOnMetallicOnly;
-  // Only meaningful alongside a real weapon ao map; the generic fallback is a
-  // Source1-style pack.
-  u.uSeparateChannels.value = !!opts.weapon?.ao && !!opts.weapon?.separateChannels;
   // The ramp IS the colour on these finishes, so a missing one is not a
   // degraded render, it is the wrong render — fall back to no case hardening
   // and say so rather than sampling white and silently producing greyscale.
   if (def.caseHardening && !caseRampTex) noteMissing(modelKey, "caseHardening colour ramp (skin renders greyscale)");
-  u.uCaseHardening.value = def.caseHardening && !!caseRampTex;
-  u.tCaseRamp.value = caseRampTex ?? white;
-  // Flat default normal => the edge term is a constant, matching the shader.
-  u.tPaintNormal.value = paintNormalTex ?? flatNormal;
-  u.uChPat.value = sv.extra.g_flCaseHardeningPatternInfluence?.[0] ?? def.chPatternInfluence;
-  u.uChGeo.value = def.chGeometricInfluence;
-  u.uChRampOff.value = sv.extra.g_flCaseHardeningRampOffset?.[0] ?? def.chRampOffset;
-  u.uColorAdjustMode.value = def.colorAdjustmentMode;
+  // THE PORT'S UNIFORMS, BOUND RIGHT BEFORE IT DRAWS. quadMat is one material
+  // for the whole module, and there are awaits between here and the port's
+  // render (the Valve combo's load and build, the paint normal's URL): a second
+  // composite running meanwhile wrote ITS finish into these same uniforms, and
+  // whichever drew last drew with the other's palette, transforms or textures.
+  // Nothing awaits inside this, so what it sets is what the draw reads.
+  const bindPort = () => {
+    u.tPattern.value = pattern ?? white;
+    u.tWear.value = wearT ?? black;
+    u.tGrunge.value = grunge ?? white;
+    u.tMasks.value = masks ?? black;
+    u.uHasMasks.value = !!masks;
+    // NOT `!!ao`: with no weapon inputs the paint's GENERIC ao texture loads in
+    // its place, so a texture always exists. What matters is whether it is this
+    // WEAPON's cavity map — the generic one is roughly uniform, and a uniform
+    // cavity means every pixel wears at the same instant instead of edges first.
+    u.uHasAo.value = !!opts.weapon?.ao;
+    u.uHasBaseRM.value = !!opts.weapon?.metalness;
+    u.tOverlay.value = overlayTex ?? white;
+    u.tOverlayMask.value = overlayMaskTex ?? white;
+    u.uHasOverlay.value = !!overlayTex;
+    u.uOverlayBlend.value = def.overlayBlendMode;
+    u.uOverlayMaskMode.value = def.overlayMaskMode;
+    u.uOverlayStrength.value = def.overlayStrength;
+    u.uOverlayBrightness.value = def.overlayBrightness;
+    u.uOverlayDurability.value = def.overlayDurability;
+    u.uOverlayUv.value = def.overlayUsesUniqueUv ? 2 : def.overlayUsesPatternUv ? 1 : 0;
+    {
+      // Overlay placement: the authored constants, or the seeded draw when the
+      // vcompmat rolls it (ovRot / ovOff above).
+      const ovX = texXform(ovRot, def.overlayScale * sizeScale, ovOff[0] ?? 0, ovOff[1] ?? 0);
+      u.uOvX0.value.fromArray(ovX[0]);
+      u.uOvX1.value.fromArray(ovX[1]);
+    }
+    u.tAO.value = ao ?? aoDefault;
+    u.tBaseColor.value = baseColor ?? grayDefault;
+    u.tBaseRM.value = baseRM ?? rmDefault;
+    u.tPaintRough.value = roughTex ?? white;
+    u.tPaintMetal.value = metalTex ?? white;
+    u.uHasRoughTex.value = !!roughTex;
+    u.uHasMetalTex.value = !!metalTex;
+    u.uPatX0.value.fromArray(patX[0]);
+    u.uPatX1.value.fromArray(patX[1]);
+    u.uWearX0.value.fromArray(wearX[0]);
+    u.uWearX1.value.fromArray(wearX[1]);
+    u.uGrgX0.value.fromArray(grgX[0]);
+    u.uGrgX1.value.fromArray(grgX[1]);
+    const cols = def.colors;
+    u.uC0.value.fromArray(cols[0] ?? [0.5, 0.5, 0.5]);
+    u.uC1.value.fromArray(cols[1] ?? cols[0] ?? [0.5, 0.5, 0.5]);
+    u.uC2.value.fromArray(cols[2] ?? cols[0] ?? [0.5, 0.5, 0.5]);
+    u.uC3.value.fromArray(cols[3] ?? cols[0] ?? [0.5, 0.5, 0.5]);
+    u.uDurability.value.fromArray(def.durability);
+    u.uPerColorRough.value = !!def.roughPerColor;
+    if (def.roughPerColor) u.uRoughPerColor.value.fromArray(def.roughPerColor);
+    u.uPerColorMetal.value = !!def.metalPerColor;
+    if (def.metalPerColor) u.uMetalPerColor.value.fromArray(def.metalPerColor);
+    u.uPaintRough.value = def.roughness;
+    u.uPaintMetal.value = def.metalness;
+    u.uWearAmt.value = wear;
+    u.uWearSoft.value = def.wearSoftness;
+    u.uColorBrightness.value = def.colorBrightness;
+    u.uStyle.value = def.style;
+    u.uHalftone.value = def.halftone;
+    u.tMagMask.value = magTex ?? black;
+    u.uHasMag.value = !!magTex;
+    u.tPosition.value = posTex ?? black;
+    // Shares the tPaintNormal unit — see the uniform declaration.
+    if (surfTex) u.tPaintNormal.value = surfTex;
+    u.uHasPosition.value = !!posTex;
+    u.uHasSurface.value = !!surfTex;
+    u.uBiasSpray.value = def.biasSpray;
+    u.uSprayBlend.value.fromArray(def.sprayBlend);
+    u.uPatMirrorOnce.value.set(def.patternAddrH === 4 ? 1 : 0, def.patternAddrV === 4 ? 1 : 0);
+    u.tPearlMask.value = pearlMaskTex ?? black;
+    u.uHasPearlMask.value = !!pearlMaskTex;
+    u.uPearlPatternUv.value = def.pearlMaskPatternUv;
+    u.uPearlOnMetallicOnly.value = def.pearlOnMetallicOnly;
+    // Only meaningful alongside a real weapon ao map; the generic fallback is a
+    // Source1-style pack.
+    u.uSeparateChannels.value = !!opts.weapon?.ao && !!opts.weapon?.separateChannels;
+    // No ramp: fall back to no case hardening — see the note above.
+    u.uCaseHardening.value = def.caseHardening && !!caseRampTex;
+    u.tCaseRamp.value = caseRampTex ?? white;
+    // Flat default normal => the edge term is a constant, matching the shader.
+    // ...but the unit is SHARED with the projected styles' surface map (see the
+    // uniform declaration), bound a few lines up — and this line used to
+    // overwrite it unconditionally, so a spraypaint/anodized-airbrush port
+    // render read a flat (0,0,1) "surface" everywhere. The two are never live
+    // together, so whichever exists is the one to bind.
+    u.tPaintNormal.value = paintNormalTex ?? surfTex ?? flatNormal;
+    u.uChPat.value = sv.extra.g_flCaseHardeningPatternInfluence?.[0] ?? def.chPatternInfluence;
+    u.uChGeo.value = def.chGeometricInfluence;
+    u.uChRampOff.value = sv.extra.g_flCaseHardeningRampOffset?.[0] ?? def.chRampOffset;
+    u.uColorAdjustMode.value = def.colorAdjustmentMode;
+  };
 
   const scene = new THREE.Scene();
   scene.add(new THREE.Mesh(quadGeom, quadMat));
@@ -2569,6 +2662,7 @@ async function compositePaintNow(
     }
   }
   if (path === "port") {
+    bindPort();
     u.uMode.value = 0;
     renderer.setRenderTarget(albedoRT);
     renderer.render(scene, camera);
@@ -2579,6 +2673,7 @@ async function compositePaintNow(
   let debugRT: import("three").WebGLRenderTarget | null = null;
   if (opts.debug) {
     debugRT = makeRT(true);
+    bindPort();
     u.uMode.value = opts.debug;
     renderer.setRenderTarget(debugRT);
     renderer.render(scene, camera);
@@ -2650,14 +2745,11 @@ async function compositePaintNow(
   // A forced port render must never be served to a normal request.
   if (opts.forcePort) return { albedo: albedoRT.texture, rm: rmRT.texture, debug: debugRT?.texture, incomplete, release: dispose };
 
-  const entry: CacheEntry = {
+  return fileComposite(cache, key, {
     result: { albedo: albedoRT.texture, rm: rmRT.texture, debug: debugRT?.texture, incomplete },
     refs: 1,
     dispose,
-  };
-  cache.set(key, entry);
-  evictIfNeeded(cache);
-  return { ...entry.result, release: makeRelease(cache, key) };
+  });
 }
 
 function makeRelease(cache: RendererCache, key: string) {
