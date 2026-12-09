@@ -65,8 +65,11 @@
  *      and g_fDetailNormalContrast (1.6 on Jade, per layer) is not applied at
  *      all. This is why a glove reads flatter than the game — the leather grain
  *      and the shading around studs live here. Next thing to fix.
- *   2. The wear chain skips the 4-tap damage-edge search, so high floats read
- *      softer than the game. Shape right, edge detail not.
+ *   2. The 4-tap damage-edge search feeds ROUGHNESS only (toward
+ *      g_fDamageEdgeRoughness, with the grunge and damage roughness before it
+ *      — the rough/metal pass); its edge normal and edge metalness are not
+ *      wired, so high floats read softer than the game. Shape right, edge
+ *      relief not.
  *   3. The resolve pass uses layer 1's g_fDetailScale for the whole family. On
  *      the finishes measured they agree closely (2.0-2.8), so this is cheap and
  *      near-exact — but it IS a consequence of the multi-pass split, since a
@@ -413,6 +416,13 @@ uniform float uPaintThickness;
 uniform vec4 uDetailNormalContrast;
 uniform vec4 uPatternRotXform0, uPatternRotXform1;
 uniform vec4 uPatternXform0, uPatternXform1;
+// The wear chain's roughness terms (customglove.glsl ~736) and the damage-edge
+// search that feeds the last of them. uGrungeInv is the inverse of the grunge
+// transform's 2x2, rows (x, y) and (z, w): the search steps in GRUNGE space,
+// and this pass samples the resolved grunge in the bake's own space.
+uniform vec4 uWearBleaching, uGrungeRoughBright, uDamageRoughContrast, uDamageRoughBright;
+uniform vec4 uDamageEdgeRough, uDamageNormalEdgeWidth;
+uniform vec4 uGrungeInv;
 
 const vec3 LUMA = vec3(0.2125, 0.7154, 0.0721);
 
@@ -659,6 +669,44 @@ void main() {
     // does nothing to roughness, and the decompile has no such floor.
     float r = rough;
     if (uHasPatternFlag) r *= mix(1.0, uPatternRoughBright, patPaintCoverage * (1.0 - patWorn));
+
+    // ---- WEAR ON ROUGHNESS (customglove.glsl ~736, _22792) -------------------
+    // Valve moves roughness three more times, and the port did none of them,
+    // so a Battle-Scarred glove had a factory-new glove's sheen:
+    //   1. toward the grunge's own roughness by the bleach term (wear bleaching
+    //      on the surface's .z, then damage bleaching where it is damaged),
+    //   2. toward the damage roughness (the detail's black-point value through
+    //      its own contrast/brightness curve) by the damage,
+    //   3. toward the damage-edge roughness along the damage's edges.
+    float patThick = (uHasPatternFlag && uPatternMode < 2) ? (pat.x + pat.y + pat.z) * uPaintThickness : 1.0;
+    float bleach = mix(uWear * surface.z * blend4(uWearBleaching, m)
+                         * mix(detail.z, 0.0, clamp(patThick - 1.0, 0.0, 1.0)),
+                       blend4(uDamageBleaching, m), damage);
+    float grungeRough = (1.0 - dot(grunge.rgb, LUMA)) + blend4(uGrungeRoughBright, m);
+    r = mix(min(1.0, r), grungeRough, bleach);
+    float dInv = 1.0 - dRemap.x;
+    float damageRough = clamp((blend4(uDamageRoughContrast, m) * ((dInv * dInv) * 0.85 - 0.35) + 0.5)
+                              * blend4(uDamageRoughBright, m), 0.0, 1.0);
+    r = mix(r, damageRough, damage);
+    // The EDGE: Valve's 4-tap search (_7827) — how much the damage differs a
+    // few texels away along the diagonals, in grunge space, scaled by the
+    // layer's g_fDamageNormalEdgeWidth (0 by default: no edge, no taps). Each
+    // tap re-runs the wear term with that tap's grunge.w, exactly as the
+    // decompile does; the resolved grunge is sampled back through the inverse
+    // of the transform the resolve pass applied.
+    float edgeWidth = blend4(uDamageNormalEdgeWidth, m);
+    if (edgeWidth > 0.0) {
+      const vec2 EDGE_DIAG[4] = vec2[](vec2(-1.0), vec2(-1.0, 1.0), vec2(1.0), vec2(1.0, -1.0));
+      float boost = blend4(uCurvatureWearBoost, m) * curvature;
+      float edge = 0.0;
+      for (int i = 0; i < 4; i++) {
+        vec2 g = EDGE_DIAG[i] * 0.0009765625 * edgeWidth * (1.0 + patThick);
+        vec2 at = vUv + vec2(dot(uGrungeInv.xy, g), dot(uGrungeInv.zw, g));
+        float t = clamp(curvature * surface.w * texture(uGrunge, at).w + boost, 0.0, 1.0);
+        edge += abs(damage - smoothstep(dl.x, dl.y, t * uWear));
+      }
+      r = mix(r, blend4(uDamageEdgeRough, m), clamp(edge * 0.25, 0.0, 1.0));
+    }
     fragColor = vec4(ao, clamp(r, 0.0, 1.0), clamp(metal, 0.0, 1.0), 1.0);
   } else {
     // NORMAL — three separate contributions, and getting this wrong is what made
@@ -905,6 +953,15 @@ async function compositeGloveNow(
     const b = def.vec[`g_vDamageLevels${from + 2}`] ?? a;
     return new THREE.Vector4(a[0] ?? 0, a[1] ?? 1, b[0] ?? 0, b[1] ?? 1);
   };
+  // The grunge transform's 2x2, inverted — see uGrungeInv. A degenerate one
+  // (never authored, but a zero scale would be) leaves the search at one texel.
+  const grungeInv = (() => {
+    const g0 = xform("g_vGrungeTexCoordXform0", [1, 0, 0, 0]);
+    const g1 = xform("g_vGrungeTexCoordXform1", [0, 1, 0, 0]);
+    const det = g0.x * g1.y - g0.y * g1.x;
+    if (Math.abs(det) < 1e-8) return new THREE.Vector4(0, 0, 0, 0);
+    return new THREE.Vector4(g1.y / det, -g0.y / det, -g1.x / det, g0.x / det);
+  })();
   const shade = (mode: number, srgb: boolean) => {
     const rt = makeRT(srgb);
     const mat = passMaterial(THREE, VERT, SHADE_FRAG, {
@@ -956,6 +1013,13 @@ async function compositeGloveNow(
       uPatternXform1: { value: patXform1 },
       uDamageLevelsA: { value: dmgLevels(0) },
       uDamageLevelsB: { value: dmgLevels(2) },
+      uWearBleaching: { value: v4("g_fWearBleaching") },
+      uGrungeRoughBright: { value: v4("g_fGrungeRoughnessBrightness") },
+      uDamageRoughContrast: { value: v4("g_fDamageRoughnessContrast") },
+      uDamageRoughBright: { value: v4("g_fDamageRoughnessBrightness") },
+      uDamageEdgeRough: { value: v4("g_fDamageEdgeRoughness") },
+      uDamageNormalEdgeWidth: { value: v4("g_fDamageNormalEdgeWidth") },
+      uGrungeInv: { value: grungeInv },
     });
     runPass(mat, rt);
     return rt.texture;
