@@ -9258,42 +9258,69 @@ async function buildViewer(
    */
   let repaintSeq = 0;
   let repainting = false;
-  /** Latest request that arrived while a composite was already running. */
-  let repaintPending: { wear: number; seed: number; proxy: boolean } | null = null;
+  /** Latest request that arrived while a composite was already running, and
+   *  everyone who has asked since — they all get the answer of the paint that
+   *  finally covers them. */
+  let repaintPending: { wear: number; seed: number; proxy: boolean; waiters: ((ok: boolean) => void)[] } | null = null;
   async function setPaintVariant(wear: number, seed: number, proxy = false): Promise<boolean> {
     if (disposed || (!paintCtx && !gloveCtx)) return false;
-    if (wear === paintWear && seed === paintSeed && proxy === paintProxy) return true;
     // COALESCE, never queue. A drag emits far faster than a composite completes,
     // and awaiting each one in turn would run the gun through every pattern the
     // pointer crossed, arriving at the right one seconds late. Only the newest
     // request survives the wait, so the work done is bounded by how fast the GPU
     // is rather than by how fast the user moves.
+    //
+    // Merged BEFORE the "already showing it" test, not after: while a composite
+    // is out, what is showing is about to be replaced, so a request for it (the
+    // rail's preview let go, the committed pattern restored) must still run
+    // after the one in flight rather than be answered "done" and overwritten.
+    //
+    // And merged callers wait for the REAL answer. They were told `true` on the
+    // spot, so a final paint that failed still reported success to them, and
+    // the fallback rebuild that exists for exactly that never fired.
     if (repainting) {
-      repaintPending = { wear, seed, proxy };
-      return true;
+      const waiters = repaintPending?.waiters ?? [];
+      return new Promise<boolean>((resolve) => {
+        waiters.push(resolve);
+        repaintPending = { wear, seed, proxy, waiters };
+      });
     }
+    if (wear === paintWear && seed === paintSeed && proxy === paintProxy) return true;
     repainting = true;
+    const waiters: ((ok: boolean) => void)[] = [];
+    let ok = false;
     try {
       while (true) {
-        const ok = await repaintOnce(wear, seed, proxy);
-        if (!ok) return false;
+        // A pass that fails is not the end while a newer request waits: the
+        // newest is what the caller wants on screen, and its answer is the one
+        // that counts.
+        ok = await repaintOnce(wear, seed, proxy);
         const next = repaintPending;
         repaintPending = null;
-        if (!next) return true;
+        if (!next) break;
         ({ wear, seed, proxy } = next);
+        waiters.push(...next.waiters);
       }
     } finally {
       repainting = false;
+      // Only left set if a pass threw: those callers get the failure too.
+      const stranded = repaintPending;
+      repaintPending = null;
+      for (const w of stranded?.waiters ?? []) w(false);
+      for (const w of waiters) w(ok);
     }
+    return ok;
   }
 
   async function repaintOnce(wear: number, seed: number, proxy: boolean): Promise<boolean> {
     if (disposed || (!paintCtx && !gloveCtx)) return false;
     if (wear === paintWear && seed === paintSeed && proxy === paintProxy) return true;
     if (!paintCtx) return repaintGloveOnce(wear, seed, proxy);
-    paintWear = wear;
-    paintSeed = seed;
-    paintProxy = proxy;
+    // paintWear/paintSeed/paintProxy say what is ON THE MESHES, so they move
+    // only once the new maps are there (below). Recorded up front, a composite
+    // that failed left the viewer claiming a pattern it was not showing, and a
+    // retry of the same values was then skipped as already done.
+    //
     // Last writer wins: a drag fires faster than a composite completes, and an
     // earlier one landing after a later one would leave the gun showing a
     // pattern the slider has already moved past.
@@ -9318,6 +9345,9 @@ async function buildViewer(
       mat.metalnessMap = next.rm;
       mat.needsUpdate = true;
     }
+    paintWear = wear;
+    paintSeed = seed;
+    paintProxy = proxy;
     if (hasPaintSfx(ctx.paint)) {
       await Promise.all(
         ctx.mats.map((m) =>
@@ -9359,14 +9389,17 @@ async function buildViewer(
     const ctx = gloveCtx;
     if (!ctx) return false;
     const same = wear === paintWear && (!ctx.seeded || seed === paintSeed);
-    paintWear = wear;
-    paintSeed = seed;
     // Nothing to redo when nothing that draws moved, and a PROXY request for a
     // look already on screen at full resolution would only spend the passes to
     // make it blurrier. The one same-look case worth running is the other
-    // direction — the settle back up from a drag's proxy.
-    if (same && (proxy || proxy === paintProxy)) return true;
-    paintProxy = proxy;
+    // direction — the settle back up from a drag's proxy. A seed that changes
+    // nothing here IS on screen, so it is recorded; anything that has to be
+    // composited is recorded only once it has been — see repaintOnce.
+    if (same && (proxy || proxy === paintProxy)) {
+      paintWear = wear;
+      paintSeed = seed;
+      return true;
+    }
     const seq = ++repaintSeq;
     const next = await ctx.run(wear, proxy ? PROXY_COMPOSITE_SIZE : undefined, seed).catch(() => null);
     if (!next) return false;
@@ -9382,6 +9415,9 @@ async function buildViewer(
       mat.normalMap = next.normal;
       mat.needsUpdate = true;
     }
+    paintWear = wear;
+    paintSeed = seed;
+    paintProxy = proxy;
     // Disposed only once the new maps are on the materials, for the same reason
     // the weapon side releases late: freeing a render target still bound to a
     // mesh drops it out from under the next frame.
