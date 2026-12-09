@@ -97,7 +97,7 @@ import {
 // /admin and the render-test sweep it owns are ~170kB of component that a
 // player never reaches. Async so they arrive with the route.
 const AdminConsole = defineAsyncComponent(() => import("./components/AdminConsole.vue"));
-import { activeFlags, flagValue, flagsVersion } from "./devFlags";
+import { flagValue, flagsVersion } from "./devFlags";
 // The catalog browser (its own screen) and the sticker/charm picker (an
 // overlay) are never on screen at load either: async, ~39kB off the boot chunk.
 const Armory = defineAsyncComponent(() => import("./components/Armory.vue"));
@@ -2638,22 +2638,26 @@ const gloveArms = ref(false);
 // (see DevHud), so the gate moved DOWN a level: everyone gets the settings, the
 // diagnostics sit behind Advanced.
 const devHudOpen = ref(false);
-/** Flags currently off their default — surfaced ON the cog so a switch left on
- *  is visible without opening the panel. That is the failure this whole thing is
- *  meant to prevent. */
-const devFlagCount = computed(() => {
-  void flagsVersion.value;
-  return activeFlags().length;
-});
+/**
+ * The header's own Settings button (review, 2026-12-09): the cog lived only
+ * inside a 3D view, so the loadout and inventory screens had no settings at
+ * all. Its own open flag, never open at the same time as a viewer's.
+ */
+const headerSettingsOpen = ref(false);
+watch(devHudOpen, (o) => o && (headerSettingsOpen.value = false));
+watch(headerSettingsOpen, (o) => o && (devHudOpen.value = false));
+// Who sees the Developer tools section without `?dev=1` (DevHud).
+provide("settingsAdmin", computed(() => props.user?.role === "administrator"));
 function onDevHudKey(e: KeyboardEvent) {
   // Ctrl/Cmd+Shift+D. Shift keeps it clear of the browser's own Cmd+D (bookmark).
   if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === "D" || e.key === "d")) {
     // Only where a cog is on screen: toggled with none, it was left "open"
     // and the next click on a cog seemed to do nothing.
     const cogShown = craft.value ? modal3d.value : focus3d.value && route.value.name === "focus";
-    if (!cogShown) return;
     e.preventDefault();
-    devHudOpen.value = !devHudOpen.value;
+    // No viewer cog on screen: the header's panel instead.
+    if (!cogShown) headerSettingsOpen.value = !headerSettingsOpen.value;
+    else devHudOpen.value = !devHudOpen.value;
   }
 }
 onMounted(() => window.addEventListener("keydown", onDevHudKey));
@@ -9216,7 +9220,10 @@ async function load() {
 // the z-index stack, so what you see on top is what closes.
 function onGlobalKey(e: KeyboardEvent) {
   if (e.key === "Escape") {
-    if (devHudOpen.value) {
+    if (headerSettingsOpen.value) {
+      headerSettingsOpen.value = false;
+      e.stopPropagation();
+    } else if (devHudOpen.value) {
       // Ahead of everything: it is a popover anchored inside the craft modal's
       // 3D stage, so Escape has to dismiss IT before the modal underneath.
       // DevHud also listens for Escape itself; both closing it is the same
@@ -10195,6 +10202,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               <CircleDollarSign class="h-3.5 w-3.5" />
             </button>
           </Tooltip>
+          <ViewerSettingsButton placement="header" v-model:open="headerSettingsOpen" :admin="user?.role === 'administrator'" />
           <ShareMenu icon :links="viewShareLinks" />
           <Tooltip
             v-if="user?.role === 'administrator' && !viewerId"
@@ -10624,7 +10632,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                      its own cog on the same `devHudOpen`, and two open panels
                      each took a click inside the other for a click outside and
                      closed both before it landed. -->
-                <ViewerSettingsButton v-if="focus3d && !craft" v-model:open="devHudOpen" :changed="devFlagCount" />
+                <ViewerSettingsButton v-if="focus3d && !craft" v-model:open="devHudOpen" />
                 <StageTabs v-if="focus3dAvailable" :is3d="focus3d" list-class="h-8" @update:is3d="setFocus3d" />
                 <!-- The item modal's own row, not a copy of it: Inspect in game,
                      Share, then edit as an icon — what you can do with the item,
@@ -11930,7 +11938,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                  three; only the third differs, because only editing has a form
                  to put its buttons in. -->
             <SceneryPicker v-if="modal3d" />
-            <ViewerSettingsButton v-if="modal3d" v-model:open="devHudOpen" :changed="devFlagCount" />
+            <ViewerSettingsButton v-if="modal3d" v-model:open="devHudOpen" />
             <StageTabs v-if="modal3dAvailable" :is3d="modal3d" @update:is3d="(v) => (modal3d = v)" />
             <!-- VIEWING keeps these here; EDITING moves them to the top of the
                  form — see CraftActions. -->
