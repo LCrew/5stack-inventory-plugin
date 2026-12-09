@@ -1164,6 +1164,12 @@ export async function mountStickerBoard(container: HTMLElement, cb: BoardCallbac
    * the page never composites a frame of it.
    */
   function shootTopDown(snap: ThreeNS.Scene, cx: number, cz: number, halfW: number, w: number, h: number): HTMLCanvasElement {
+    // Both callers await layStickers (the stickers' textures) before getting
+    // here, and a board disposed, or a context lost, in that wait renders
+    // NOTHING: the caller then stored that blank PNG as the craft's picture,
+    // and nothing re-renders a stored one. Throwing lands in the caller's
+    // "no preview" path instead, which tries again next time.
+    if (disposed || renderer.getContext().isContextLost()) throw new Error("sticker board is gone");
     const halfH = halfW / (w / h);
     const cam = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, 1, 300);
     // Screen-up is the mat's top edge (-z), as in the Top view.
