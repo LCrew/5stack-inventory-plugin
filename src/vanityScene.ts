@@ -1588,8 +1588,10 @@ export const REVEAL_MS = 2200;
 const WIPE_MS = 1100;
 /** A frame this late (ms) counts as a hitch the rise waits out (update). */
 const HITCH_MS = 50;
-/** How far off the sky counts as standing for the scene's rise (heightAt). */
-const SKY_WALL_M = 40;
+/** The sky's height map (skyMat): its size, and the steps down the screen
+ *  a sky texel looks for what stands beneath it. */
+const SKY_MAP = [128, 72] as const;
+const SKY_STEPS = 72;
 /** Metres the scene's front keeps under the wireframe's while that rises. */
 const WIPE_GAP = 1.0;
 /** Metres over which the scene fades in at its front. */
@@ -1685,6 +1687,13 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       uMaxR: { value: SCENE_TUNE.blur },
       uAspect: { value: 1 },
       uTexelY: { value: 1 / 512 },
+      // The scene rising over its wireframe: see shownAt.
+      uWiping: { value: 0 },
+      uWipe: { value: 0 },
+      uRange: { value: new THREE.Vector2() },
+      uInvProj: { value: new THREE.Matrix4() },
+      uCamWorld: { value: new THREE.Matrix4() },
+      tSkyline: { value: null },
     },
     vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
     fragmentShader: /* glsl */ `
@@ -1693,6 +1702,32 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       uniform sampler2D tColor;
       uniform sampler2D tDepth;
       uniform float uNear, uFar, uCrisp, uBlurry, uMaxR, uAspect, uTexelY;
+      uniform float uWiping, uWipe;
+      uniform vec2 uRange;
+      uniform mat4 uInvProj, uCamWorld;
+      uniform sampler2D tSkyline;
+      // THE SCENE RISING OVER ITS WIREFRAME (see WIPE_MS), as a mask in this
+      // pass's alpha: how far a texel is shown, by the HEIGHT IN THE MAP it
+      // stands at — the wireframe's own front is a height too — against the
+      // scene's front. Taken at the same taps, with the same weights, as the
+      // colour's depth of field: a blurred statue's glow and the mask fade out
+      // together, where a mask cut at the depth edge left the glow chopped off
+      // hard against the wireframe's black (Cobblestone, user 2026-12-09).
+      // THE SKY rises from what stands beneath it on screen (skyMat), on up
+      // at the front's pace — it used to wait for a wall 40 m off, which
+      // looking up at Cobblestone's statue came long after the statue itself.
+      float shownAt( vec2 uv ) {
+        float z = textureLod( tDepth, uv, 0.0 ).x;
+        float h;
+        if ( z >= 0.99999 ) {
+          h = uRange.x + textureLod( tSkyline, uv, 0.0 ).x * ( uRange.y - uRange.x );
+        } else {
+          vec4 p = uInvProj * vec4( uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
+          h = ( uCamWorld * vec4( p.xyz / p.w, 1.0 ) ).y;
+        }
+        h = clamp( h, uRange.x, uRange.y );
+        return 1.0 - smoothstep( uWipe - ${WIPE_SOFT.toFixed(2)}, uWipe, h );
+      }
       float coc( vec2 uv ) {
         float z = - perspectiveDepthToViewZ( texture2D( tDepth, uv ).x, uNear, uFar );
         return smoothstep( uCrisp, uBlurry, z );
@@ -1722,12 +1757,22 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         float c0 = coc( vUv );
         float r = c0 * uMaxR;
         vec4 base = texture2D( tColor, vUv );
-        if ( r < uTexelY ) { gl_FragColor = vec4( smoothEdges( base.rgb ), 1.0 ); return; }
+        if ( r < uTexelY ) {
+          float m = 1.0;
+          if ( uWiping > 0.5 ) {
+            // In focus: the edge smoothed over the same half-texel corners.
+            vec2 px = vec2( uTexelY / uAspect, uTexelY ) * 0.5;
+            m = ( 2.0 * shownAt( vUv ) + shownAt( vUv + px ) + shownAt( vUv - px ) + shownAt( vUv + vec2( px.x, -px.y ) ) + shownAt( vUv + vec2( -px.x, px.y ) ) ) / 6.0;
+          }
+          gl_FragColor = vec4( smoothEdges( base.rgb ), m );
+          return;
+        }
         // A disc of taps on the golden angle, from a mip level that makes
         // neighbouring taps overlap — a smooth bokeh from sixteen reads.
         float lod = clamp( log2( r / uTexelY / 3.0 ), 0.0, 5.0 );
         vec3 acc = vec3( 0.0 );
         float wsum = 0.0;
+        float macc = 0.0;
         for ( int i = 0; i < 16; i ++ ) {
           float fi = float( i );
           float a = fi * 2.39996323;
@@ -1736,9 +1781,11 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
           // A sharper (nearer) sample does not bleed into a blurred one.
           float w = smoothstep( 0.0, 0.5, coc( uv ) / max( c0, 1e-3 ) );
           acc += textureLod( tColor, uv, lod ).rgb * w;
+          if ( uWiping > 0.5 ) macc += shownAt( uv ) * w;
           wsum += w;
         }
-        gl_FragColor = vec4( wsum > 0.0 ? acc / wsum : base.rgb, 1.0 );
+        float m = uWiping > 0.5 ? ( wsum > 0.0 ? macc / wsum : shownAt( vUv ) ) : 1.0;
+        gl_FragColor = vec4( wsum > 0.0 ? acc / wsum : base.rgb, m );
       }`,
   });
   const dofScene = new THREE.Scene();
@@ -1746,6 +1793,94 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   dofQuad.frustumCulled = false;
   dofScene.add(dofQuad);
   const dofCam = new THREE.Camera();
+  /**
+   * THE SKY'S HEIGHTS, a small map over the frame (SKY_MAP), each texel the
+   * height (0..1 across the rise) the scene's mask takes for it: a texel on
+   * something drawn, that thing's own; a texel of sky, the height of what
+   * stands beneath it on screen — found stepping down — plus how far above
+   * it it is, a frame's height counting as the whole rise; with nothing
+   * beneath, its height up the frame. So the sky comes in just behind the
+   * skyline under it, statue or roof, and on up from there; filtered up from
+   * this size, its front is smooth. (From the top of each column, as first
+   * tried, the sky between Cobblestone's statue and its towers waited for
+   * the towers' tops above it.) Drawn each frame of a wipe, before the depth
+   * of field.
+   */
+  const skyMat = new THREE.ShaderMaterial({
+    depthTest: false,
+    depthWrite: false,
+    uniforms: {
+      tDepth: { value: null },
+      uRange: dofMat.uniforms.uRange,
+      uInvProj: dofMat.uniforms.uInvProj,
+      uCamWorld: dofMat.uniforms.uCamWorld,
+    },
+    vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      uniform sampler2D tDepth;
+      uniform vec2 uRange;
+      uniform mat4 uInvProj, uCamWorld;
+      float heightAt( vec2 uv, float z ) {
+        vec4 p = uInvProj * vec4( uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
+        return ( ( uCamWorld * vec4( p.xyz / p.w, 1.0 ) ).y - uRange.x ) / max( uRange.y - uRange.x, 1e-3 );
+      }
+      void main() {
+        float z = textureLod( tDepth, vUv, 0.0 ).x;
+        if ( z < 0.99999 ) {
+          gl_FragColor = vec4( heightAt( vUv, z ), 0.0, 0.0, 1.0 );
+          return;
+        }
+        for ( int i = 1; i <= ${SKY_STEPS}; i ++ ) {
+          float y = vUv.y - float( i ) / ${SKY_STEPS}.0;
+          if ( y < 0.0 ) break;
+          float zz = textureLod( tDepth, vec2( vUv.x, y ), 0.0 ).x;
+          if ( zz < 0.99999 ) {
+            gl_FragColor = vec4( heightAt( vec2( vUv.x, y ), zz ) + ( vUv.y - y ), 0.0, 0.0, 1.0 );
+            return;
+          }
+        }
+        gl_FragColor = vec4( vUv.y, 0.0, 0.0, 1.0 );
+      }`,
+  });
+  const skyScene = new THREE.Scene();
+  const skyQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), skyMat);
+  skyQuad.frustumCulled = false;
+  skyScene.add(skyQuad);
+  /**
+   * Then spread sideways: a texel of sky comes in no later than what stands
+   * beside it on screen, plus how far off that is (a frame's height counting
+   * as the whole rise, as up the screen). Cobblestone's statue stands close
+   * and is shot from below, so it is low in the map and comes in early, while
+   * the sky beside its head had only the tall towers behind beneath it: the
+   * statue stood on black. Now the sky spreads out from it as it comes in.
+   * A minimum of cones, so the sky's edge is smooth — the columns alone came
+   * in as strips and steps.
+   */
+  const skyBlurMat = new THREE.ShaderMaterial({
+    depthTest: false,
+    depthWrite: false,
+    uniforms: { tMap: { value: null }, uTexX: { value: 1 / SKY_MAP[0] }, uAspect: { value: 1 } },
+    vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      uniform sampler2D tMap;
+      uniform float uTexX, uAspect;
+      void main() {
+        float m = textureLod( tMap, vUv, 0.0 ).x;
+        for ( int i = -16; i <= 16; i ++ ) {
+          float du = float( i ) * uTexX;
+          m = min( m, textureLod( tMap, vUv + vec2( du, 0.0 ), 0.0 ).x + abs( du ) * uAspect );
+        }
+        gl_FragColor = vec4( m, 0.0, 0.0, 1.0 );
+      }`,
+  });
+  const skyBlurQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), skyBlurMat);
+  skyBlurQuad.frustumCulled = false;
+  const skyBlurScene = new THREE.Scene();
+  skyBlurScene.add(skyBlurQuad);
+  let rtSkyRaw: ThreeNS.WebGLRenderTarget | null = null;
+  let rtSky: ThreeNS.WebGLRenderTarget | null = null;
 
   const quadMat = new THREE.ShaderMaterial({
     depthTest: false,
@@ -1753,64 +1888,20 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     uniforms: {
       tScene: { value: null },
       tPrev: { value: null },
-      tDepth: { value: null },
       uWiping: { value: 0 },
-      uWipe: { value: 0 },
-      uRange: { value: new THREE.Vector2() },
-      uInvProj: { value: new THREE.Matrix4() },
-      uCamWorld: { value: new THREE.Matrix4() },
-      uTexel: { value: new THREE.Vector2(1 / 512, 1 / 512) },
     },
     vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 1.0, 1.0); }",
     fragmentShader: /* glsl */ `
       varying vec2 vUv;
       uniform sampler2D tScene;
       uniform sampler2D tPrev;
-      uniform sampler2D tDepth;
       uniform float uWiping;
-      uniform float uWipe;
-      uniform vec2 uRange;
-      uniform mat4 uInvProj;
-      uniform mat4 uCamWorld;
-      uniform vec2 uTexel;
-      // The height in the map a pixel of the scene stands at. THE SKY (nothing
-      // drawn: the far plane) as a wall SKY_WALL_M away: it comes in from the
-      // horizon up, as the map in front of it does — it used to wait for the
-      // whole rise, black over a lit street (user, 2026-12-09).
-      float heightAt( vec2 uv, out bool sky ) {
-        float z = texture2D( tDepth, uv ).x;
-        vec4 p = uInvProj * vec4( uv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0 );
-        vec3 w = ( uCamWorld * vec4( p.xyz / p.w, 1.0 ) ).xyz;
-        sky = z >= 0.99999;
-        if ( !sky ) return w.y;
-        vec3 eye = uCamWorld[ 3 ].xyz;
-        vec3 d = w - eye;
-        return eye.y + d.y / max( length( d.xz ), 1e-4 ) * ${SKY_WALL_M.toFixed(1)};
-      }
       void main() {
-        vec3 c = texture2D( tScene, vUv ).rgb;
-        // THE SCENE RISING OVER ITS WIREFRAME (see WIPE_MS): shown below a
-        // front at a HEIGHT IN THE MAP, as the wireframe's own is, read off
-        // the scene's depth; the wireframe above it. No bright band of its
-        // own: the wireframe's leads a metre above, and one here lit a whole
-        // floor at once (a floor is all one height).
-        if ( uWiping > 0.5 ) {
-          bool sky;
-          float h = heightAt( vUv, sky );
-          if ( sky ) {
-            // A gap in foliage, or the sky's edge on the skyline, comes in
-            // with what is round it: the leaves are drawn blurred, and on
-            // their own over the wireframe's black they read as speckle.
-            bool s;
-            h = min( h, heightAt( vUv + uTexel * vec2( 3.0, 3.0 ), s ) );
-            h = min( h, heightAt( vUv + uTexel * vec2( -3.0, 3.0 ), s ) );
-            h = min( h, heightAt( vUv + uTexel * vec2( 3.0, -3.0 ), s ) );
-            h = min( h, heightAt( vUv + uTexel * vec2( -3.0, -3.0 ), s ) );
-          }
-          h = clamp( h, uRange.x, uRange.y );
-          float shown = 1.0 - smoothstep( uWipe - ${WIPE_SOFT.toFixed(2)}, uWipe, h );
-          c = mix( texture2D( tPrev, vUv ).rgb, c, shown );
-        }
+        vec4 s = texture2D( tScene, vUv );
+        vec3 c = s.rgb;
+        // The scene over its wireframe, by the depth of field pass's mask
+        // (shownAt), filtered up from the scene's size: soft at every edge.
+        if ( uWiping > 0.5 ) c = mix( texture2D( tPrev, vUv ).rgb, c, s.a );
         gl_FragColor = vec4( c, 1.0 );
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -1819,12 +1910,16 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   /** The scene is all in: draw it alone again. */
   const endWipe = () => {
     wipeFrom = null;
-    const q = quadMat.uniforms;
-    q.uWiping.value = 0;
-    q.tPrev.value = null;
-    q.tDepth.value = null;
+    quadMat.uniforms.uWiping.value = 0;
+    quadMat.uniforms.tPrev.value = null;
+    dofMat.uniforms.uWiping.value = 0;
+    dofMat.uniforms.tSkyline.value = null;
+    skyMat.uniforms.tDepth.value = null;
     rtPrev?.dispose();
     rtPrev = null;
+    rtSky?.dispose();
+    rtSkyRaw?.dispose();
+    rtSky = rtSkyRaw = null;
   };
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), quadMat);
   mesh.frustumCulled = false;
@@ -1848,7 +1943,6 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     });
     rtBlur = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false });
     quadMat.uniforms.tScene.value = rtBlur.texture;
-    quadMat.uniforms.uTexel.value.set(1 / w, 1 / h);
     dirty = true;
   };
 
@@ -1997,10 +2091,29 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       u.uAspect.value = w / h;
       u.uTexelY.value = 1 / h;
       u.uMaxR.value = blur;
+      const wipe = wipeFrom ? sceneFront(wipeFrom, now) : null;
+      if (wipeFrom && !wipe?.done) {
+        // The mask's inputs, and the skyline the sky rises from.
+        const rr = rangeOf(wipeFrom);
+        u.uRange.value.set(rr.from, rr.to);
+        u.uInvProj.value.copy(persp.projectionMatrixInverse);
+        u.uCamWorld.value.copy(persp.matrixWorld);
+        u.uWipe.value = wipe!.front;
+        u.uWiping.value = 1;
+        rtSkyRaw ??= new THREE.WebGLRenderTarget(SKY_MAP[0], SKY_MAP[1], { type: THREE.HalfFloatType, depthBuffer: false });
+        rtSky ??= new THREE.WebGLRenderTarget(SKY_MAP[0], SKY_MAP[1], { type: THREE.HalfFloatType, depthBuffer: false });
+        skyMat.uniforms.tDepth.value = rtScene!.depthTexture;
+        renderer.setRenderTarget(rtSkyRaw);
+        renderer.render(skyScene, dofCam);
+        skyBlurMat.uniforms.tMap.value = rtSkyRaw.texture;
+        skyBlurMat.uniforms.uAspect.value = w / h;
+        renderer.setRenderTarget(rtSky);
+        renderer.render(skyBlurScene, dofCam);
+        u.tSkyline.value = rtSky.texture;
+      } else if (wipeFrom) endWipe();
       renderer.setRenderTarget(rtBlur);
       renderer.render(dofScene, dofCam);
-      const wipe = wipeFrom ? sceneFront(wipeFrom, now) : null;
-      if (wipeFrom && wipe && !wipe.done) {
+      if (wipeFrom) {
         if (!rtPrev || rtPrev.width !== w || rtPrev.height !== h) {
           rtPrev?.dispose();
           rtPrev = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType });
@@ -2010,22 +2123,21 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         renderer.setClearColor(wipeFrom.sky, 1);
         renderer.setRenderTarget(rtPrev);
         renderer.render(wipeFrom.scene, persp);
-        const q = quadMat.uniforms;
-        q.tPrev.value = rtPrev.texture;
-        q.tDepth.value = rtScene!.depthTexture;
-        q.uInvProj.value.copy(persp.projectionMatrixInverse);
-        q.uCamWorld.value.copy(persp.matrixWorld);
-        const rr = rangeOf(wipeFrom);
-        q.uRange.value.set(rr.from, rr.to);
-        q.uWipe.value = wipe.front;
-        q.uWiping.value = 1;
-      } else if (wipeFrom) endWipe();
+        quadMat.uniforms.tPrev.value = rtPrev.texture;
+        quadMat.uniforms.uWiping.value = 1;
+      }
       renderer.setRenderTarget(prevTarget);
       renderer.setClearColor(clear, prevAlpha);
       renderer.autoClear = prevAuto;
     },
     dispose() {
       rtPrev?.dispose();
+      rtSky?.dispose();
+      rtSkyRaw?.dispose();
+      skyMat.dispose();
+      skyQuad.geometry.dispose();
+      skyBlurMat.dispose();
+      skyBlurQuad.geometry.dispose();
       rtScene?.depthTexture?.dispose();
       rtScene?.dispose();
       rtBlur?.dispose();
