@@ -342,24 +342,38 @@ async function shrinkSceneTextures(textures: Iterable<ThreeNS.Texture>): Promise
   if (typeof createImageBitmap === "undefined") return;
   const sources = new Set<ThreeNS.Texture["source"]>();
   for (const t of textures) if (t?.isTexture && t.source) sources.add(t.source);
-  await Promise.all(
-    [...sources].map(async (source) => {
-      const img = source.data as (ImageBitmap & { close?: () => void }) | null;
-      if (!img || typeof img.close !== "function" || Math.max(img.width, img.height) <= SCENE_TEX_MAX) return;
-      try {
-        const small = await createImageBitmap(img, {
-          resizeWidth: Math.max(1, img.width >> 1),
-          resizeHeight: Math.max(1, img.height >> 1),
-          resizeQuality: "high",
-          premultiplyAlpha: "none",
-        });
-        source.data = small;
-        img.close();
-      } catch {
-        /* kept at full size */
-      }
-    }),
-  );
+  // ONE AT A TIME, a frame between slices: resizing an ImageBitmap is main-
+  // thread work in the call itself (Chromium: ~7 ms a 2048, in a single 200 ms
+  // frame as the case room appeared when they were all started at once; WebKit
+  // 240-270 ms).
+  let slice = performance.now();
+  for (const source of sources) {
+    const img = source.data as (ImageBitmap & { close?: () => void }) | null;
+    if (!img || typeof img.close !== "function" || Math.max(img.width, img.height) <= SCENE_TEX_MAX) continue;
+    try {
+      const small = await createImageBitmap(img, {
+        resizeWidth: Math.max(1, img.width >> 1),
+        resizeHeight: Math.max(1, img.height >> 1),
+        resizeQuality: "high",
+        premultiplyAlpha: "none",
+      });
+      source.data = small;
+      img.close();
+    } catch {
+      /* kept at full size */
+    }
+    if (performance.now() - slice > 8) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, 32);
+        requestAnimationFrame(done);
+      });
+      slice = performance.now();
+    }
+  }
 }
 
 /**

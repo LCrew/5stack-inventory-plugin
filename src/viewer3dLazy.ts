@@ -69,6 +69,10 @@ export const mountViewer: typeof Viewer3d.mountViewer = (...args) => viewer3d().
 
 export const snapshotModel: typeof Viewer3d.snapshotModel = (...args) => viewer3d().then((m) => m.snapshotModel(...args));
 
+/** LCrew fork: a phone's case opening gives back the viewers' idle memory —
+ *  see viewer3d's shedIdleViewerMemory. Nothing to give when never loaded. */
+export const shedIdleViewerMemory = (): void => loaded?.shedIdleViewerMemory();
+
 /** LCrew fork: a weapon case model for the case opening — see viewer3d's loadCaseModel. */
 export const loadCaseModel: typeof Viewer3d.loadCaseModel = (...args) => viewer3d().then((m) => m.loadCaseModel(...args));
 

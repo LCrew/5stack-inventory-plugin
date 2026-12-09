@@ -27,7 +27,7 @@ import {
   type Grade,
   type ViewerEnvironment,
 } from "./viewerEnvironments";
-import { compositePaint, dropCompositeCache, loadPaintDef, loadWeaponInputs, paintTextureUrl } from "./paintComposite";
+import { compositePaint, dropCompositeCache, evictPaintTextures, loadPaintDef, loadWeaponInputs, paintTextureUrl, trimCompositeCache } from "./paintComposite";
 import { type CharmShading, dressCharm, loadCharmTintMasks, tuneCharmShading } from "./charmMaterial";
 import { tickCharmLiquid } from "./charmLiquid";
 import { correctPetMaterials, dressPetStyle, petSeedTable, tunePetShading } from "./petMaterial";
@@ -3319,6 +3319,24 @@ export function snapshotModel(
 // as a spiking `draw` with an idle CPU frame, and is otherwise invisible.
 let snapshotsInFlight = 0;
 export const bakesInFlight = () => snapshotsInFlight;
+
+/**
+ * LCrew fork: GIVE BACK WHAT NO VIEWER HOLDS — the parses, composites, paint
+ * and input textures the item viewers keep for the next item opened. A phone
+ * opening a case calls it (caseStage): browsing the inventory first left
+ * ~150-190 MB of them in the viewers' context (measured in WebKit, iPhone
+ * descriptor), beside the case room in the stage's context and then the
+ * reveal's build — what reloaded the user's iPhone "after unboxing"
+ * (2026-12-09). Nothing in use is touched: a no-op while any viewer, build
+ * or bake is live; the shared wear and grunge maps stay.
+ */
+export function shedIdleViewerMemory(): void {
+  if (liveViewers > 0 || buildsInFlight > 0 || snapshotsInFlight > 0) return;
+  gltfCache.trimIdle();
+  if (sharedGL) trimCompositeCache(sharedGL.renderer);
+  releaseInputTextures();
+  void evictPaintTextures((url) => /paint_wear|gun_grunge/.test(url));
+}
 
 /**
  * How many times a preempted bake will re-queue itself before giving up.

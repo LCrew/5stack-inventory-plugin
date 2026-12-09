@@ -1959,6 +1959,18 @@ export function dropCompositeCache(renderer: import("three").WebGLRenderer) {
   compositeCaches.delete(renderer);
 }
 
+/** Dispose the composites this renderer holds that nobody wears (refs 0),
+ *  whatever the cache's limits — for a phone about to need the memory. */
+export function trimCompositeCache(renderer: import("three").WebGLRenderer) {
+  const cache = compositeCaches.get(renderer);
+  if (!cache) return;
+  for (const [k, v] of [...cache]) {
+    if (v.refs > 0) continue;
+    v.dispose();
+    cache.delete(k);
+  }
+}
+
 let quadGeom: import("three").BufferGeometry | null = null;
 let quadMat: import("three").RawShaderMaterial | null = null;
 

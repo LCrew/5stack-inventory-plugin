@@ -33,10 +33,11 @@
 // GL_LINGER_MS after the last stage closes — "Open another" must not parse and
 // upload the room again.
 import { getAssetOrigin, withAssetVersion } from "./api";
+import { uploadAcrossFrames } from "./bitmapTexture";
 import { caseManifest, playCaseSoundAt } from "./caseAssets";
 import { CASE_SCENE, openCaseRoom, type CaseCam, type CaseRoom } from "./caseRoom";
 import { dropVanityCache, evictIdleVanity } from "./vanityScene";
-import { loadCaseModel } from "./viewer3dLazy";
+import { loadCaseModel, shedIdleViewerMemory } from "./viewer3dLazy";
 
 export interface CaseStageHandle {
   /** The model has clips we could identify, for the debug readout. */
@@ -170,7 +171,11 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   const renderer = gl.renderer;
   // On a phone the room comes in beside nothing it doesn't need: the 3D
   // scenery the inventory's viewers left lingering is let go first.
-  if (COARSE) evictIdleVanity(renderer);
+  if (COARSE) {
+    evictIdleVanity(renderer);
+    // ...and the parses, composites and textures the item viewers keep.
+    shedIdleViewerMemory();
+  }
   const roomLoad = roomWanted() ? openCaseRoom({ THREE, GLTFLoader }, renderer) : null;
   // `releaseModel`: the stage holds the shared parse until dispose() — the glTF
   // cache frees a parse only when nobody does (viewer3d's leaseGltf).
@@ -693,6 +698,25 @@ export async function mountCaseStage(host: HTMLElement, model: string): Promise<
   function run() {
     parked = false;
     if (!raf && !disposed) raf = requestAnimationFrame(tick);
+  }
+  // THE CASE'S TEXTURES AND PROGRAMS BEFORE ITS FIRST FRAME. The room's were
+  // uploaded and compiled as it loaded (vanityScene); the case's own — its
+  // 1024 maps, 58-94 ms an upload in WebKit, and its programs against the
+  // room's lights — were left to the first frames that drew it: 180-280 ms
+  // frames as the case appeared on an emulated iPhone (2026-12-09). A slice
+  // a frame here, then the programs, before the loop starts.
+  try {
+    const textures: import("three").Texture[] = [];
+    scene.traverse((o) => {
+      const mats = (o as import("three").Mesh).material;
+      for (const m of Array.isArray(mats) ? mats : mats ? [mats] : []) {
+        for (const v of Object.values(m as unknown as Record<string, unknown>)) if ((v as import("three").Texture)?.isTexture) textures.push(v as import("three").Texture);
+      }
+    });
+    await uploadAcrossFrames(renderer, textures);
+    if (!disposed) await renderer.compileAsync(scene, camera);
+  } catch {
+    /* the first frame uploads and compiles them, as it always did */
   }
   run();
   if (debug) {

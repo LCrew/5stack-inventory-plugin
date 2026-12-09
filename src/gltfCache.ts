@@ -161,6 +161,18 @@ export class ParseCache<T extends Parse> {
     return leased.promise;
   }
 
+  /** Free every parse nobody holds, the most recent one too — for a phone
+   *  about to need its memory for something else (a case opening). */
+  trimIdle(): void {
+    for (const [key, e] of [...this.entries]) {
+      if (e.refs > 0 || !e.owned) continue;
+      this.entries.delete(key);
+      free(e.owned);
+      e.owned = null;
+      e.onFree?.();
+    }
+  }
+
   /** Estimated GPU bytes of every parse held, in use or not. For diagnostics. */
   bytes(): number {
     let n = 0;
