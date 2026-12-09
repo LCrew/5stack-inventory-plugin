@@ -9512,6 +9512,9 @@ async function buildViewer(
       // Cloned per viewer: the parsed gltf is shared out of the LRU and two
       // viewers hanging the same charm would otherwise fight over one transform.
       const model = cloneSkeleton(gltf.scene) as import("three").Object3D;
+      // Read BEFORE dressing or tuning swaps anything: what the clone still
+      // holds of the cache's own is exactly what the cache's own scene holds.
+      const shared = charmSharedParts(gltf.scene);
       // A shared blank is only worth showing once it wears the right material —
       // undressed, every community charm is the same grey shape, which is less
       // use than the flat art it would otherwise fall back to.
@@ -9529,7 +9532,7 @@ async function buildViewer(
       // re-shades this model in place, and refetching the map per tick of a
       // rail drag would put the econ lookup back in the scrub's way. The masks
       // ride for the same reason and are far more expensive to refetch.
-      return { model, stem, shading, masks };
+      return { model, stem, shading, masks, shared };
     } catch {
       return null;
     }
@@ -9631,6 +9634,10 @@ async function buildViewer(
     shading: Record<string, CharmShading> | null;
     /** The tint masks loaded for those materials — see loadCharmTintMasks. */
     masks: Map<string, import("three").Texture> | null;
+    /** The geometry and materials this charm BORROWS from the shared glTF
+     *  cache, which removeCharm must leave alone — see charmSharedParts. Null
+     *  on the flat-art plane, which owns everything it is made of. */
+    shared: ReadonlySet<object> | null;
   };
   let charm: Charm | null = null;
   /**
@@ -10320,6 +10327,47 @@ async function buildViewer(
     charmAnchorSkip = charmAnchorSkipIn * charmWorldScale;
   }
 
+  /**
+   * Everything a charm model BORROWS from the glTF cache: its geometry and its
+   * materials as parsed.
+   *
+   * cloneSkeleton copies the node tree and nothing under it, so every mesh in a
+   * charm's clone starts out holding the cache's own geometry and material —
+   * the same objects every other viewer, bake and card hanging that charm on
+   * the page is drawing with. removeCharm used to dispose the lot, which freed
+   * them out from under all of those (a re-upload and a program relink on their
+   * next frame, a hitch per swap) and did it again on every charm change.
+   */
+  function charmSharedParts(root: import("three").Object3D): ReadonlySet<object> {
+    const shared = new Set<object>();
+    root.traverse((n) => {
+      const mesh = n as import("three").Mesh;
+      if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
+      shared.add(mesh.geometry);
+      for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) if (mat) shared.add(mat);
+    });
+    return shared;
+  }
+  /**
+   * Dispose what a charm OWNS and nothing else: the flat art's plane and its
+   * material (shared = null: it is all ours — its map is the session's cached
+   * art and a material's dispose leaves maps alone), the tuned clones
+   * (tuneCharmShading), the dressed materials (dressCharm), the fade's private
+   * copies (beginCharmFade). Whatever is still the cache's — the geometry of
+   * every model charm, an untuned clasp's material on a charm that never
+   * faded — stays.
+   */
+  function disposeCharmParts(root: import("three").Object3D, shared: ReadonlySet<object> | null) {
+    root.traverse((n) => {
+      const mesh = n as import("three").Mesh;
+      if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
+      if (!shared?.has(mesh.geometry)) mesh.geometry.dispose();
+      for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+        if (mat && !shared?.has(mat)) mat.dispose();
+      }
+    });
+  }
+
   function removeCharm() {
     if (!charm) return;
     // The pop belongs to the object being dropped. Left latched, a charm rebuilt
@@ -10328,15 +10376,7 @@ async function buildViewer(
     invalidateCharmCollider();
     scene.remove(charm.sprite);
     scene.remove(charm.line);
-    // The charm owns whatever it was built from: a per-charm PlaneGeometry
-    // translated to hang by its top edge, or a cloned model. Walk it either way
-    // — a Sprite had nothing to dispose, a Group has its children's.
-    charm.sprite.traverse((n) => {
-      const mesh = n as import("three").Mesh;
-      if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
-      mesh.geometry.dispose();
-      for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) mat.dispose();
-    });
+    disposeCharmParts(charm.sprite, charm.shared);
     charm.line.geometry.dispose();
     (charm.line.material as import("three").Material).dispose();
     charm = null;
@@ -11632,7 +11672,64 @@ async function buildViewer(
     ring.scale.setScalar(1 + 0.18 * Math.sin(clock.getElapsedTime() * 8));
   }
 
-  async function setCharm(c: CharmPlacement | null) {
+  /**
+   * WHICH setCharm CALL OWNS THE CHARM: the newest one, always.
+   *
+   * A charm load is several fetches (the econ lookup, the GLB, the cloth
+   * sidecar, the tint masks) and calls were not ordered against each other.
+   * An older, slower load could land after a newer one and replace it; a
+   * charm removed while its load was still out came back when the load
+   * finished; and the craft form calls in on EVERY sticker change, so
+   * dragging a sticker while a charm was loading started one complete load —
+   * clone, re-shade, the 240-step settle — per tick of the drag, each landing
+   * over the last.
+   *
+   * Every call bumps the sequence, a removal included, and a load that lands
+   * under an older number is dropped. Calls for the same charm share the one
+   * load in flight instead of each starting their own.
+   */
+  let charmSeq = 0;
+  type CharmAssets = {
+    found: Awaited<ReturnType<typeof loadCharmModel>>;
+    fe: FeModel | null;
+    loaded: Awaited<ReturnType<typeof loadCharmTexture>> | null;
+    /** The pattern the model was shaded at — a later call may want another. */
+    seed: number;
+    /** Hung by a call (it is the live charm's now) or disposed as unwanted. */
+    spent: boolean;
+  };
+  /** The load in flight, keyed by IMAGE: a pattern differs by a re-shade, an
+   *  anchor by nothing at all, so neither needs a load of its own. */
+  let charmLoad: { image: string; p: Promise<CharmAssets> } | null = null;
+  function loadCharmAssets(image: string, seed: number): Promise<CharmAssets> {
+    if (charmLoad?.image === image) return charmLoad.p;
+    // A load nobody is waiting for any more (its callers were superseded while
+    // it was still the one in flight, so they left it for reuse) is unwanted
+    // from here on: let it go when it lands.
+    const prior = charmLoad;
+    if (prior) void prior.p.then(releaseCharmAssets);
+    const p = (async (): Promise<CharmAssets> => {
+      const found = await loadCharmModel(image, seed).catch(() => null);
+      const fe = found ? await loadCharmPhysics(found.stem) : null;
+      const loaded = found?.model ? null : await loadCharmTexture(image).catch(() => null);
+      return { found, fe, loaded, seed, spent: false };
+    })();
+    charmLoad = { image, p };
+    return p;
+  }
+  /** Dispose a landed load that will never be hung. Only its clone's own
+   *  materials (tuned, dressed) are anyone's to free — see disposeCharmParts. */
+  function releaseCharmAssets(a: CharmAssets) {
+    if (a.spent) return;
+    a.spent = true;
+    if (a.found?.model) disposeCharmParts(a.found.model, a.found.shared);
+  }
+
+  async function setCharm(c: CharmPlacement | null): Promise<void> {
+    // Claimed FIRST, before any early return: a removal or a no-op for the
+    // charm already hanging supersedes a load still in flight just as much as
+    // a different charm does.
+    const seq = ++charmSeq;
     if (disposed) return;
     if (!c) {
       removeCharm();
@@ -11700,11 +11797,29 @@ async function buildViewer(
     // The real prop first — CS2 charms are models, and a flat plane can only
     // ever look like one from the angle it is facing. The art stands in until an
     // extraction has pulled them.
-    const found = await loadCharmModel(c.image, c.seed ?? 0).catch(() => null);
+    const pending = loadCharmAssets(c.image, c.seed ?? 0);
+    const assets = await pending;
+    if (seq !== charmSeq || disposed || assets.spent) {
+      // SUPERSEDED. Free the clone only if no later call can still take it:
+      // while this is the load in flight, a newer call for the same charm is
+      // either waiting on it already or may yet reuse it.
+      if (disposed || charmLoad?.p !== pending) releaseCharmAssets(assets);
+      // Resolve when the charm that DID win is in, not now: a caller awaiting
+      // this (the pattern rail grades the live charm's albedo) wants the charm
+      // on screen, and right now that is still the previous one. charmWork is
+      // that newer call's promise — every caller assigns it — never this one's.
+      return disposed || seq === charmSeq ? undefined : charmWork;
+    }
+    if (charmLoad?.p === pending) charmLoad = null;
+    assets.spent = true;
+    const { found, fe, loaded } = assets;
     const model = found?.model ?? null;
-    const fe = found ? await loadCharmPhysics(found.stem) : null;
-    const loaded = model ? null : await loadCharmTexture(c.image).catch(() => null);
-    if (disposed || (!model && !loaded)) return;
+    if (!model && !loaded) return;
+    // Loaded at one pattern, wanted at another — a rail tick that arrived while
+    // the load was out. A re-shade, the same one the cheap path above does.
+    if (model && found?.shading && (c.seed ?? 0) !== assets.seed) {
+      tuneCharmShading(THREE, model, found.shading, c.seed ?? 0, found.masks);
+    }
     removeCharm();
     const pivot = charmPivot(c);
     // A plane that billboards about Y ONLY, rather than a THREE.Sprite.
@@ -11877,7 +11992,7 @@ async function buildViewer(
     );
     line.visible = false;
     scene.add(line);
-    charm = { sprite, line, pivot, pos, prev: pos.clone(), key, side: 1, cy: c.y ?? 0, cz: c.z ?? 0, w: cw, h: ch, d: cd, off: cOff, sim, shading: found?.shading ?? null, masks: found?.masks ?? null };
+    charm = { sprite, line, pivot, pos, prev: pos.clone(), key, side: 1, cy: c.y ?? 0, cz: c.z ?? 0, w: cw, h: ch, d: cd, off: cOff, sim, shading: found?.shading ?? null, masks: found?.masks ?? null, shared: found?.shared ?? null };
     beginCharmFade();
     // Face the flank it is actually clipped to, before the first frame draws.
     orientCharmToFlank(charm);

@@ -4787,12 +4787,18 @@ watch(
 );
 // Numeric edits / picker changes → live decal + charm updates. The viewer
 // no-ops on identical placements, so drag echoes don't rebuild anything.
+//
+// The charm is only re-sent when IT changed. Sent on every sticker change as
+// well, every tick of a sticker drag asked the viewer for the charm again: a
+// no-op once it hangs, but while it was still loading each tick was a fresh
+// claim on it.
 watch(
-  () => JSON.stringify([craft.value?.stickers, craft.value?.charm]),
-  () => {
+  [() => JSON.stringify(craft.value?.stickers), () => JSON.stringify(craft.value?.charm)],
+  ([, charmNow], [, charmWas]) => {
     const handle = modalViewer.current();
     if (!handle || !craft.value) return;
     handle.setStickers(craftStickerPlacements());
+    if (charmNow === charmWas) return;
     // Re-sample the albedo once the charm has actually landed — swapping charms
     // does not remount the viewer, so the mount-time sample belongs to the
     // previous one. Guarded on the handle still being the live one: a remount

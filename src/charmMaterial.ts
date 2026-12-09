@@ -979,7 +979,9 @@ export async function dressCharm(
     // Named after the vmat it was built from, so tuneCharmShading can find it
     // the same way it finds a material the decompiler wrote.
     mat.name = charmMaterialName(material);
-    (mesh.material as ThreeNS.Material)?.dispose?.();
+    // The placeholder is NOT disposed: the model is a cloneSkeleton of the
+    // shared glTF cache, so the material it held is the cache's own, the one
+    // every other clone of this blank starts from.
     mesh.material = mat;
   });
   return true;
