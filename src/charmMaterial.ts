@@ -662,7 +662,13 @@ export function tuneCharmShading(
       // csCharmMask(), which GLSL requires to be declared first.
       if (v.liquid) patchCharmLiquidShader(shader, owned);
     };
-    owned.customProgramCacheKey = () => `${prior.key}|${owned.onBeforeCompile.toString()}`;
+    // `lq`: the patch above injects the liquid shader only when the charm has
+    // one, and that choice is a closure variable — invisible in the function's
+    // source, so the source alone gave a liquid and a plain material the SAME
+    // key. Whichever compiled first, three handed its program to the other:
+    // a vessel drawn without its liquid, or a plain charm running the liquid
+    // shader over uniforms it never set.
+    owned.customProgramCacheKey = () => `${prior.key}|${owned.onBeforeCompile.toString()}|lq${v.liquid ? 1 : 0}`;
     owned.needsUpdate = true;
   });
 }
