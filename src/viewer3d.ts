@@ -1118,6 +1118,23 @@ const QUIET_AFTER = 30;
 const CARD_CAPTURE_DELAY_MS = 3500;
 /** Bloom under a 3D scene: a threshold over white, and two thirds the glow. */
 const SCENE_BLOOM = { threshold: 1.1, strength: 0.65 };
+/**
+ * THE BLOOM STRENGTH KNOB, ONTO THE LINEAR COMPOSITE. Until 2026-12-10 the
+ * composite was blended so that it stored bloom × max(bloom) (see buildComposer),
+ * and the knob's 0.05 was dialled in against that square. Added once, linearly,
+ * the same average glow takes 0.096 of it — measured against the squared
+ * composite in the shadertest mount (live viewer, Chromium), the added light
+ * per pixel over the frame:
+ * - CS2 lighting, Doppler Karambit: mean 2.85 → 2.43-3.35 (0.004-0.0056
+ *   effective), its brightest pixel 7.3 → 4.3-5.7;
+ * - Mirage 3D, the same: brightest 10.7 → 6.6, the faint halo round the
+ *   blade back (on 1387 pixels where the square left 509);
+ * - Inferno 3D, Fade Karambit: brightest 54.5 → 20.8, p99 35.4 → 12.7, and
+ *   102 fewer pixels pushed to white (+284 against +386 over the frame without bloom).
+ * The knob keeps its meaning (0.05 is the default look, a stored value scales
+ * from it), so the factor sits here rather than in its default.
+ */
+const BLOOM_LINEAR = 0.096;
 /** The most one pixel feeds the bloom (linear, before the threshold): see
  *  the bright-pass in buildComposer. `?bloomcap=` to tune. */
 const BLOOM_CAP = { scene: 6, studio: 12 };
@@ -17781,21 +17798,18 @@ async function buildViewer(
     // white", i.e. only real specular hits — the bubbles' lens highlights and the
     // polished metal — which is exactly what bloom is wanted for.
     const p0 = bloomParams();
-    const bloom = new UnrealBloomPass(new THREE.Vector2(cssW, cssH), p0.strength, p0.radius, p0.threshold);
+    const bloom = new UnrealBloomPass(new THREE.Vector2(cssW, cssH), p0.strength * BLOOM_LINEAR, p0.radius, p0.threshold);
     bloomPass = bloom;
-    const cm = bloom.compositeMaterial as import("three").ShaderMaterial;
-    cm.fragmentShader = cm.fragmentShader.replace(
-      "vec4 texel = texture2D( tDiffuse, vUv );",
-      "vec4 texel = texture2D( tDiffuse, vUv );" +
-        "float flLength = length(texel.rgb);" +
-        "float flFactor = clamp(flLength * 10.0, 0.0, 1.0);" +
-        "texel.a = mix(0.0, texel.a, flFactor);",
-    );
-    cm.blending = THREE.AdditiveBlending;
-    cm.depthTest = false;
-    cm.depthWrite = false;
-    cm.transparent = true;
-    cm.needsUpdate = true;
+    // THE COMPOSITE AS three WROTE IT. It used to be patched two ways, both
+    // from an older UnrealBloomPass: a fragment-shader replace aimed at a
+    // `vec4 texel = texture2D( tDiffuse, vUv );` line r186's composite does not
+    // have (a no-op), and AdditiveBlending + transparent on the composite
+    // itself. That composite writes vec4(bloom, max(bloom)) into a cleared
+    // target, so blending it SRC_ALPHA, ONE stored bloom × max(bloom): the
+    // glow went as its own square — faint halos all but gone, a hot spot
+    // several times over (the "white blob" reports). Unpatched, it stores the
+    // bloom itself and the pass's own blend adds it once, linearly; the
+    // strength is re-tuned to match (bloomParams).
     // THE BRIGHT-PASS TAKES NOTHING INSANE. A mirror-smooth blade turned onto
     // a scene's sun or item lamp reflects past what a half-float target holds
     // (three's GGX at its 0.0525 roughness floor peaks ~4e4 × the light), the
@@ -18174,7 +18188,7 @@ async function buildViewer(
         // above white (Italy's threshold 3.0, Ancient's 1.14): the item's
         // specular highlights still glow, the street does not.
         const inScene = !!vanityNow;
-        bloomPass.strength = inScene ? p.strength * SCENE_BLOOM.strength : p.strength;
+        bloomPass.strength = (inScene ? p.strength * SCENE_BLOOM.strength : p.strength) * BLOOM_LINEAR;
         bloomPass.radius = p.radius;
         bloomPass.threshold = inScene ? Math.max(p.threshold, SCENE_BLOOM.threshold) : p.threshold;
         const cap = (bloomPass.materialHighPassFilter as import("three").ShaderMaterial).uniforms.uBloomCap;
