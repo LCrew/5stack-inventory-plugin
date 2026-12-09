@@ -15929,8 +15929,14 @@ async function buildViewer(
       scene.environment = v.env;
       renderer.setRenderTarget(rt);
       renderer.compile(scene, camera);
-      renderer.setRenderTarget(null);
-      renderer.compile(scene, camera);
+      // The canvas's variant (tone mapped in the shader) only for a viewer
+      // that draws straight to it: a composited one never does, and its
+      // links were what this prime waited on — 0.3-0.5 s on Train, two
+      // programs relinked just before the scene came in (WebKit, 2026-12-09).
+      if (!(bloomOn || gradeWanted)) {
+        renderer.setRenderTarget(null);
+        renderer.compile(scene, camera);
+      }
     } catch {
       // The swap's first frame compiles them, as it always did.
     } finally {
