@@ -7182,8 +7182,20 @@ async function buildViewer(
    */
   const resetCamera = (side: "home" | "front" | "back" = "home") => {
     if (disposed) return;
+    // A reset is the LAST word on where the camera is. A sticker-zoom flight
+    // still in the air, or a flick's inertia still coasting, would otherwise
+    // carry on from the home pose on the very next frame and the button read
+    // as half-working.
+    holdCamera();
     camera.position.copy(homeCamPos);
     controls.target.copy(homeTarget);
+    // A pet's follow has moved camera and target together since the home pose
+    // was taken (followPet), by petFollowAt so far. Home is home RELATIVE TO
+    // THE BIRD: without this a bird that had wandered off reset to an empty
+    // frame, and the follow — which only adds what changes from here — never
+    // brought it back.
+    camera.position.add(petFollowAt);
+    controls.target.add(petFollowAt);
     if (side === "back") {
       // Turned about the PIVOT, not the origin. An agent's pivot is lifted to
       // the chest (just above), so turning about the origin would swing the
@@ -7989,6 +8001,9 @@ async function buildViewer(
   let camFlight: { t0: number; ms: number; from: CamPose; to: CamPose } | null = null;
   /** Where the camera was before frameStickers("in"), for "back". */
   let stickerReturn: CamPose | null = null;
+  const flightFrom = new THREE.Spherical();
+  const flightTo = new THREE.Spherical();
+  const flightDir = new THREE.Vector3();
   const stepCamFlight = () => {
     const f = camFlight;
     if (!f) return;
@@ -7996,12 +8011,28 @@ async function buildViewer(
     const k = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
     controls.target.lerpVectors(f.from.target, f.to.target, k);
     // Round the target, not through it: the direction turns, the standoff eases.
-    const d0 = f.from.pos.clone().sub(f.from.target);
-    const d1 = f.to.pos.clone().sub(f.to.target);
-    const len = d0.length() + (d1.length() - d0.length()) * k;
-    const dir = d0.normalize().lerp(d1.normalize(), k);
-    if (dir.lengthSq() < 1e-8) dir.copy(d1);
-    camera.position.copy(controls.target).addScaledVector(dir.normalize(), len);
+    //
+    // TURNED AS THE ORBIT TURNS — azimuth the short way round, elevation and
+    // standoff eased — rather than by blending the two view directions. A
+    // straight-line blend of unit vectors crawls at the ends and races through
+    // the middle, and when the flight starts behind the weapon (orbited round
+    // to the back, then "frame the stickers") the two directions are nearly
+    // opposite: the blend passes through almost zero and the view whipped
+    // round in a frame or two. A quaternion slerp fixes the speed but, for
+    // opposite directions, turns about an arbitrary axis — over the top,
+    // where the orbit's up is undefined and the picture spins. The orbit's
+    // own coordinates (OrbitControls works in them; the camera's up is world
+    // Y) go round the side at an even rate, which is the move a hand makes.
+    flightFrom.setFromVector3(flightDir.subVectors(f.from.pos, f.from.target));
+    flightTo.setFromVector3(flightDir.subVectors(f.to.pos, f.to.target));
+    let turn = flightTo.theta - flightFrom.theta;
+    turn -= Math.PI * 2 * Math.round(turn / (Math.PI * 2));
+    flightDir.setFromSphericalCoords(
+      flightFrom.radius + (flightTo.radius - flightFrom.radius) * k,
+      flightFrom.phi + (flightTo.phi - flightFrom.phi) * k,
+      flightFrom.theta + turn * k,
+    );
+    camera.position.copy(controls.target).add(flightDir);
     camera.zoom = f.from.zoom + (f.to.zoom - f.from.zoom) * k;
     camera.updateProjectionMatrix();
     panPx.lerpVectors(f.from.pan, f.to.pan, k);
