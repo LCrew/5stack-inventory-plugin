@@ -2866,6 +2866,16 @@ function bakePose(
     // studs and emblems stop reading as raised. Dropping it makes three derive
     // the frame from screen-space derivatives of the POSED geometry, which is
     // correct by construction. A stale tangent is worse than no tangent.
+    //
+    // And NO normalScale.y flip with it, though GLTFLoader adds one to any
+    // mesh it loads without tangents: that flip assumes the spec's frame,
+    // bitangent along -v. Our GLBs author theirs along +v (measured 2026-12-10
+    // on the Glock, AK-47 and Bloodhound gloves: cross(N,T)*w runs with dP/dv
+    // on >99% of triangles), which is exactly the frame the derivatives build,
+    // so dropping the tangent changes nothing about which way a map's Y reads
+    // — skinning it instead was rendered side by side and differs only in
+    // per-vertex vs per-pixel interpolation. Flipping here would turn every
+    // posed relief inside out against first person, which keeps the tangent.
     geom.deleteAttribute("tangent");
     geom.computeBoundingBox();
     geom.computeBoundingSphere();
