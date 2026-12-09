@@ -4337,6 +4337,8 @@ type ArmsMaps = {
   albedo: import("three").Texture;
   rm: import("three").Texture;
   normal: import("three").Texture;
+  /** Composited around a texture that failed — see leaseArmsComposite. */
+  incomplete?: boolean;
   dispose: () => void;
 };
 type ArmsCompositeEntry = {
@@ -4345,6 +4347,9 @@ type ArmsCompositeEntry = {
   refs: number;
   /** Resolved — only a finished composite is ever freed. */
   settled: ArmsMaps | null | undefined;
+  /** Never filed in armsComposites (incomplete): its leaseholders free it —
+   *  the last release, or the settle when every lease was already given back. */
+  unfiled?: boolean;
 };
 /**
  * THE EQUIPPED GLOVES' FINISH, KEPT BETWEEN FIRST-PERSON MOUNTS.
@@ -4411,10 +4416,22 @@ function leaseArmsComposite(
       }
     })().then((maps) => {
       made.settled = maps;
-      // Nothing to keep: a failed finish is asked for again next time.
-      if (!maps && armsComposites.get(key) === made) armsComposites.delete(key);
+      // Nothing to keep: a failed finish is asked for again next time — and
+      // so is an INCOMPLETE one. It was kept like a good one, so a texture
+      // that failed once left every later first person in that session
+      // wearing the degraded glove: the composite was served from here and
+      // the failed load (now retried, see TextureLru) never asked for again.
+      // The mount that got it still wears it; nothing after it is handed it.
+      if ((!maps || maps.incomplete) && armsComposites.get(key) === made) {
+        armsComposites.delete(key);
+        made.unfiled = !!maps;
+      }
+      if (made.unfiled && made.refs <= 0) {
+        made.settled = null;
+        maps?.dispose();
+      }
       trimArmsComposites(ARMS_COMPOSITE_SPARE);
-      return maps;
+      return made.settled ?? null;
     });
     entry = made;
     armsComposites.set(key, made);
@@ -4428,6 +4445,13 @@ function leaseArmsComposite(
       if (given) return;
       given = true;
       held.refs--;
+      // An unfiled composite is nobody else's to free (trimArmsComposites only
+      // walks the map): the last lease out takes it.
+      if (held.unfiled && held.refs <= 0 && held.settled) {
+        const s = held.settled;
+        held.settled = null;
+        s.dispose();
+      }
       trimArmsComposites(ARMS_COMPOSITE_SPARE);
     },
   };
