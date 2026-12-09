@@ -744,6 +744,17 @@ void main() {
     //    average. The sum is what preserves fine detail; averaging flattens it,
     //    which is exactly what the old 'normalize(n + dn*0.7)' did.
     vec3 outN = normalize(vec3(n.xy + detailXY + patN, n.z));
+    // ONE flip, where the decompile has two (customglove.glsl ~740 and ~755,
+    // net none) — and that is right HERE, not a transcription slip. Valve's
+    // second flip belongs to its own output encoding and runtime; what this
+    // map feeds is three's frame on the glove GLBs, whose bitangent runs
+    // along +v. Checked 2026-12-10 under one light from screen-top, item view
+    // and first person, Bloodhound | Snakebite: with this flip the skull
+    // emblem and the scales are lit on their upper edges like the geometric
+    // studs beside them (raised); without it they light from below. The
+    // newer compositor reaches the same convention through its own decode
+    // with no flip, checked the same way on Specialist | Chocolate
+    // Chesterfield — do not "fix" either to match the other's flip count.
     outN.y = -outN.y;
     fragColor = vec4(normalize(outN) * 0.5 + 0.5, 1.0);
   }
