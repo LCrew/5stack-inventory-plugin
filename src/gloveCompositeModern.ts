@@ -1076,6 +1076,16 @@ async function compositeGloveModernNow(
 
   const blank = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
   blank.needsUpdate = true;
+  // A missing NORMAL input must decode FLAT, and black does not: both of this
+  // shader's normal encodes are Valve's two-channel pair, (a + b - 1, a - b),
+  // which reads (0, 0) as fully sideways (object normal: x = -1) and (0, 1)
+  // as fully sideways the other way (layer normals read alpha and green). Mid
+  // grey in every channel, alpha included, is (0, 0, 1) through both. The
+  // composite is `incomplete` either way; this keeps it from also being lit
+  // edge-on while the missing map is retried.
+  const flatNormal = new THREE.DataTexture(new Uint8Array([128, 128, 128, 128]), 1, 1);
+  flatNormal.needsUpdate = true;
+  const missing = (fam: string) => (fam.endsWith("Normal") ? flatNormal : blank);
   const v4 = (k: string) => {
     const a = def.layer[k] ?? [0, 0, 0, 0];
     return new THREE.Vector4(a[0], a[1], a[2], a[3]);
@@ -1097,10 +1107,10 @@ async function compositeGloveModernNow(
     const fp = famPlace(fam);
     const mat = passMaterial(THREE, VERT, RESOLVE_FRAG, {
       uId: { value: layerId },
-      uT1: { value: loaded.get(`${fam}1`) ?? blank },
-      uT2: { value: loaded.get(`${fam}2`) ?? loaded.get(`${fam}1`) ?? blank },
-      uT3: { value: loaded.get(`${fam}3`) ?? loaded.get(`${fam}1`) ?? blank },
-      uT4: { value: loaded.get(`${fam}4`) ?? loaded.get(`${fam}1`) ?? blank },
+      uT1: { value: loaded.get(`${fam}1`) ?? missing(fam) },
+      uT2: { value: loaded.get(`${fam}2`) ?? loaded.get(`${fam}1`) ?? missing(fam) },
+      uT3: { value: loaded.get(`${fam}3`) ?? loaded.get(`${fam}1`) ?? missing(fam) },
+      uT4: { value: loaded.get(`${fam}4`) ?? loaded.get(`${fam}1`) ?? missing(fam) },
       // Damage and grime carry their own per-layer scale; everything else
       // rides the shared g_vUvScale<n>.
       uScaleX: {
@@ -1127,7 +1137,7 @@ async function compositeGloveModernNow(
     uPattern: { value: loaded.get("g_tPattern") ?? blank },
     uPatternProps: { value: loaded.get("g_tPatternProperties") ?? blank },
     uObjProps: { value: loaded.get("g_tObjectProperties") ?? blank },
-    uNormal: { value: loaded.get("g_tNormal") ?? blank },
+    uNormal: { value: loaded.get("g_tNormal") ?? flatNormal },
     uSub: { value: resolved.g_tSubstrate },
     uSubN: { value: resolved.g_tSubstrateNormal },
     uSubP: { value: resolved.g_tSubstrateProperties },
@@ -1193,6 +1203,7 @@ async function compositeGloveModernNow(
   renderer.setRenderTarget(prevTarget);
   quad.geometry.dispose();
   blank.dispose();
+  flatNormal.dispose();
   // The eight resolve targets fed the three passes above and are never read
   // again: freed now rather than with the glove (eleven targets with depth
   // buffers was ~420 MB at 2048). See gloveComposite for why this is safe.
