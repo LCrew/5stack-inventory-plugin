@@ -788,7 +788,9 @@ export async function prewarmScene(envKey: string, spot: VanitySpot = "weapon", 
   // A slot this map lacks answers null (and is gone from the cache already);
   // the viewer falls back to the weapon's, which is worth warming instead.
   if (!v && pick) return prewarmScene(envKey, "weapon", linger);
-  releaseVanity(vanityKey(map, pick), linger);
+  // A failed load left the cache with the reference it was given: a release
+  // now could only take one from a fresh load another viewer started since.
+  if (v) releaseVanity(vanityKey(map, pick), linger);
 }
 
 /**
@@ -16339,8 +16341,19 @@ async function buildViewer(
   let vanityHeld: string | null = null;
   /** The map `vanityHeld` resolved to — what acquireVanity was given. */
   let vanityMap: string | null = null;
-  /** The cache key acquired (vanityKey(map, pick)) — what releaseVanity takes. */
+  /** The cache key acquired (vanityKey(map, pick)) — what releaseVanity takes.
+   *  Set BEFORE the acquire is awaited: a viewer closed or switched away while
+   *  its scene still loads gives the reference back like any other. */
   let vanityKeyHeld: string | null = null;
+  /**
+   * WHICH APPLY IS CURRENT. Bumped by every applyVanity that starts a load and
+   * by every release; each continuation of a load checks that its generation
+   * is still this one. Comparing values (`vanityHeld === want`) was not
+   * enough: Italy → Mirage → Italy passed the first Italy load's checks again,
+   * and it showed a scene the switch to Mirage had already let go of (and
+   * disposed), on top of the second load's own.
+   */
+  let vanityGen = 0;
   /** The game's slot for this item (vanityScene.ts VANITY_SPOT_PICKS), and
    *  the one the scene up was actually drawn from: a map without that slot
    *  falls back to the weapon's. */
@@ -16548,6 +16561,8 @@ async function buildViewer(
   /** `linger`: see releaseVanity — a closing viewer lingers, a switch does not. */
   function releaseVanityHeld(linger = 0) {
     if (!vanityHeld) return;
+    // Every load still in flight is stale from here on (see vanityGen).
+    vanityGen++;
     if (vanityKeyHeld) releaseVanity(vanityKeyHeld, linger);
     vanityPreviewNow = null;
     vanityHeld = null;
@@ -16651,9 +16666,9 @@ async function buildViewer(
       });
     } else if (r.daylight) setBackdrop(getDaylight(THREE, renderer, daylightTone(r.daylight)).plate, true);
   }
-  const previewFor = (r: ViewerEnvironment, want: string, map: string, pick?: VanityPick) =>
+  const previewFor = (r: ViewerEnvironment, live: () => boolean, map: string, pick?: VanityPick) =>
     void previewVanity(map, pick).then((p) => {
-      if (p && !disposed && vanityHeld === want && rigKey === r.key && !vanityNow) showVanityPreview(r, p);
+      if (p && live() && !vanityNow) showVanityPreview(r, p);
     });
   function applyVanity(r: ViewerEnvironment) {
     applyWeather(r);
@@ -16665,44 +16680,66 @@ async function buildViewer(
       return;
     }
     vanityHeld = want;
+    // This load's continuations run only while no release or later apply
+    // has happened since (see vanityGen).
+    const gen = ++vanityGen;
+    const live = () => !disposed && gen === vanityGen && rigKey === r.key;
     if (loopStarted) void warmItemPrograms(r);
     // A pattern (`*cbble*vanity`) names the map only once the mount's scene
     // index says which one it has; `vanityHeld` keeps the pattern, so a
     // switch away still releases what this acquired.
     void resolveSceneMap(want)
       .then(async (map) => {
-        if (!map || disposed || vanityHeld !== want || rigKey !== r.key) return null;
+        if (!map || !live()) return null;
         vanityMap = map;
         // The game's own slot for this kind of item, where the map has it;
-        // the weapon's otherwise (an acquire that cannot find the slot answers
-        // null, and is let go of at once).
+        // the weapon's otherwise.
         const pick = vanitySpot === "weapon" ? undefined : VANITY_SPOT_PICKS[vanitySpot];
         if (pick) {
           const key = vanityKey(map, pick);
+          // Held from the acquire on: a release while it loads (a close, a
+          // switch) gives this reference back. Set only once the acquire had
+          // answered, it was never given back — the scene (100-280 MB) stayed
+          // for the session, and evictIdleVanity skips a scene with a holder.
+          vanityKeyHeld = key;
           const acquiring = acquireVanity({ THREE, GLTFLoader }, renderer, map, pick);
-          previewFor(r, want, map, pick);
+          previewFor(r, live, map, pick);
           const v = await acquiring;
+          // Stale: whoever made it so released `key` already.
+          if (!live()) return null;
           if (v) {
-            vanityKeyHeld = key;
             vanitySpotUsed = vanitySpot;
             return v;
           }
-          releaseVanity(key);
-          if (disposed || vanityHeld !== want || rigKey !== r.key) return null;
+          // No such slot on this map (the load threw, and a failed load
+          // leaves the cache with the reference it was given): nothing is
+          // held. Releasing `key` here could take a reference from a fresh
+          // load of it that another viewer has started since.
+          vanityKeyHeld = null;
         }
         vanityKeyHeld = map;
         vanitySpotUsed = "weapon";
         const acquiring = acquireVanity({ THREE, GLTFLoader }, renderer, map);
-        previewFor(r, want, map);
+        previewFor(r, live, map);
         return acquiring;
       })
       .then(async (v) => {
-        if (disposed || vanityHeld !== want || rigKey !== r.key) return;
-        if (!v) return dropVanityPreview(r);
+        if (!live()) return;
+        if (!v) {
+          // The scene did not come (a failed load is gone from the cache,
+          // and holds nothing). Not held any more either: first person's
+          // warm-up waits while a scene is held and not yet up (fpvWarm),
+          // and polled every 500 ms for the life of the viewer behind a
+          // scene that would never come; and a later switch back to this
+          // scenery tries again.
+          vanityGen++;
+          vanityHeld = vanityMap = vanityKeyHeld = null;
+          return dropVanityPreview(r);
+        }
         const primeAt = performance.now();
         await primeForScene(v);
         if (/[?&]sceneperf/.test(location.search)) console.info(`[perf] ${v.map} item primed in ${(performance.now() - primeAt).toFixed(0)} ms`);
-        if (disposed || vanityHeld !== want || rigKey !== r.key) return;
+        if (!live()) return;
         // Up at once, whatever the wireframe's front has reached: the scene
         // rises in behind it (vanityScene.ts WIPE_MS) — the user's ask of
         // 2026-12-09, after the wipe used to cut the rise short.
@@ -17372,6 +17409,8 @@ async function buildViewer(
   let fpvWarmTimer: ReturnType<typeof setTimeout> | undefined;
   let fpvWarmRelease: (() => void) | null = null;
   let fpvWarmGiven = false;
+  /** Times the warm-up has waited on a 3D scene coming in (500 ms apiece). */
+  let fpvWarmWaits = 0;
   const giveBackFpvWarm = () => {
     fpvWarmsInGrace.delete(giveBackFpvWarm);
     fpvWarmGiven = true;
@@ -17388,8 +17427,10 @@ async function buildViewer(
         // NOT WHILE A 3D SCENE COMES IN: its uploads and links (~10 frames
         // over 34 ms in WebKit, the worst ~230 ms) would land in the
         // wireframe's rise or the scene's wipe. Asked again until the scene
-        // is up and has risen in.
-        if (vanityHeld && (!vanityNow || vanityBg?.animating)) {
+        // is up and has risen in — for a minute at most: a scene that failed
+        // lets go of `vanityHeld` (applyVanity), and one whose download hangs
+        // must not keep this asking for the life of the viewer.
+        if (vanityHeld && (!vanityNow || vanityBg?.animating) && ++fpvWarmWaits < 120) {
           fpvWarmTimer = setTimeout(go, 500);
           return;
         }
