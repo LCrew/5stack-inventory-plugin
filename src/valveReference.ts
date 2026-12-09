@@ -220,6 +220,11 @@ export interface ValveRefNotes {
   unevaluated: string[];
   /** Textures the combo samples that we had nothing for. */
   missingTextures: string[];
+  /** The subset of those the finish or the weapon NAMED and that failed to
+   *  load — a degraded render, which missingTextures alone cannot say: it also
+   *  lists textures a material never names, which the game binds a default
+   *  for just as we do. compositePaint marks a composite incomplete on these. */
+  failedTextures: string[];
 }
 
 /** What building a Valve composite needs — compositePaint resolves all of it. */
@@ -379,7 +384,7 @@ export async function buildValveMaterials(
   mode: "runtime" | "oracle",
 ): Promise<ValveMaterials> {
   const { THREE, def } = inp;
-  const notes: ValveRefNotes = { unbound: [], unevaluated: [], missingTextures: [] };
+  const notes: ValveRefNotes = { unbound: [], unevaluated: [], missingTextures: [], failedTextures: [] };
   const key = `${mode}|${combo.meta.id}`;
   let conv = programCache.get(key);
   if (!conv) {
@@ -423,6 +428,8 @@ export async function buildValveMaterials(
         // Named so a finish leaning on one is visible in the parity panel. The
         // glitter sheet's alpha only ever gates a dead branch (w < 0).
         if (t !== "g_tGlitterNormal") notes.missingTextures.push(t);
+        // Named and still nothing: it failed, rather than never existing.
+        if (url && t !== "g_tGlitterNormal") notes.failedTextures.push(t);
         tex =
           t === "g_tNormal" || t === "g_tSurface" ? fallback([128, 128, 255, 255])
           : t === "g_tGlitterNormal" ? fallback([128, 128, 0, 0])

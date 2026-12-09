@@ -205,8 +205,15 @@ const paintCache = new Map<string, Promise<PaintDef | null>>();
 export function loadPaintDef(paintMaterial: string): Promise<PaintDef | null> {
   let cached = paintCache.get(paintMaterial);
   if (!cached) {
-    cached = fetchPaintDef(paintMaterial);
-    paintCache.set(paintMaterial, cached);
+    const made = fetchPaintDef(paintMaterial);
+    cached = made;
+    paintCache.set(paintMaterial, made);
+    // A failure is not remembered: a fetch that failed once (a blip, a file the
+    // extraction had not written yet) answered null for the rest of the
+    // session, and every later open of that skin rendered it untextured.
+    void made.then((def) => {
+      if (!def && paintCache.get(paintMaterial) === made) paintCache.delete(paintMaterial);
+    });
   }
   return cached;
 }
@@ -887,6 +894,13 @@ export function loadWeaponInputs(model: string, legacy = false): Promise<WeaponI
       }
     })();
     weaponInputsCache.set(dir, cached);
+    // Not remembered when it failed — the same reason as loadPaintDef. A null
+    // here composites every skin of this weapon on generic inputs, and that
+    // composite is now `incomplete`, so the next open must get to try again.
+    const made = cached;
+    void made.then((got) => {
+      if (!got && weaponInputsCache.get(dir) === made) weaponInputsCache.delete(dir);
+    });
   }
   return cached;
 }
@@ -2639,6 +2653,9 @@ async function compositePaintNow(
   // are tuned; Valve's shader assumes real inputs), a debug pass was asked for
   // (the rig's probes are port stages), or the combo failed to link.
   let path: "valve" | "port" = "port";
+  /** Valve's runtime rendered with a texture the finish names that failed to
+   *  load — see ValveRefNotes.failedTextures. */
+  let valveFailed = false;
   if (!opts.debug && !opts.forcePort && opts.weapon?.ao) {
     const combo = await loadValveCombo(valveComboId(def, opts.weapon)).catch(() => null);
     const mats = combo ? await buildValveMaterials(valveInputs, combo, "runtime").catch(() => null) : null;
@@ -2657,6 +2674,7 @@ async function compositePaintNow(
         console.warn(`[paint] Valve combo ${mats.comboId} failed to link — rendering ${modelKey} with the port`);
       } else {
         path = "valve";
+        valveFailed = mats.notes.failedTextures.length > 0;
       }
       mats.dispose();
     }
@@ -2687,21 +2705,48 @@ async function compositePaintNow(
     debugRT?.dispose();
     for (const t of [white, black, aoDefault, rmDefault, grayDefault]) t.dispose();
   };
-  // A texture this paint NAMES failed to fetch, so the composite above ran on
-  // fallbacks and is not the real skin. Only textures the def actually declares
-  // count — plenty of finishes legitimately have no overlay or mask, and
+  // A texture this composite NAMED failed to fetch, so the composite above ran
+  // on fallbacks and is not the real skin. Only what was actually asked for
+  // counts — plenty of finishes legitimately have no overlay or mask, and
   // treating those absences as failure would condemn every skin.
+  //
+  // EVERY input, not five of them. This used to check only the paint's pattern,
+  // masks, overlay and rough/metal maps, so a composite made without the
+  // weapon's own inputs (a meta.json that failed: generic cavity, generic base
+  // colour, generic masks), or with its colour/AO/metalness missing, or a case
+  // hardening with no ramp (greyscale), or Valve's runtime sampling a fallback
+  // for a texture the finish names — all passed as complete and went up to the
+  // SHARED store, where the key never changes and nothing re-bakes it.
   //
   // Computed per-composite rather than read from the global `failedUrls`, which
   // accumulates across the whole session and would condemn every later skin
   // once any one of them had failed.
-  const incomplete = ([
-    [def.pattern, pattern],
-    [def.masks, masks],
-    [def.overlay, overlayTex],
-    [def.paintRoughnessTex, roughTex],
-    [def.paintMetalnessTex, metalTex],
-  ] as const).some(([named, loaded]) => !!named && !loaded);
+  const incomplete =
+    // The caller asked for this weapon's inputs and there were none: see
+    // loadWeaponInputs (which no longer remembers the failure).
+    ("weapon" in opts && !opts.weapon) ||
+    ([
+      [patternUrl, pattern],
+      [wearUrl, wearT],
+      [grungeUrl, grunge],
+      [masksUrl, masks],
+      [aoUrl, ao],
+      [colorUrl, baseColor],
+      [rmUrl, baseRM],
+      [roughTexUrl, roughTex],
+      [metalTexUrl, metalTex],
+      [overlayUrl, overlayTex],
+      [overlayMaskUrl, overlayMaskTex],
+      [caseRampUrl, caseRampTex],
+      [paintNormalUrl, paintNormalTex],
+      [pearlMaskUrl, pearlMaskTex],
+      [magUrl, magTex],
+      [wantsProjection ? opts.weapon?.position : null, posTex],
+      [wantsProjection ? opts.weapon?.surface : null, surfTex],
+    ] as const).some(([url, loaded]) => !!url && !loaded) ||
+    // The ramp IS the colour; without one the port drew greyscale.
+    (def.caseHardening && !caseRampTex) ||
+    valveFailed;
 
   // Hand the freshly rendered pair to the shared store so the next client — on
   // any machine — skips everything above. Gated on `incomplete` for the same
@@ -2744,6 +2789,11 @@ async function compositePaintNow(
   }
   // A forced port render must never be served to a normal request.
   if (opts.forcePort) return { albedo: albedoRT.texture, rm: rmRT.texture, debug: debugRT?.texture, incomplete, release: dispose };
+
+  // Nor is a degraded one kept for the next request of the same key: the
+  // textures that failed are retried on the next composite (see TextureLru),
+  // and reopening the skin should get that chance rather than this pair.
+  if (incomplete) return { albedo: albedoRT.texture, rm: rmRT.texture, debug: debugRT?.texture, incomplete, release: dispose };
 
   return fileComposite(cache, key, {
     result: { albedo: albedoRT.texture, rm: rmRT.texture, debug: debugRT?.texture, incomplete },
