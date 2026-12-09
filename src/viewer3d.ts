@@ -1755,6 +1755,12 @@ const bloomParams = liveNumbers(() => ({
   radius: debugNumber("bloomradius", 0.3),
   threshold: debugNumber("bloomthreshold", 0.18),
 }));
+/** The bloom cap — see BLOOM_CAP. One knob over both defaults, asked for per
+ *  frame like the rest and parsed only when a number changes. */
+const bloomCapParams = liveNumbers(() => ({
+  scene: debugNumber("bloomcap", BLOOM_CAP.scene),
+  studio: debugNumber("bloomcap", BLOOM_CAP.studio),
+}));
 /** The first-person frame's shift, asked for per frame like the bloom knobs. */
 const fpvShiftParams = liveNumbers(() => ({
   x: debugNumber("fpvshiftx", 0.1),
@@ -9236,10 +9242,13 @@ async function buildViewer(
    *  reflection can cross a sticker that faces the viewer. */
   const HOLO_GLINT = new THREE.Vector3(-0.1, 0.15, 1).normalize();
   const holoTmp = { eye: new THREE.Vector3() };
+  /** Reused per frame — see stepStickerHolo. */
+  const holoLives: StickerHoloLive[] = [];
   function stepStickerHolo() {
     // The decals live in the SCENE, not under `object` (see buildDecal), so
     // they are found through the slot map rather than a traversal.
-    const lives: StickerHoloLive[] = [];
+    const lives = holoLives;
+    lives.length = 0;
     for (const mesh of liveMesh.values()) {
       const live = (mesh.material as import("three").Material | undefined)?.userData?.stkHolo as
         | StickerHoloLive
@@ -12187,6 +12196,27 @@ async function buildViewer(
   }
   /** Last camera orientation the cloth was stepped at — see stepCharm. */
   const charmCamQ = new THREE.Quaternion();
+  /**
+   * Scratch for the flat-art charm's pendulum and its cord (stepCharm,
+   * updateCharmVisuals). Both run every frame the charm is on screen — the
+   * visuals even while it sleeps — and used to build a dozen vectors and six
+   * probe arrays a frame for the collector to sweep up mid-orbit.
+   */
+  const flat = {
+    acc: new THREE.Vector3(),
+    next: new THREE.Vector3(),
+    vel: new THREE.Vector3(),
+    cpos: new THREE.Vector3(),
+    toPivot: new THREE.Vector3(),
+    probe: new THREE.Vector3(),
+    nrm: new THREE.Vector3(),
+    dir: new THREE.Vector3(),
+    look: new THREE.Vector3(),
+    mid: new THREE.Vector3(),
+    span: new THREE.Vector3(),
+  };
+  /** The six directions the flat charm probes for the weapon around it. */
+  const FLAT_PROBES: [number, number][] = [[AXIS_S, 1], [AXIS_S, -1], [AXIS_L, 1], [AXIS_L, -1], [AXIS_H, 1], [AXIS_H, -1]];
   function stepCharm() {
     if (!charm) return;
     if (charm.sim) {
@@ -12205,24 +12235,22 @@ async function buildViewer(
     if (!charmDragging) {
       const dt = 1 / 60;
       const damp = 0.985;
-      const acc = new THREE.Vector3(0, -GRAVITY, 0);
+      const acc = flat.acc.set(0, -GRAVITY, 0);
       // Faint breeze ONLY while clearly airborne — near the gun it just
       // injects energy the collision has to fight.
       if (charmCalm < 6) {
         acc.x += Math.sin(t * 1.3) * GRAVITY * 0.005;
         acc.z += Math.cos(t * 0.8) * GRAVITY * 0.004;
       }
-      const next = charm.pos
-        .clone()
-        .add(charm.pos.clone().sub(charm.prev).multiplyScalar(damp))
-        .add(acc.multiplyScalar(dt * dt));
+      // pos + (pos - prev) * damp + acc * dt^2
+      const next = flat.next.copy(charm.pos).sub(charm.prev).multiplyScalar(damp).add(charm.pos).add(acc.multiplyScalar(dt * dt));
       charm.prev.copy(charm.pos);
       charm.pos.copy(next);
       // Velocity clamp — runaway energy can never build up.
-      const vel = charm.pos.clone().sub(charm.prev);
+      const vel = flat.vel.copy(charm.pos).sub(charm.prev);
       const vmax = sizeL * 0.012;
       if (vel.length() > vmax) {
-        charm.pos.copy(charm.prev.clone().add(vel.normalize().multiplyScalar(vmax)));
+        charm.pos.copy(charm.prev).add(vel.normalize().multiplyScalar(vmax));
       }
     }
     // Collision FIRST, cord clamp LAST. The old order (cord, then push-out)
@@ -12243,12 +12271,13 @@ async function buildViewer(
       // ring), and never push along the cord — the anchor surface is supposed to
       // be right there, it isn't a penetration. The offset is carried through
       // the sprite's own rotation, since the group is turned to face the flank.
-      const cpos = charm.pos.clone().add(charm.off.clone().applyQuaternion(charm.sprite.quaternion));
-      const toPivot = charm.pivot.clone().sub(cpos).normalize();
+      const cpos = flat.cpos.copy(charm.off).applyQuaternion(charm.sprite.quaternion).add(charm.pos);
+      const toPivot = flat.toPivot.copy(charm.pivot).sub(cpos).normalize();
       const collider = charmColliderFor(charm.pivot, CORD_LEN + charm.off.length() + rC);
-      let best: { nrm: import("three").Vector3; depth: number } | null = null;
-      for (const [ax, sign] of [[AXIS_S, 1], [AXIS_S, -1], [AXIS_L, 1], [AXIS_L, -1], [AXIS_H, 1], [AXIS_H, -1]] as [number, number][]) {
-        const d = new THREE.Vector3();
+      let bestDepth = 0;
+      let hasBest = false;
+      for (const [ax, sign] of FLAT_PROBES) {
+        const d = flat.probe.set(0, 0, 0);
         d.setComponent(ax, sign);
         if (d.dot(toPivot) > 0.6) continue;
         raycaster.set(cpos, d);
@@ -12263,23 +12292,25 @@ async function buildViewer(
           // collision.
           if (hit.point.distanceTo(charm.pivot) < CORD_LEN * 1.2) continue;
           const depth = rC - hit.distance;
-          if (!best || depth > best.depth) {
-            best = { nrm: hit.face.normal.clone().transformDirection(hit.object.matrixWorld), depth };
+          if (!hasBest || depth > bestDepth) {
+            hasBest = true;
+            bestDepth = depth;
+            flat.nrm.copy(hit.face.normal).transformDirection(hit.object.matrixWorld);
           }
         }
       }
       raycaster.far = Infinity;
-      if (best) {
+      if (hasBest) {
         contact = true;
-        charm.pos.add(best.nrm.multiplyScalar(best.depth * 0.35)); // soft push
+        charm.pos.add(flat.nrm.multiplyScalar(bestDepth * 0.35)); // soft push
         charm.prev.lerp(charm.pos, 0.85); // contact kills most velocity
       }
     }
     // Cord constraint (taut only — it can hang slack while dragged upward).
-    const dir = charm.pos.clone().sub(charm.pivot);
+    const dir = flat.dir.copy(charm.pos).sub(charm.pivot);
     const len = dir.length();
     if (len > CORD_LEN && !charmDragging) {
-      charm.pos.copy(charm.pivot.clone().add(dir.multiplyScalar(CORD_LEN / len)));
+      charm.pos.copy(charm.pivot).add(dir.multiplyScalar(CORD_LEN / len));
     }
     // Settle detection → sleep. Measured against the last FULLY RESOLVED
     // position, not charm.prev: collision mutates prev mid-frame, so comparing
@@ -12370,12 +12401,15 @@ async function buildViewer(
    * photographed, and a card bake has to be deterministic.
    */
   let swayBase: import("three").Quaternion | null = null;
+  // Reused: this runs on every frame of every standalone charm.
+  const swayEuler = new THREE.Euler();
+  const swayTurn = new THREE.Quaternion();
   function stepCharmIdle(now: number) {
     if (kind !== "charm" || opts?.still) return;
     if (!swayBase) swayBase = object.quaternion.clone();
     const t = now / 1000;
-    const e = new THREE.Euler(Math.sin(t * 1.07) * 0.06, 0, Math.cos(t * 0.63) * 0.04);
-    object.quaternion.copy(swayBase).multiply(new THREE.Quaternion().setFromEuler(e));
+    swayEuler.set(Math.sin(t * 1.07) * 0.06, 0, Math.cos(t * 0.63) * 0.04);
+    object.quaternion.copy(swayBase).multiply(swayTurn.setFromEuler(swayEuler));
   }
 
   let lqLast = 0;
@@ -12415,17 +12449,17 @@ async function buildViewer(
     // and to world up, so it hangs alongside the body rather than cutting into
     // it. That is also why the earlier full lookAt swung the charm THROUGH the
     // weapon — it had no fixed relationship to the body at all.
-    charm.sprite.lookAt(charm.pos.clone().add(charmFacing));
+    charm.sprite.lookAt(flat.look.copy(charm.pos).add(charmFacing));
     // Stretch the chain cylinder between pivot and bob. Only show it while
     // the charm is actually away from its anchor (dragging/swinging) — at
     // rest the art's own clasp sits at the anchor and a leftover cord stub
     // reads as a floating black bar.
-    const mid = charm.pivot.clone().add(charm.pos).multiplyScalar(0.5);
-    const span = charm.pos.clone().sub(charm.pivot);
+    const mid = flat.mid.copy(charm.pivot).add(charm.pos).multiplyScalar(0.5);
+    const span = flat.span.copy(charm.pos).sub(charm.pivot);
     charm.line.visible = !charmAsleep && span.length() > CORD_LEN * 1.2;
     charm.line.position.copy(mid);
     charm.line.scale.set(1, Math.max(span.length(), 1e-5), 1);
-    charm.line.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), span.clone().normalize());
+    charm.line.quaternion.setFromUnitVectors(WORLD_Y, span.normalize());
   }
 
   // ---- Interactive placement ---------------------------------------------------
@@ -15673,15 +15707,20 @@ async function buildViewer(
     }
     return best;
   }
+  /** The carrier bones and their bind inverses, looked up once: this runs every
+   *  first-person frame, and getObjectByName walks the whole weapon to answer. */
+  const dualBones = new Map<string, { bone: import("three").Object3D | null; bindInv: import("three").Matrix4 }>();
   function followDualParts() {
     if (!dualBind.size) return;
     for (const [name, bind] of dualBind) {
-      const bone = object.getObjectByName(name);
+      let carrier = dualBones.get(name);
+      if (!carrier) dualBones.set(name, (carrier = { bone: object.getObjectByName(name) ?? null, bindInv: bind.clone().invert() }));
+      const bone = carrier.bone;
       if (!bone) continue;
       bone.updateWorldMatrix(true, false);
       let m = dualNow.get(name);
       if (!m) dualNow.set(name, (m = new THREE.Matrix4()));
-      m.multiplyMatrices(bone.matrixWorld, dualInv.copy(bind).invert());
+      m.multiplyMatrices(bone.matrixWorld, carrier.bindInv);
     }
     for (const mesh of liveMesh.values()) {
       // A gun's stickers ride their own part (followStickerParts), which already
@@ -17803,7 +17842,7 @@ async function buildViewer(
         bloomPass.radius = p.radius;
         bloomPass.threshold = inScene ? Math.max(p.threshold, SCENE_BLOOM.threshold) : p.threshold;
         const cap = (bloomPass.materialHighPassFilter as import("three").ShaderMaterial).uniforms.uBloomCap;
-        if (cap) cap.value = debugNumber("bloomcap", inScene ? BLOOM_CAP.scene : BLOOM_CAP.studio);
+        if (cap) cap.value = inScene ? bloomCapParams().scene : bloomCapParams().studio;
       }
       if (composerSized?.c !== c || composerSized.w !== cssW || composerSized.h !== cssH) {
         c.setSize(cssW, cssH);
