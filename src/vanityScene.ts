@@ -47,6 +47,7 @@ import { getAssetOrigin, withAssetVersion } from "./api";
 import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
 import { decodedSmall, halfIfOver, imageSize, programsReady, uploadAcrossFrames } from "./bitmapTexture";
+import { decodePictureOffThread, isPixels } from "./pixelDecode";
 
 type Three = typeof ThreeNS;
 
@@ -354,7 +355,21 @@ function smallBitmapLoader(THREE: Three, manager: ThreeNS.LoadingManager, maxSid
     const at = manager.resolveURL((loader.path ?? "") + url);
     manager.itemStart(at);
     void (async () => {
-      const res = await fetch(at, { credentials: loader.crossOrigin === "anonymous" ? "same-origin" : "include", headers: loader.requestHeader });
+      const init: RequestInit = { credentials: loader.crossOrigin === "anonymous" ? "same-origin" : "include", headers: loader.requestHeader };
+      // FETCHED AND DECODED IN A WORKER, an opaque picture handed back as
+      // pixels (pixelDecode.ts): it goes up to the GPU in a millisecond where
+      // a bitmap took 30-75 ms of main thread in WebKit. GLTFLoader wraps
+      // whichever comes in a Texture; loadVanity marks the pixels' as data
+      // textures before they are uploaded.
+      const off = await decodePictureOffThread(at, { maxSide: maxSide || undefined, init }).catch(() => null);
+      if (off) {
+        if ("bitmap" in off) {
+          if (off.sized) decodedSmall.add(off.bitmap);
+          return off.bitmap as unknown as ImageBitmap;
+        }
+        return off.pixels as unknown as ImageBitmap;
+      }
+      const res = await fetch(at, init);
       const blob = await res.blob();
       const size = imageSize(new Uint8Array(await blob.slice(0, 32).arrayBuffer()));
       // As ImageBitmapLoader asks (GLTFLoader leaves its options as they come).
@@ -450,7 +465,7 @@ function releaseDecodedImages(renderer: ThreeNS.WebGLRenderer, root: ThreeNS.Obj
   let freed = 0;
   for (const [source, users] of bySource) {
     const img = source.data as (ImageBitmap | HTMLImageElement | null) & { close?: () => void };
-    if (!img || !(typeof img.close === "function" || (typeof HTMLImageElement !== "undefined" && img instanceof HTMLImageElement))) continue;
+    if (!img || !(typeof img.close === "function" || isPixels(img) || (typeof HTMLImageElement !== "undefined" && img instanceof HTMLImageElement))) continue;
     const up = users.every((t) => {
       const p = renderer.properties.get(t) as { __version?: number };
       return t.version > 0 && p.__version === t.version;
@@ -1011,8 +1026,9 @@ async function loadVanity(
   const manager = new THREE.LoadingManager();
   // And the cut's own tag (sceneCutTag): a re-cut may keep a texture's name.
   manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withCutTag(withAssetVersion(url), tag)));
-  // A phone's pictures decoded at the size it draws them (smallBitmapLoader).
-  if (SCENE_TEX_MAX > 0) manager.addHandler(/\.(webp|png)([?#]|$)/i, smallBitmapLoader(THREE, manager, SCENE_TEX_MAX));
+  // The pictures decoded off the main thread, an opaque one as pixels, and a
+  // phone's at the size it draws them (smallBitmapLoader).
+  manager.addHandler(/\.(webp|png)([?#]|$)/i, smallBitmapLoader(THREE, manager, SCENE_TEX_MAX));
   const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
   mark("parsed (textures decoded)");
   const root = gltf.scene;
@@ -1151,8 +1167,18 @@ async function loadVanity(
     console.info(`[perf] texture sizes ${JSON.stringify(Object.entries(sizes).sort())}`);
   }
   mark("shrunk");
+  // Pictures that came as pixels (pixelDecode.ts) go up as data textures:
+  // three uploads a data texture's array with texSubImage2D, mipmaps and all.
+  let asPixels = 0;
+  for (const t of textures) {
+    if (t && isPixels(t.source?.data) && !(t as { isDataTexture?: boolean }).isDataTexture) {
+      (t as { isDataTexture?: boolean }).isDataTexture = true;
+      t.needsUpdate = true;
+      asPixels++;
+    }
+  }
   await uploadAcrossFrames(renderer, textures);
-  mark(`uploaded ${textures.size}`);
+  mark(`uploaded ${textures.size} (${asPixels} as pixels)`);
   if (lighting.sky) scene.add(lighting.sky);
   scene.add(root);
   scene.updateMatrixWorld(true);
