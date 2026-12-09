@@ -2648,6 +2648,10 @@ const devFlagCount = computed(() => {
 function onDevHudKey(e: KeyboardEvent) {
   // Ctrl/Cmd+Shift+D. Shift keeps it clear of the browser's own Cmd+D (bookmark).
   if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === "D" || e.key === "d")) {
+    // Only where a cog is on screen: toggled with none, it was left "open"
+    // and the next click on a cog seemed to do nothing.
+    const cogShown = craft.value ? modal3d.value : focus3d.value && route.value.name === "focus";
+    if (!cogShown) return;
     e.preventDefault();
     devHudOpen.value = !devHudOpen.value;
   }
@@ -3082,13 +3086,13 @@ function craftBody() {
     // update route only leaves a column alone for a key it was never sent.
     style: craftHasStyle.value ? c.style : undefined,
     upgrade_level: craftHasStage.value ? c.stage : undefined,
-    stickers: c.stickers.map(toSpec),
-    patches: c.patches.map(toSpec),
+    stickers: c.stickers.map((a) => toSpec(a && freshAttachments() ? { ...a, inst: null } : a)),
+    patches: c.patches.map((a) => toSpec(a && freshAttachments() ? { ...a, inst: null } : a)),
     charm_id: c.charm?.id ?? null,
     charm_offset: c.charm
       ? {
           x: c.charm.x ?? null, y: c.charm.y ?? null, z: c.charm.z ?? null, seed: c.charm.seed ?? null,
-          inst: c.charm.inst ?? null, highlight: c.charm.highlight ?? null,
+          inst: freshAttachments() ? null : c.charm.inst ?? null, highlight: c.charm.highlight ?? null,
         }
       : null,
   };
@@ -3122,10 +3126,25 @@ async function openCraftInspect() {
 async function duplicateCraft() {
   if (!craft.value || craftBusy.value) return;
   if (!signedIn.value) return notify(tr("inventory.notify.sign_in_to_save", "Sign in to save this to your inventory."));
+  const was = { editing: editingId.value, duplicating: duplicating.value };
   editingId.value = null;
   duplicating.value = true;
-  await confirmCraft();
+  // A save that fails leaves the editor on the item it was on, not stuck in
+  // "copy" mode (the header read "Craft from imported item" and Save became
+  // Craft).
+  const saved = await confirmCraft();
+  if (!saved && craft.value) {
+    editingId.value = was.editing;
+    duplicating.value = was.duplicating;
+  }
 }
+/**
+ * A COPY wears attachments of its own. Sent with the original's `inst`, the
+ * server read the copy's stickers, patches and charm as the original's being
+ * moved onto it, and took them off the original — when the button promises to
+ * leave it untouched (review 2026-12-09). With no `inst` they are new ones.
+ */
+const freshAttachments = () => duplicating.value && editingId.value == null;
 /**
  * Attachments in this craft that are currently applied to something ELSE.
  *
@@ -3136,7 +3155,8 @@ async function duplicateCraft() {
  */
 function craftTakesFrom(): { name: string; from: string }[] {
   const c = craft.value;
-  if (!c) return [];
+  // A copy takes nothing from anywhere (freshAttachments).
+  if (!c || freshAttachments()) return [];
   const self = craftInstId.value != null ? String(craftInstId.value) : null;
   const out: { name: string; from: string }[] = [];
   const check = (a: Attach | null) => {
@@ -3152,16 +3172,21 @@ function craftTakesFrom(): { name: string; from: string }[] {
   check(c.charm);
   return out;
 }
-async function confirmCraft(andEquip = false) {
-  if (!craft.value || craftBusy.value) return;
+/** True once saved; false when nothing was saved (or a dialog now asks first). */
+async function confirmCraft(andEquip = false): Promise<boolean> {
+  if (!craft.value || craftBusy.value) return false;
   // Belt-and-braces behind the disabled button: the editor is reachable signed
   // out (and via a shared /craft/<id> draft link), so the commit re-checks
   // rather than trusting that no path got here.
-  if (!signedIn.value) return notify(tr("inventory.notify.sign_in_to_save", "Sign in to save this to your inventory."));
+  if (!signedIn.value) {
+    notify(tr("inventory.notify.sign_in_to_save", "Sign in to save this to your inventory."));
+    return false;
+  }
   // A craft still waiting over the gun would be lost by the save: it is not on
   // the form until it lands.
   if (craftPending.value) {
-    return notify(tr("inventory.notify.craft_pending", "Place the sticker craft on the gun, or put it back, before saving."), "error");
+    notify(tr("inventory.notify.craft_pending", "Place the sticker craft on the gun, or put it back, before saving."), "error");
+    return false;
   }
   const moving = craftTakesFrom();
   if (moving.length) {
@@ -3176,12 +3201,12 @@ async function confirmCraft(andEquip = false) {
       // Cleared before re-entering, or this would ask again forever.
       onConfirm: () => void saveCraft(andEquip),
     };
-    return;
+    return false;
   }
-  await saveCraft(andEquip);
+  return saveCraft(andEquip);
 }
-async function saveCraft(andEquip = false) {
-  if (!craft.value || craftBusy.value) return;
+async function saveCraft(andEquip = false): Promise<boolean> {
+  if (!craft.value || craftBusy.value) return false;
   craftBusy.value = true;
   // Before anything awaits: the side picker belongs to the modal on screen now.
   const sides = equipTeams.value;
@@ -3240,13 +3265,21 @@ async function saveCraft(andEquip = false) {
       // "doesn't fit that slot" and the craft was lost. Here the craft is saved
       // first and unconditionally; equipping can only fail on its own.
       let equipped = false;
+      /** What the slot held before, when it was another skin: the craft
+       *  takes the first slot of its kind, and "Crafted and equipped" alone
+       *  hid that your Negev, say, had just been swapped out. */
+      let replaced: string | null = null;
       if (andEquip && inst.slot) {
         const pos = positionForInstance(inst);
+        const was = pos ? rowFor(pos) : undefined;
+        if (was?.item && String(was.item_instance_id) !== String(inst.id)) replaced = itemName(was.item);
         if (pos) equipped = await equipInstanceAt(inst, pos, sides);
       }
       notify(
         equipped
-          ? tr("inventory.notify.crafted_equipped", "Crafted and equipped.")
+          ? replaced
+            ? `Crafted and equipped, in place of your ${replaced}.`
+            : tr("inventory.notify.crafted_equipped", "Crafted and equipped.")
           : andEquip
             ? tr(
                 "inventory.notify.crafted_not_equipped",
@@ -3263,8 +3296,10 @@ async function saveCraft(andEquip = false) {
     // crafted from the loadout, the inventory if you edited from there. It used
     // to hard-redirect to /items regardless, which threw away your place.
     closeCraft();
+    return true;
   } catch (e) {
     fail(e);
+    return false;
   } finally {
     craftBusy.value = false;
   }
@@ -3974,26 +4009,43 @@ function draftFromCraft(): Draft | null {
   };
 }
 
+/**
+ * The draft goes into the URL a moment after the last change, not on every
+ * one. A wear drag or a sticker drag changes the craft every frame, and each
+ * change was a history.replaceState: Safari allows about a hundred of those
+ * in a few seconds and then throws, and the panel's router answers the throw
+ * with location.replace — a full page load, in the middle of the drag (review
+ * 2026-12-09). The URL is only the draft's bookmark, so trailing it costs
+ * nothing.
+ */
+const DRAFT_URL_DEBOUNCE_MS = 400;
+let draftUrlTimer: ReturnType<typeof setTimeout> | undefined;
+function syncDraftUrl() {
+  if (routeSyncing || route.value.name !== "draft" || !craft.value) return;
+  const d = draftFromCraft();
+  if (!d) return;
+  const next = {
+    ...foreignQuery(router.query.value),
+    ...(router.query.value.d === "2" ? { d: "2" } : {}),
+    ...(team.value !== DEFAULT_TEAM ? { team: team.value } : {}),
+    ...encodeDraft(d, DEFAULT_WEAR),
+  };
+  const now = router.query.value;
+  const same =
+    Object.keys(next).length === Object.keys(now).length &&
+    Object.entries(next).every(([k, v]) => now[k] === v);
+  if (!same) router.go(router.path.value, { replace: true, query: next });
+}
 watch(
   craft,
   () => {
     if (routeSyncing || route.value.name !== "draft" || !craft.value) return;
-    const d = draftFromCraft();
-    if (!d) return;
-    const next = {
-      ...foreignQuery(router.query.value),
-      ...(router.query.value.d === "2" ? { d: "2" } : {}),
-      ...(team.value !== DEFAULT_TEAM ? { team: team.value } : {}),
-      ...encodeDraft(d, DEFAULT_WEAR),
-    };
-    const now = router.query.value;
-    const same =
-      Object.keys(next).length === Object.keys(now).length &&
-      Object.entries(next).every(([k, v]) => now[k] === v);
-    if (!same) router.go(router.path.value, { replace: true, query: next });
+    clearTimeout(draftUrlTimer);
+    draftUrlTimer = setTimeout(syncDraftUrl, DRAFT_URL_DEBOUNCE_MS);
   },
   { deep: true },
 );
+onBeforeUnmount(() => clearTimeout(draftUrlTimer));
 // Sticker geometry the viewer needs: the game's per-slot UV anchors plus the
 // bounds envelope. Spread straight into ViewerOpts so every mount site gets
 // both — a mount missing `stickerSlots` silently falls back to the old
@@ -4808,10 +4860,30 @@ let craftPreviewToken = 0;
 // Snapshot of the craft state as-opened: while nothing changed, the modal
 // shows the ALREADY-BAKED render instead of re-rendering it.
 let craftBaseline = "";
+// The name tag and the patches are part of what an item looks like: left out,
+// a patch change never refreshed an agent's still, and an editor holding an
+// unsaved name or patch read as unchanged (openView reused it, and closing
+// did not ask).
 const craftStateJson = () =>
   craft.value
-    ? JSON.stringify([craft.value.skin.id, craft.value.wear, craft.value.seed, craft.value.stickers, craft.value.charm, craft.value.stattrak, craft.value.style, craft.value.stage, craft.value.souvenir, craft.value.highlight])
+    ? JSON.stringify([craft.value.skin.id, craft.value.wear, craft.value.seed, craft.value.stickers, craft.value.charm, craft.value.stattrak, craft.value.style, craft.value.stage, craft.value.souvenir, craft.value.highlight, craft.value.nametag, craft.value.patches])
     : "";
+/**
+ * Close the editor the way a person does — Escape, Cancel, the ✕, a click
+ * outside — asking first when an owned item has edits that were not saved.
+ * Every one of those used to drop the edits without a word. (A save closes
+ * through closeCraft directly; so do the route and the equip paths.)
+ */
+function requestCloseCraft() {
+  const dirty = !!craft.value && !viewOnly.value && editingId.value != null && craftBaseline !== "" && craftStateJson() !== craftBaseline;
+  if (!dirty) return closeCraft();
+  confirmAsk.value = {
+    title: "Discard your changes?",
+    body: "This item has edits that aren't saved. Closing now throws them away.",
+    confirmLabel: "Discard",
+    onConfirm: () => closeCraft(),
+  };
+}
 /**
  * The still's image didn't load — a stored card bake that was never made (or a
  * 404 from the mount). Back to the catalog art, fade and all.
@@ -5442,16 +5514,25 @@ function deleteOwned(inst: InventoryItem, after?: () => void) {
     },
   };
 }
+/** Whether the other side can hold what `pos` holds — an AK-47 is never CT. */
+function otherTeamCanUse(pos: string): boolean {
+  const inst = equippedInstance(pos);
+  if (!inst) return false;
+  const teams = inst.item?.teams;
+  return !teams || teams.length === 0 || teams.includes(team.value === "CT" ? "T" : "CT");
+}
+/**
+ * Through equipInstanceAt, like every other equip: it puts the weapon in the
+ * slot the other side already keeps it in (one of each weapon per side), and
+ * lands on screen at once. A bare equip at the same slot number was refused
+ * as "already in another slot" whenever the two loadouts were laid out
+ * differently, and nothing stopped a T-only rifle being sent to CT.
+ */
 async function copyToOtherTeam(pos: string) {
   const inst = equippedInstance(pos);
-  if (!inst) return;
+  if (!inst || !otherTeamCanUse(pos)) return;
   const other: Team = team.value === "CT" ? "T" : "CT";
-  try {
-    await equip({ team: other, slot: pos, item_instance_id: inst.id });
-    await refreshAll();
-  } catch (e) {
-    fail(e);
-  }
+  await equipInstanceAt(inst, pos, [other]);
 }
 // ---- admin console seam -----------------------------------------------------
 // The /admin route owns the server key, cache and extraction UI — including its
@@ -7219,6 +7300,8 @@ function togglePrices() {
   // Turning money off while sorted by it would leave the grid in an order
   // nothing on screen explains.
   if (!showPrices.value && invSort.value === "value") setInvSort(DEFAULT_SORT);
+  // The picker sorts on its own, and the phone's sheet offers the same list.
+  if (!showPrices.value && sheetSort.value === "value") setSheetSort(DEFAULT_SORT);
   localStorage.setItem(PRICES_SHOWN_KEY, showPrices.value ? "1" : "0");
   // Someone turning it on for the first time this session has no numbers yet.
   if (showPrices.value && !pricesLoaded.value) void loadPrices();
@@ -7814,6 +7897,10 @@ const { el: appRootEl, style: appHeightStyle } = useAppHeight(
 // differs — so there's no syncing flag here; the loop converges on its own.
 // Everything is `replace`, because dragging a wear slider or typing in the
 // search box should not bury the back button under fifty history entries.
+/** The search this app last wrote into the URL, until its echo comes back:
+ *  in the panel the URL round-trips through the host, and an echo landing
+ *  after another keystroke would put the older text back over it. */
+let searchEcho: string | null = null;
 function syncViewQuery() {
   const path = router.path.value;
   const next = viewQuery(path, transientQuery());
@@ -7821,7 +7908,10 @@ function syncViewQuery() {
   const same =
     Object.keys(next).length === Object.keys(now).length &&
     Object.entries(next).every(([k, v]) => now[k] === v);
-  if (!same) router.go(path, { replace: true, query: next });
+  if (!same) {
+    if ((next.q ?? "") !== (now.q ?? "")) searchEcho = next.q ?? "";
+    router.go(path, { replace: true, query: next });
+  }
 }
 let searchUrlTimer: ReturnType<typeof setTimeout> | undefined;
 watch([team, selected, invOrigin, invSort, invTypes, invModels], syncViewQuery);
@@ -7869,8 +7959,11 @@ watch(
     const q = router.query.value.q ?? "";
     // Applied straight away, bypassing the debounce: this is a whole query
     // arriving at once (a deep link or a back/forward), not someone typing, so
-    // there are no intermediate states to hide and no reason to wait.
-    if (q !== invSearch.value) invSearchCtl.applyNow(q);
+    // there are no intermediate states to hide and no reason to wait. Our own
+    // write coming back is not one of those (searchEcho).
+    const echo = q === searchEcho;
+    searchEcho = null;
+    if (q !== invSearch.value && !echo) invSearchCtl.applyNow(q);
     const o = router.query.value.origin;
     const nextOrigin: OriginFilter = o === "steam" || o === "crafted" ? o : "all";
     if (nextOrigin !== invOrigin.value) invOrigin.value = nextOrigin;
@@ -8506,7 +8599,21 @@ watch([craft, overlayOpen], ([c, l]) => focusViewer.current()?.setSuspended(!!c 
 watch(focusPanelW, (w) => focusViewer.current()?.setFrameInset(w));
 watch(craftPanelW, (w) => modalViewer.current()?.setFrameInset(w));
 const teardownViewer = focusViewer.teardown;
-watch([focusModelKey, focusPaint], async ([key]) => {
+/**
+ * The focused item's look as its render key, like the Spotlight's (spot3dLook):
+ * a saved edit — a sticker, the wear, a name tag — remounts the model. The
+ * remount used to key on the model and the paint alone, so after Save the 3D
+ * view went on showing the gun as it was while the art and the specs beside
+ * it showed the new one (review 2026-12-09). The kill count and the patches
+ * are not in it; they land in place (followLiveLook, below).
+ */
+const focusLook = computed(() => {
+  const inst = focusInstance.value;
+  return inst ? renderUrlFor(inst) : "";
+});
+const focusFullKey = computed(() => `${focusModelKey.value ?? ""}|${focusPaint.value ?? ""}|${focusLook.value}`);
+let focusMountedKey = "";
+watch([focusModelKey, focusPaint, focusLook], async ([key]) => {
   teardownViewer();
   // Peek before awaiting — same as the craft modal. On a cache hit this whole
   // branch stays synchronous, so `focus3d` is already true when the focus view
@@ -8563,6 +8670,8 @@ watch(
 // Down here, not with its stage: the Spotlight's look reads focusAttachments,
 // and a watcher reads its source as it is created.
 followLiveLook(spotViewer, () => spot3dKey.value, () => spot3dMounted, () => spotLiveLook.value);
+const focusLiveLook = computed(() => liveLook(focusAttachments.value, focusTarget.value?.kind, focusRow.value));
+followLiveLook(focusViewer, () => focusFullKey.value, () => focusMountedKey, () => focusLiveLook.value);
 /** Focus's title: a named pet by its name (namedPetTitle — the instance's tag,
  *  or a visitor's row's), else the slot's weapon over the finish. */
 const focusIdentityName = computed(() => {
@@ -8745,11 +8854,15 @@ async function waitForViewerEl(timeoutMs = 1500): Promise<HTMLElement | null> {
 async function mount3d() {
   const key = focusModelKey.value;
   if (!key) return;
+  const fullKey = (focusMountedKey = focusFullKey.value);
+  let builtLook = focusLiveLook.value;
   await focusViewer.mount(key, async () => {
     // Weapon-only machinery, skipped by kind — sticker slots and the charm
     // attachment mean nothing on an agent or a glove, and stickerGeom would
     // fetch markup for a key no weapon has.
     const isWeapon = (focusTarget.value?.kind ?? "weapon") === "weapon";
+    // What this build puts on, for the catch-up in onReady below.
+    builtLook = focusLiveLook.value;
     return {
       kind: focusTarget.value?.kind,
       paintMaterial: focusPaint.value,
@@ -8787,6 +8900,10 @@ async function mount3d() {
       // from nothing. See ViewerOpts.fpvWarm.
       fpvWarm: isWeapon && !fpvOn.value ? fpvSpec() : null,
     };
+  }, (h) => {
+    // A kill count or patch change while the model loaded had no handle to
+    // land on (followLiveLook); put it on now.
+    if (focusMountedKey === fullKey && focusViewer.current() === h) applyLiveLook(h, builtLook, focusLiveLook.value);
   });
 }
 
@@ -8935,6 +9052,14 @@ onBeforeUnmount(() => {
   // watch([craft, picker]) firing, which unmount does not do. A live WebGL
   // context rendering into a detached node outlives the whole plugin.
   closePreview3d();
+  // The Spotlight's viewer too: left up, it kept the viewer module's live
+  // count above zero after the plugin closed, so every card bake (which waits
+  // for the viewers to go idle) waited for good, and its loop kept the GPU
+  // busy behind another panel page.
+  clearTimeout(spot3dTimer);
+  clearTimeout(spotRestTimer);
+  spotViewer.teardown();
+  spot3dMounted = "";
   // Timers that used to outlive the component. Each one fires into a torn-down
   // setup: the retex pair remount viewers that no longer have a host, and the
   // preview/craft ones write to refs nothing reads.
@@ -8964,7 +9089,15 @@ function queueLoadoutRenders() {
 }
 
 // ---- init -------------------------------------------------------------------
+/**
+ * The newest load. load() runs again on sign-in and on every ?player= change,
+ * and the older call can answer LAST: going back from a friend's loadout
+ * before it arrived put their loadout over your own, with an empty inventory
+ * and editing on. Only the newest call writes anything.
+ */
+let loadSeq = 0;
 async function load() {
+  const mine = ++loadSeq;
   loading.value = true;
   error.value = "";
   // At /apps/inventory, ?player=<me> should drop into your real editable
@@ -8985,6 +9118,7 @@ async function load() {
         fetchPlayerLoadout(viewerId.value),
         fetchPlayerPresets(viewerId.value).catch(() => []),
       ]);
+      if (mine !== loadSeq) return;
       weapons.value = catalog.weapons;
       specialDefaults.value = catalog.defaults ?? null;
       loadout.value = theirs;
@@ -8993,12 +9127,16 @@ async function load() {
       // Always the live build on arrival, even when the last profile you looked
       // at left a preset id sitting here — that id belongs to a different player.
       viewerPreset.value = null;
+      // The deck's other builds, drawn from their own rows — a visitor's deck
+      // showed blank cards until one was switched to.
+      void loadPresetRows();
     } else if (!signedIn.value) {
       // Signed out. Loadout and inventory both 401, and asking for them anyway
       // is what used to dump anonymous visitors on the retry screen. Catalog is
       // public, so we load that and land them in the craft sandbox with the
       // default (unskinned) loadout as the backdrop.
       const catalog = await fetchCatalog();
+      if (mine !== loadSeq) return;
       weapons.value = catalog.weapons;
       catalogAgents.value = catalog.agents ?? [];
       specialDefaults.value = catalog.defaults ?? null;
@@ -9008,6 +9146,7 @@ async function load() {
       loadSkins(sheetKey.value);
     } else {
       const [catalog, current, inv] = await Promise.all([fetchCatalog(), fetchLoadout(), fetchInventory()]);
+      if (mine !== loadSeq) return;
       weapons.value = catalog.weapons;
       catalogAgents.value = catalog.agents ?? [];
       specialDefaults.value = catalog.defaults ?? null;
@@ -9039,9 +9178,10 @@ async function load() {
       void loadLoadoutSettings();
     }
   } catch (e) {
+    if (mine !== loadSeq) return;
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
-    loading.value = false;
+    if (mine === loadSeq) loading.value = false;
   }
 }
 // Escape unwinds exactly one layer, topmost first — the order below mirrors
@@ -9101,7 +9241,11 @@ function onGlobalKey(e: KeyboardEvent) {
       craftDrop.cancel();
       e.stopPropagation();
     } else if (craft.value) {
-      closeCraft();
+      // Escape in a field (the name tag) leaves the field, not the editor:
+      // it closed the whole editor mid-word.
+      const t = document.activeElement;
+      if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) t.blur();
+      else requestCloseCraft();
       e.stopPropagation();
     } else if (dockBackOutOfDeck()) {
       // Out of a colour list before out of the picker.
@@ -10440,7 +10584,11 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                      meant lighting, bloom and motion were unreachable on the
                      screen you land on to look at a weapon. -->
                 <SceneryPicker v-if="focus3d" />
-                <ViewerSettingsButton v-if="focus3d" v-model:open="devHudOpen" :changed="devFlagCount" />
+                <!-- Not while the editor is open over Focus: the editor carries
+                     its own cog on the same `devHudOpen`, and two open panels
+                     each took a click inside the other for a click outside and
+                     closed both before it landed. -->
+                <ViewerSettingsButton v-if="focus3d && !craft" v-model:open="devHudOpen" :changed="devFlagCount" />
                 <StageTabs v-if="focus3dAvailable" :is3d="focus3d" list-class="h-8" @update:is3d="setFocus3d" />
                 <!-- The item modal's own row, not a copy of it: Inspect in game,
                      Share, then edit as an icon — what you can do with the item,
@@ -11143,7 +11291,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                 <div class="text-f9 uppercase tracking-cs3 text-muted-foreground/60">Sort</div>
                 <div class="flex flex-wrap gap-1.5">
                   <button
-                    v-for="s in SORTS"
+                    v-for="s in invSorts"
                     :key="s[0]"
                     class="rounded-md border px-2.5 py-2 text-f10 uppercase tracking-cs1 transition-colors disabled:opacity-40"
                     :class="sheetSort === s[0] ? 'border-[color:var(--acc)] text-foreground' : 'border-border/60 text-muted-foreground'"
@@ -11650,7 +11798,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
       class="fixed inset-0 flex items-center justify-center bg-background/85 backdrop-blur-sm" :style="{ zIndex: Z.modal }"
       role="dialog" aria-modal="true" aria-label="Item editor"
       :class="isCompact || !viewOnly || docked ? 'p-0' : 'p-4'"
-      @click.self="picker ? (picker = null) : closeCraft()"
+      @click.self="picker ? (picker = null) : requestCloseCraft()"
     >
       <!-- EDITING FILLS THE SCREEN; VIEWING IS A CARD.
            They are different acts. Looking at an item is a glance at one thing,
@@ -11721,7 +11869,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               class="grid place-items-center rounded-md text-muted-foreground transition-colors hover:text-foreground"
               :class="isCompact ? 'h-10 w-10 border border-border' : 'h-7 w-7'"
               title="Close"
-              @click="closeCraft()"
+              @click="requestCloseCraft()"
             >
               <X :class="isCompact ? 'h-5 w-5' : 'h-4 w-4'" />
             </button>
@@ -12019,12 +12167,12 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                   <Plus v-else class="h-3.5 w-3.5" />
                   <span
                     v-if="pt"
-                    class="absolute -right-1 -top-1 z-[2] rounded-full bg-background p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/pt:opacity-100"
+                    class="absolute -right-1 -top-1 z-[2] rounded-full bg-background text-muted-foreground transition-opacity hover:text-foreground group-hover/pt:opacity-100" :class="isCoarse ? 'p-1.5' : 'p-0.5 opacity-0'"
                     @click.stop="craft!.patches[idx] = null"
                   ><X class="h-3 w-3" /></span>
                   <span
                     v-if="pt"
-                    class="absolute -left-1 -top-1 z-[2] rounded-full bg-background p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-[color:var(--acc)] group-hover/pt:opacity-100"
+                    class="absolute -left-1 -top-1 z-[2] rounded-full bg-background text-muted-foreground transition-opacity hover:text-[color:var(--acc)] group-hover/pt:opacity-100" :class="isCoarse ? 'p-1.5' : 'p-0.5 opacity-0'"
                     :title="`View ${pt.name} in 3D`"
                     @click.stop="openPreview3d(pt, 'patch', { slot: idx })"
                   ><Box class="h-3 w-3" /></span>
@@ -12125,7 +12273,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                   <Plus v-else class="h-3.5 w-3.5" />
                   <span
                     v-if="st && !craft.souvenir"
-                    class="absolute -right-1 -top-1 z-[2] rounded-full bg-background p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/st:opacity-100"
+                    class="absolute -right-1 -top-1 z-[2] rounded-full bg-background text-muted-foreground transition-opacity hover:text-foreground group-hover/st:opacity-100" :class="isCoarse ? 'p-1.5' : 'p-0.5 opacity-0'"
                     @click.stop="!craftPending && (craft!.stickers[idx] = null)"
                   ><X class="h-3 w-3" /></span>
                   <!-- Inspect what is ALREADY on the weapon. Without it the only
@@ -12133,7 +12281,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                        find it again, which is backwards once it is applied. -->
                   <span
                     v-if="st"
-                    class="absolute -left-1 -top-1 z-[2] rounded-full bg-background p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-[color:var(--acc)] group-hover/st:opacity-100"
+                    class="absolute -left-1 -top-1 z-[2] rounded-full bg-background text-muted-foreground transition-opacity hover:text-[color:var(--acc)] group-hover/st:opacity-100" :class="isCoarse ? 'p-1.5' : 'p-0.5 opacity-0'"
                     :title="`View ${st.name} in 3D`"
                     @click.stop="openPreview3d(st, 'sticker', { slot: idx })"
                   ><Box class="h-3 w-3" /></span>
@@ -12188,12 +12336,12 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                   <Plus v-else class="h-3.5 w-3.5" />
                   <span
                     v-if="craft.charm"
-                    class="absolute -right-1 -top-1 z-[2] rounded-full bg-background p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/ch:opacity-100"
+                    class="absolute -right-1 -top-1 z-[2] rounded-full bg-background text-muted-foreground transition-opacity hover:text-foreground group-hover/ch:opacity-100" :class="isCoarse ? 'p-1.5' : 'p-0.5 opacity-0'"
                     @click.stop="craft!.charm = null"
                   ><X class="h-3 w-3" /></span>
                   <span
                     v-if="craft.charm"
-                    class="absolute -left-1 -top-1 z-[2] rounded-full bg-background p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-[color:var(--acc)] group-hover/ch:opacity-100"
+                    class="absolute -left-1 -top-1 z-[2] rounded-full bg-background text-muted-foreground transition-opacity hover:text-[color:var(--acc)] group-hover/ch:opacity-100" :class="isCoarse ? 'p-1.5' : 'p-0.5 opacity-0'"
                     :title="`View ${craft.charm.name} in 3D`"
                     @click.stop="openPreview3d(craft!.charm, 'charm', { slot: 0 })"
                   ><Box class="h-3 w-3" /></span>
@@ -12555,7 +12703,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                  different sizes at the corners.
              Change one of these and change all of them. -->
         <div class="flex items-center justify-end border-t border-border" :class="isCompact ? 'gap-2 px-3 py-2.5' : 'gap-3 px-5 py-3.5'">
-          <button class="flex h-9 items-center rounded-md border border-transparent px-4 text-f11 font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground" @click="closeCraft()">{{ viewOnly ? 'Close' : 'Cancel' }}</button>
+          <button class="flex h-9 items-center rounded-md border border-transparent px-4 text-f11 font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground" @click="requestCloseCraft()">{{ viewOnly ? 'Close' : 'Cancel' }}</button>
           <!-- Edit is secondary here: it changes the item, but equipping it is
                what you came to decide. -->
           <button
@@ -12715,8 +12863,8 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         <button
           v-if="ctx && !['agent', 'graffiti', 'musickit', 'collectible', 'pet'].includes(ctx.pos)"
           :class="[MENU_ROW, 'disabled:opacity-40 disabled:hover:bg-transparent']"
-          :disabled="!equippedInstance(ctx.pos) || equippedInstance(ctx.pos)?.souvenir === true"
-          :title="equippedInstance(ctx.pos)?.souvenir ? 'A Souvenir can\'t be StatTrak™' : undefined"
+          :disabled="!equippedInstance(ctx.pos) || equippedInstance(ctx.pos)?.souvenir === true || isReadOnly(equippedInstance(ctx.pos)!) || isUnboxed(equippedInstance(ctx.pos))"
+          :title="equippedInstance(ctx.pos)?.souvenir ? 'A Souvenir can\'t be StatTrak™' : equippedInstance(ctx.pos) && (isReadOnly(equippedInstance(ctx.pos)!) || isUnboxed(equippedInstance(ctx.pos))) ? 'Synced and unboxed items keep their StatTrak™ as they came' : undefined"
           @click="ctxStatTrak"
         >
           <Sparkles class="h-3.5 w-3.5" /> Toggle StatTrak™
@@ -12724,7 +12872,8 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         <button
           v-if="ctx && !isShared(ctx.pos) && ctx.pos !== 'agent'"
           :class="[MENU_ROW, 'disabled:opacity-40 disabled:hover:bg-transparent']"
-          :disabled="!equippedInstance(ctx.pos)"
+          :disabled="!equippedInstance(ctx.pos) || !otherTeamCanUse(ctx.pos)"
+          :title="equippedInstance(ctx.pos) && !otherTeamCanUse(ctx.pos) ? `The ${team === 'CT' ? 'T' : 'CT'} side can't use this weapon` : undefined"
           @click="ctxCopy"
         >
           <Copy class="h-3.5 w-3.5" /> Copy to {{ team === 'CT' ? 'T' : 'CT' }} side
@@ -13023,7 +13172,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
           </button>
         </template>
         <button
-          v-if="itemCtx && !itemCtx.inst.souvenir && !['agent', 'graffiti', 'musickit', 'collectible', 'pet'].includes(itemCtx.inst.slot ?? '')"
+          v-if="itemCtx && !itemCtx.inst.souvenir && !isReadOnly(itemCtx.inst) && !isUnboxed(itemCtx.inst) && !['agent', 'graffiti', 'musickit', 'collectible', 'pet'].includes(itemCtx.inst.slot ?? '')"
           :class="MENU_ROW"
           @click="itemCtxStatTrak"
         >
