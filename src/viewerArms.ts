@@ -799,6 +799,115 @@ function graftSleeve(
 }
 
 /**
+ * What the sleeve's light patch reads (lightSleeveAsAgent): a lamp is known by
+ * its view-space direction, and drawn in the colour given here instead of its
+ * own; `env` scales the reflections and the probe's fill. `on` 0 leaves every
+ * light as the scene has it.
+ */
+export interface SleeveLight {
+  on: { value: number };
+  keyDir: { value: import("three").Vector3 };
+  keyColor: { value: import("three").Color };
+  rimDir: { value: import("three").Vector3 };
+  rimColor: { value: import("three").Color };
+  env: { value: number };
+}
+const sleeveLights = new WeakMap<import("three").Material, SleeveLight>();
+
+/**
+ * THE SLEEVE LIT AS ITS AGENT IS, in a 3D scene.
+ *
+ * A 3D scene lights the held weapon with its own lamps at the weapon's balance
+ * (viewer3d's aimLamps): on Mirage a key of 8.3 and a rim of 19.6 against the
+ * CS2 rig's 0.8 and 0.35. On cloth that is a body-sized grazing specular, the
+ * "wet agent" an agent's own view already stopped (viewer3d's
+ * AGENT_RIG_BALANCE), and the sleeve, which is that agent's cloth, was still
+ * wearing it in first person (user, 2026-12-09: "the sleeve is wet and shiny").
+ * The lamps are the scene's, shared with the weapon, so the sleeve's own
+ * program draws the key and rim at the agent's numbers instead, and its
+ * reflections at the agent's probe strength; `update` says what those are for
+ * the camera about to draw (null-free: `on` 0 for "as the scene has it").
+ *
+ * Known by DIRECTION, not by index: three's directional lights are ordered by
+ * scene traversal, which is nothing this module can see. The direction is
+ * worked out exactly as three works out the uniform (light minus target,
+ * into view space), so the match is exact.
+ *
+ * The sleeve's material belongs to the cached sleeve parse, which only first
+ * person draws (fadeArmStumps edits it in place for the same reason); the
+ * values are written per mesh just before its draw, so two viewers sharing it
+ * each get their own.
+ */
+export function lightSleeveAsAgent(
+  THREE: ThreeBundle["THREE"],
+  root: import("three").Object3D,
+  update: (u: SleeveLight, camera: import("three").Camera) => void,
+): void {
+  root.traverse((n) => {
+    const mesh = n as import("three").Mesh;
+    if (!(mesh as unknown as { isMesh?: boolean }).isMesh || !/firstperson_sleeves/i.test(mesh.name ?? "")) return;
+    const mats = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as import("three").Material[];
+    for (const m of mats) {
+      if (!m || sleeveLights.has(m)) continue;
+      const u: SleeveLight = {
+        on: { value: 0 },
+        keyDir: { value: new THREE.Vector3() },
+        keyColor: { value: new THREE.Color() },
+        rimDir: { value: new THREE.Vector3() },
+        rimColor: { value: new THREE.Color() },
+        env: { value: 1 },
+      };
+      sleeveLights.set(m, u);
+      const before = m.onBeforeCompile;
+      const beforeKey = m.customProgramCacheKey.call(m);
+      m.onBeforeCompile = (shader, renderer) => {
+        before.call(m, shader, renderer);
+        Object.assign(shader.uniforms, {
+          uSleeveLit: u.on,
+          uSleeveKeyDir: u.keyDir,
+          uSleeveKeyColor: u.keyColor,
+          uSleeveRimDir: u.rimDir,
+          uSleeveRimColor: u.rimColor,
+          uSleeveEnv: u.env,
+        });
+        const lamp = "getDirectionalLightInfo( directionalLight, directLight );";
+        shader.fragmentShader =
+          "uniform float uSleeveLit;\nuniform vec3 uSleeveKeyDir;\nuniform vec3 uSleeveKeyColor;\nuniform vec3 uSleeveRimDir;\nuniform vec3 uSleeveRimColor;\nuniform float uSleeveEnv;\n" +
+          shader.fragmentShader
+            .replace(
+              "#include <lights_fragment_begin>",
+              THREE.ShaderChunk.lights_fragment_begin.replace(
+                lamp,
+                `${lamp}\n\t\tif ( uSleeveLit > 0.5 ) {\n\t\t\tif ( dot( directLight.direction, uSleeveKeyDir ) > 0.9999 ) directLight.color = uSleeveKeyColor;\n\t\t\telse if ( dot( directLight.direction, uSleeveRimDir ) > 0.9999 ) directLight.color = uSleeveRimColor;\n\t\t}`,
+              ),
+            )
+            .replace("#include <lights_fragment_maps>", "#include <lights_fragment_maps>\n\tiblIrradiance *= uSleeveEnv;\n\tradiance *= uSleeveEnv;");
+      };
+      m.customProgramCacheKey = () => `${beforeKey}|sleeve-lit`;
+      m.needsUpdate = true;
+    }
+    const prev = mesh.onBeforeRender;
+    mesh.onBeforeRender = function (renderer, scene, camera, geometry, material, group) {
+      prev.call(this, renderer, scene, camera, geometry, material, group);
+      const u = sleeveLights.get(material);
+      if (u) update(u, camera);
+    };
+  });
+}
+
+/** The view-space direction three gives a directional light's uniform. */
+export function lampViewDir(
+  light: import("three").DirectionalLight,
+  camera: import("three").Camera,
+  out: import("three").Vector3,
+  scratch: import("three").Vector3,
+): import("three").Vector3 {
+  out.setFromMatrixPosition(light.matrixWorld);
+  scratch.setFromMatrixPosition(light.target.matrixWorld);
+  return out.sub(scratch).transformDirection(camera.matrixWorldInverse);
+}
+
+/**
  * Fade the arm out toward the shoulder, so its open end is never seen.
  *
  * CS2's viewmodel arms are CUT at the shoulder — they are hollow tubes, and the

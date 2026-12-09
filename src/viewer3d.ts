@@ -15,7 +15,7 @@
 // Skin rendering is a faithful port of CS2's compositing pipeline — see
 // paintComposite.ts for the shader and its provenance.
 import { API_ORIGIN, getAssetOrigin, getBakeEnvironment, withAssetVersion } from "./api";
-import { buildArms, buildTwistSolver, weaponSeat, type ArmsRig, type Hand, type TwistSolver } from "./viewerArms";
+import { buildArms, buildTwistSolver, lampViewDir, lightSleeveAsAgent, weaponSeat, type ArmsRig, type Hand, type SleeveLight, type TwistSolver } from "./viewerArms";
 import { buildPropClip, buildViewmodelClip, INSPECTS, loadViewmodelClip, viewmodelActions, viewmodelAssetUrl, type ClipAction, type ClipCue } from "./viewmodelClip";
 import { buildMuzzleFlash, type MuzzleFlash } from "./muzzleFlash";
 import { CHOICES, FLAGS, NUMBERS, choicesVersion, choiceValue, flagValue, flagsVersion, numberIsSet, numberValue, numbersVersion, setChoice, setFlag, setNumber } from "./devFlags";
@@ -5240,6 +5240,26 @@ async function buildViewer(
   const rim = new THREE.DirectionalLight(0xdde6ff, L.rim);
   rim.position.set(-3, 1, -2);
   scene.add(rim);
+  /**
+   * First person's sleeve in a 3D scene: the key, rim and probe strength its
+   * agent is lit at (AGENT_RIG_BALANCE), set by aimLamps — null where the
+   * lamps already are those. See viewerArms' lightSleeveAsAgent.
+   */
+  let sleeveLamps: { key: number; rim: number; env: number } | null = null;
+  const sleeveScratch = new THREE.Vector3();
+  const lightSleeve = (u: SleeveLight, cam: import("three").Camera) => {
+    const s = sleeveLamps;
+    u.on.value = s ? 1 : 0;
+    if (!s) {
+      u.env.value = 1;
+      return;
+    }
+    lampViewDir(key, cam, u.keyDir.value, sleeveScratch);
+    lampViewDir(rim, cam, u.rimDir.value, sleeveScratch);
+    u.keyColor.value.copy(key.color).multiplyScalar(s.key);
+    u.rimColor.value.copy(rim.color).multiplyScalar(s.rim);
+    u.env.value = scene.environmentIntensity > 0 ? s.env / scene.environmentIntensity : 1;
+  };
   // THE OVERHEAD SPOT — the light we did not have at all.
   //
   // csgoskins hang one directly above every item and it is most of why theirs
@@ -14388,6 +14408,9 @@ async function buildViewer(
       if (signal?.aborted) throw new DOMException("aborted", "AbortError");
       mt.mark("armsload");
       const rig = buildArms(THREE, cloneSkeleton, armsGltf, { hand, still: opts?.still, viewmodel: vm, noTwist: debugFlag("notwist"), sleeve: sleeveGltf });
+      // The sleeve is its agent's cloth: lit at the agent's balance in a 3D
+      // scene, not the weapon's (lightSleeveAsAgent, sleeveLamps).
+      if (rig && AGENT_RIG_BALANCE && debugNumber("agentscenelit", 1) !== 0) lightSleeveAsAgent(THREE, rig.root, lightSleeve);
       // The seat is computed against the weapon AS IT STANDS — after bakePose,
       // after the recentre — because that is the transform the wrapper has to
       // undo. See weaponSeat.
@@ -15828,6 +15851,8 @@ async function buildViewer(
     const rigBalance = agentRigBalance();
     key.intensity = L?.sun && opts?.lighting?.key === undefined && !rigBalance ? L.sun.intensity * (mult.key ?? 1) : lit.key;
     rim.intensity = L?.rim && opts?.lighting?.rim === undefined && !rigBalance ? L.rim.intensity * (mult.rim ?? 1) : lit.rim;
+    // First person's sleeve keeps its agent's balance under the weapon's lamps.
+    sleeveLamps = L && fpvSpec && !rigBalance ? { key: lit.key, rim: lit.rim, env: opts?.lighting?.env ?? r.lighting.env } : null;
     if (L && vanityBg) {
       lampTurn.setFromAxisAngle(lampUp, vanityBg.yaw);
       if (L.sun) {
