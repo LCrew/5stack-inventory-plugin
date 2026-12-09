@@ -1722,6 +1722,12 @@ export interface VanityBackdrop {
   /** Point at a loaded scene (or none). `viewDir` is the item camera's
    *  opening direction from its target, for lining the game's camera up. */
   setScene(v: VanityStage | null, viewDir: ThreeNS.Vector3): void;
+  /**
+   * Keep the frame drawn last up, as a still, and let go of what it was drawn
+   * from: nothing is drawn again (and the stage may be disposed) until the
+   * next setScene — the hand-over from one scene to another (viewer3d.ts).
+   */
+  freeze(): void;
   /** Re-render on the next update even if the camera has not moved. */
   invalidate(): void;
   /** A wireframe stand-in is rising, or the scene over it (setScene from a
@@ -1789,6 +1795,8 @@ export const REVEAL_MS = 2200;
  * wipe always drew.
  */
 const WIPE_MS = 1100;
+/** How long a hand-over's still takes to fade under what follows it. */
+const STILL_FADE_MS = 1200;
 /** A frame this late (ms) counts as a hitch the rise waits out (update). */
 const HITCH_MS = 50;
 /** The sky's height map (skyMat): its size, and the steps down the screen
@@ -2103,6 +2111,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       tScene: { value: null },
       tPrev: { value: null },
       uWiping: { value: 0 },
+      tStill: { value: null },
+      uStill: { value: 0 },
+      uStillMix: { value: 0 },
     },
     vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 1.0, 1.0); }",
     fragmentShader: /* glsl */ `
@@ -2110,17 +2121,43 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       uniform sampler2D tScene;
       uniform sampler2D tPrev;
       uniform float uWiping;
+      uniform sampler2D tStill;
+      uniform float uStill, uStillMix;
       void main() {
         vec4 s = texture2D( tScene, vUv );
         vec3 c = s.rgb;
         // The scene over its wireframe, by the depth of field pass's mask
         // (shownAt), filtered up from the scene's size: soft at every edge.
         if ( uWiping > 0.5 ) c = mix( texture2D( tPrev, vUv ).rgb, c, s.a );
+        // The last scene's still, going (see STILL_FADE_MS): under a
+        // wireframe, the brighter of the two — the lines draw over the old
+        // scene as it dims; under a scene, a cross-fade.
+        if ( uStill > 0.0 ) {
+          vec3 o = texture2D( tStill, vUv ).rgb;
+          c = uStillMix > 0.5 ? mix( c, o, uStill ) : max( c, o * uStill );
+        }
         gl_FragColor = vec4( c, 1.0 );
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
   });
+  /**
+   * THE LAST SCENE'S STILL, GOING. A hand-over (viewer3d.ts) freezes the frame
+   * drawn last; the stage set after it — the next scene's wireframe, or the
+   * scene itself — comes in over that still as it fades, rather than over
+   * black: a wireframe's first moments are a front rising from below the
+   * view, so a still dropped at once left the black the review saw.
+   */
+  let rtStill: ThreeNS.WebGLRenderTarget | null = null;
+  let stillStart = 0;
+  /** The frame drawn last is up as a still (freeze), not yet handed on. */
+  let frozen = false;
+  const dropStill = () => {
+    rtStill?.dispose();
+    rtStill = null;
+    quadMat.uniforms.tStill.value = null;
+    quadMat.uniforms.uStill.value = 0;
+  };
   /** The scene is all in: draw it alone again. */
   const endWipe = () => {
     wipeFrom = null;
@@ -2178,6 +2215,21 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         if (next.hold()) held.add(next);
         else next = null;
       }
+      // Out of a hand-over's still: it fades under what comes next — the
+      // frame drawn last becomes the still, the next draws to a fresh one.
+      if (frozen) {
+        frozen = false;
+        dropStill();
+        if (next && rtBlur) {
+          rtStill = rtBlur;
+          rtBlur = new THREE.WebGLRenderTarget(rtStill.width, rtStill.height, { type: THREE.HalfFloatType, depthBuffer: false });
+          quadMat.uniforms.tScene.value = rtBlur.texture;
+          quadMat.uniforms.tStill.value = rtStill.texture;
+          quadMat.uniforms.uStill.value = 1;
+          quadMat.uniforms.uStillMix.value = isPreview(next) ? 0 : 1;
+          stillStart = performance.now();
+        }
+      }
       if (next !== v) {
         // From a wireframe stand-in to the scene it stood in for: rise in.
         // (The same stage again — a preset re-applied — leaves a rise be.)
@@ -2205,6 +2257,16 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       place();
       persp.fov = next.fov;
     },
+    freeze() {
+      if (!v) return;
+      frozen = true;
+      // The still is the scene's own colour, rtBlur: a wipe in progress is
+      // ended (its wireframe let go of) and the frame stands as drawn.
+      wipeFrom = null;
+      endWipe();
+      v = null;
+      releaseUnused();
+    },
     invalidate() {
       dirty = true;
     },
@@ -2212,7 +2274,11 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       // Time-bounded too: a backdrop no one updates (hidden) does not keep a
       // viewer from ever going quiet.
       const now = performance.now();
-      return (!!wipeFrom && now - wipeStart < WIPE_MS + REVEAL_MS + 1000) || (isPreview(v) && lastRevealT < 1 && now - revealStart < REVEAL_MS + 500);
+      return (
+        (!!wipeFrom && now - wipeStart < WIPE_MS + REVEAL_MS + 1000) ||
+        (isPreview(v) && lastRevealT < 1 && now - revealStart < REVEAL_MS + 500) ||
+        (!!rtStill && now - stillStart < STILL_FADE_MS + 500)
+      );
     },
     setView(view) {
       const y = (view.yaw * Math.PI) / 180;
@@ -2281,6 +2347,12 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         lastTick = now;
       } else lastTick = 0;
       const revealT = isPreview(v) ? Math.min(1, (now - revealStart) / REVEAL_MS) : 1;
+      // The still's fade is the quad's alone: no new frame of the stage.
+      if (rtStill) {
+        const left = 1 - easeInOut((now - stillStart) / STILL_FADE_MS);
+        if (left > 0) quadMat.uniforms.uStill.value = left;
+        else dropStill();
+      }
       let same = !dirty && blur === lastBlur && !wipeFrom && revealT === lastRevealT;
       for (let i = 0; i < 16 && same; i++) same = wm[i] === lastWorld[i] && pm[i] === lastProj[i];
       if (same) return;
@@ -2355,6 +2427,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       renderer.autoClear = prevAuto;
     },
     dispose() {
+      dropStill();
       rtPrev?.dispose();
       rtSky?.dispose();
       rtSkyRaw?.dispose();

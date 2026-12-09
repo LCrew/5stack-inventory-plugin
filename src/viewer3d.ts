@@ -16558,12 +16558,44 @@ async function buildViewer(
       container.dataset.weather = [want.rain && "rain", want.frost && "frost"].filter(Boolean).join("+");
     });
   }
-  /** `linger`: see releaseVanity — a closing viewer lingers, a switch does not. */
-  function releaseVanityHeld(linger = 0) {
+  /**
+   * THE HAND-OVER FROM ONE 3D SCENE TO ANOTHER (UX review, 2026-12-10). A
+   * switch of scenery used to let go of the scene at once and hide the
+   * backdrop: ~1-1.5 s of black behind a flat-lit item until the new scene's
+   * wireframe could draw (a 3D scenery hides its photograph, standInHidden).
+   * Now the backdrop keeps the last frame it drew, as a still
+   * (VanityBackdrop.freeze), until the new scene's wireframe or the scene
+   * itself takes its place — or the new one fails, and the photograph or
+   * haze stands in. On a desktop the old scene's reference is kept that long
+   * too (at most HANDOVER_MAX_MS): a switch straight back finds it loaded,
+   * and nothing the item may still be lit by is disposed under it. On a
+   * phone it goes at once — two scenes at once is what an iPhone's tab is
+   * killed over — and the still needs nothing of it.
+   */
+  let vanityOutgoing: { key: string; timer: ReturnType<typeof setTimeout> } | null = null;
+  /** The backdrop shows a hand-over's still. */
+  let vanityStill = false;
+  const HANDOVER_MAX_MS = 8000;
+  function releaseOutgoing() {
+    const o = vanityOutgoing;
+    if (!o) return;
+    vanityOutgoing = null;
+    clearTimeout(o.timer);
+    releaseVanity(o.key);
+  }
+  /** `linger`: see releaseVanity — a closing viewer lingers, a switch does not.
+   *  `handOver`: another 3D scene is coming (see THE HAND-OVER). */
+  function releaseVanityHeld(linger = 0, handOver = false) {
+    releaseOutgoing();
     if (!vanityHeld) return;
     // Every load still in flight is stale from here on (see vanityGen).
     vanityGen++;
-    if (vanityKeyHeld) releaseVanity(vanityKeyHeld, linger);
+    // (A still already up — a switch on before the last one's wireframe came — stays.)
+    const freeze = handOver && !!vanityBg && !opts?.noBackdrop && !!(vanityNow || vanityPreviewNow || vanityStill);
+    if (vanityKeyHeld) {
+      if (freeze && vanityNow && !COARSE_POINTER) vanityOutgoing = { key: vanityKeyHeld, timer: setTimeout(releaseOutgoing, HANDOVER_MAX_MS) };
+      else releaseVanity(vanityKeyHeld, linger);
+    }
     vanityPreviewNow = null;
     vanityHeld = null;
     vanityMap = null;
@@ -16571,7 +16603,9 @@ async function buildViewer(
     vanityNow = null;
     sceneFrost = null;
     applyFrostState();
-    vanityBg?.setScene(null, vanityOpenDir);
+    if (freeze) vanityBg!.freeze();
+    else vanityBg?.setScene(null, vanityOpenDir);
+    vanityStill = freeze;
     delete container.dataset.vanity;
     aimLamps(viewerEnvironment(rigKey));
   }
@@ -16579,6 +16613,9 @@ async function buildViewer(
    *  game's camera is where this one opened. */
   function showVanity(r: ViewerEnvironment, v: VanityScene) {
     if (!vanityBg || !r.vanity) return;
+    // The hand-over is done (see THE HAND-OVER).
+    releaseOutgoing();
+    vanityStill = false;
     vanityPreviewNow = null;
     vanityNow = v;
     vanityBg.setScene(v, vanityOpenDir);
@@ -16640,6 +16677,9 @@ async function buildViewer(
    */
   function showVanityPreview(r: ViewerEnvironment, p: VanityPreview) {
     if (!vanityBg || opts?.noBackdrop || vanityNow) return;
+    // The hand-over is done: the wireframe takes the still's place.
+    releaseOutgoing();
+    vanityStill = false;
     vanityPreviewNow = p;
     vanityBg.setScene(p, vanityOpenDir);
     vanityBg.setView(sceneView(sceneViewKey(p.map, vanitySpot), vanitySpot === "weapon" ? r.vanity?.view : undefined));
@@ -16653,9 +16693,12 @@ async function buildViewer(
     if (!vanityBg) return;
     // Whether or not the wireframe got as far as showing: a 3D scenery hides
     // its stand-in (standInHidden), so a scene that never comes must bring it
-    // back, or the item would stand on black for good.
-    if (vanityPreviewNow) {
+    // back, or the item would stand on black for good. So must the still a
+    // hand-over left up (see THE HAND-OVER), and the old scene go.
+    releaseOutgoing();
+    if (!vanityNow) {
       vanityPreviewNow = null;
+      vanityStill = false;
       vanityBg.setScene(null, vanityOpenDir);
     }
     if (opts?.noBackdrop) return;
@@ -16673,7 +16716,8 @@ async function buildViewer(
   function applyVanity(r: ViewerEnvironment) {
     applyWeather(r);
     const want = r.vanity && vanityBg ? r.vanity.map : null;
-    if (vanityHeld && vanityHeld !== want) releaseVanityHeld();
+    // To another 3D scene: handed over (see THE HAND-OVER).
+    if (vanityHeld && vanityHeld !== want) releaseVanityHeld(0, !!want);
     if (!want) return;
     if (vanityHeld === want) {
       if (vanityNow) showVanity(r, vanityNow);
