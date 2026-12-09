@@ -12,10 +12,13 @@
 //
 // Console errors and uncaught exceptions are printed at the end; LOG=<regex> in
 // the environment also prints every console line matching it as it arrives.
-// The Chrome profile is a temp directory, deleted on exit.
-import { spawn } from "node:child_process";
-import { writeFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+// The Chrome profile is a temp directory, deleted on exit — including an exit
+// by Ctrl-C or a timeout's SIGTERM. A run killed outright (SIGKILL) cannot clean
+// up, so each run first deletes profiles left by earlier runs whose Chrome is
+// gone. They are ~180MB each and used to pile up by the dozen.
+import { spawn, spawnSync } from "node:child_process";
+import { writeFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
+import { tmpdir, constants } from "node:os";
 import { join } from "node:path";
 
 const [url, stepsFile, out, W = "1280", H = "900"] = process.argv.slice(2);
@@ -26,6 +29,26 @@ if (!url || !stepsFile || !out) {
 const steps = JSON.parse(readFileSync(stepsFile, "utf8"));
 mkdirSync(out, { recursive: true });
 const PORT = Number(process.env.CDP_PORT ?? 9344);
+
+// A profile is stale when the Chrome named by its SingletonLock (a symlink to
+// "<host>-<pid>") is no longer running. One younger than a minute may belong to
+// a concurrent run whose Chrome has not written the lock yet, so it is skipped.
+function sweepStaleProfiles(stem) {
+  for (const name of readdirSync(tmpdir())) {
+    if (!name.startsWith(stem)) continue;
+    const dir = join(tmpdir(), name);
+    try {
+      if (Date.now() - statSync(dir).mtimeMs < 60_000) continue;
+      const pid = Number(readlinkSync(join(dir, "SingletonLock")).split("-").pop());
+      process.kill(pid, 0);
+      continue; // its Chrome is still alive
+    } catch {}
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    } catch {}
+  }
+}
+sweepStaleProfiles("drive-cdp-");
 const profile = mkdtempSync(join(tmpdir(), "drive-cdp-"));
 const chrome = spawn(
   process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -52,10 +75,17 @@ process.on("exit", () => {
   try {
     chrome.kill("SIGKILL");
   } catch {}
+  // Killing the browser alone leaves its helpers (renderer, GPU, network)
+  // writing into the profile, and the delete intermittently fails with
+  // ENOTEMPTY. Every helper carries the profile path in its argv.
+  spawnSync("pkill", ["-KILL", "-f", profile]);
   try {
-    rmSync(profile, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
   } catch {}
 });
+// A signal ends the process without running "exit" handlers — which left both
+// the profile and an orphaned Chrome behind — unless it is turned into an exit.
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(128 + constants.signals[sig]));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let wsUrl;

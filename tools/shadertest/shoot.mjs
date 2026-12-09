@@ -24,15 +24,17 @@
 //
 // The Chrome profile is a temp directory and is DELETED on exit. It used not
 // to be: a session of a few hundred runs left gigabytes of profiles behind and
-// filled the disk.
+// filled the disk. "On exit" includes Ctrl-C and a timeout's SIGTERM, which skip
+// exit handlers unless caught; a run killed outright (SIGKILL) cannot clean up,
+// so each run also deletes profiles left by earlier runs whose Chrome is gone.
 //
 // THE GL FLAGS ARE NOT OPTIONAL. Without --use-angle=swiftshader and
 // --enable-unsafe-swiftshader a headless Chrome has no WebGL context at all;
 // mountViewer then fails or draws nothing and every render comes back blank,
 // which reads exactly like a broken shader.
-import { spawn } from "node:child_process";
-import { writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import { writeFileSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
+import { tmpdir, constants } from "node:os";
 import { join, dirname } from "node:path";
 
 const args = process.argv.slice(2);
@@ -54,17 +56,41 @@ const PORT = Number(flag("port", 9333));
 const CHROME = flag("chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
 
 const LOG = flag("log", null);
+
+// A profile is stale when the Chrome named by its SingletonLock (a symlink to
+// "<host>-<pid>") is no longer running. One younger than a minute may belong to
+// a concurrent run whose Chrome has not written the lock yet, so it is skipped.
+function sweepStaleProfiles(stem) {
+  for (const name of readdirSync(tmpdir())) {
+    if (!name.startsWith(stem)) continue;
+    const dir = join(tmpdir(), name);
+    try {
+      if (Date.now() - statSync(dir).mtimeMs < 60_000) continue;
+      const pid = Number(readlinkSync(join(dir, "SingletonLock")).split("-").pop());
+      process.kill(pid, 0);
+      continue; // its Chrome is still alive
+    } catch {}
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    } catch {}
+  }
+}
+sweepStaleProfiles("shadertest-cdp-");
 const profile = mkdtempSync(join(tmpdir(), "shadertest-cdp-"));
 const cleanup = () => {
   try {
     chrome.kill("SIGKILL");
   } catch {}
+  // Killing the browser alone leaves its helpers (renderer, GPU, network)
+  // writing into the profile, and the delete intermittently fails with
+  // ENOTEMPTY. Every helper carries the profile path in its argv.
+  spawnSync("pkill", ["-KILL", "-f", profile]);
   try {
-    rmSync(profile, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
   } catch {}
 };
 process.on("exit", cleanup);
-process.on("SIGINT", () => process.exit(130));
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(128 + constants.signals[sig]));
 const chrome = spawn(CHROME, [
   "--headless=new",
   `--remote-debugging-port=${PORT}`,
