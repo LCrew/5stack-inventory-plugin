@@ -173,6 +173,11 @@ export class ParseCache<T extends Parse> {
     }
   }
 
+  /** Whether a parse for `key` is cached (resolved or still parsing). */
+  has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
   /** Estimated GPU bytes of every parse held, in use or not. For diagnostics. */
   bytes(): number {
     let n = 0;

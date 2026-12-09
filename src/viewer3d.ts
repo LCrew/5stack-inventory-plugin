@@ -56,7 +56,7 @@ import { hasModel, modelUrlFor } from "./modelAvailability";
 import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrl, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
 import { releaseInputTextures, trimInputTextures } from "./textureBudget";
-import { loadTextureOffThread, programsReady } from "./bitmapTexture";
+import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
 import {
   gltfFullLoader,
   loadAllSidecars,
@@ -708,6 +708,8 @@ function getSharedGL(THREE: ThreeBundle["THREE"]): SharedGL {
     // ...and the 3D inspect scenes, whose geometry and probe lived in it too
     // (not the case opening's, which live in its own context).
     dropVanityCache(renderer);
+    // ...and first person's glove finishes.
+    dropArmsComposites();
     sharedGL = null;
     for (const cb of [...contextLostSubscribers]) cb();
   });
@@ -822,7 +824,20 @@ export interface GltfVariant {
   /** The textures as extracted, never their 2048 copies (src/textureLod.ts).
    *  Every `still` mount: a card bake must be the picture it always was. */
   full?: boolean;
+  /**
+   * An AGENT read only for its first-person sleeve: every image a mesh other
+   * than `firstperson_sleeves` uses is skipped. First person grafts that one
+   * mesh onto the arms (viewerArms' graftSleeve) and draws nothing else of the
+   * agent, whose body, head, legs, gloves and defuser are ~20 more textures —
+   * on the CT SAS ~30 MB decoded, every one of them fetched and decoded on
+   * the switch into first person and never drawn.
+   */
+  sleeve?: boolean;
 }
+
+/** The agent mesh first person takes (see GltfVariant.sleeve). Same test as
+ *  viewerArms' graftSleeve, so the two cannot disagree about what is drawn. */
+const SLEEVE_MESH = /firstperson_sleeves/i;
 
 /** 1x1 transparent PNG. Stands in for an image we have decided not to fetch. */
 const BLANK_PNG =
@@ -882,16 +897,22 @@ function discardableImages(json: Record<string, unknown>, variant: GltfVariant):
   const isHd = (n: string) => /(_hd|\.hd)\b/i.test(n);
   const isLegacy = (n: string) => /_legacy/i.test(n);
   const variantOf = new Map<number, Set<string>>();
+  /** The materials the agent's first-person sleeve wears — see GltfVariant.sleeve. */
+  const sleeveMats = new Set<number>();
   const tag = (mat: number | undefined, name: string) => {
     if (mat == null) return;
     const v = isHd(name) ? "hd" : isLegacy(name) ? "legacy" : "any";
     (variantOf.get(mat) ?? variantOf.set(mat, new Set()).get(mat)!).add(v);
+    if (SLEEVE_MESH.test(name)) sleeveMats.add(mat);
   };
   (j.meshes ?? []).forEach((m, i) => {
     const fromNode = (j.nodes ?? []).find((n) => n.mesh === i)?.name ?? "";
     const name = `${fromNode} ${m.name ?? ""}`;
     for (const p of m.primitives ?? []) tag(p.material, name);
   });
+  // Only the sleeve is drawn. An agent with no sleeve mesh keeps the usual
+  // rule rather than nothing — unrecognised keeps everything, as below.
+  const sleeveOnly = !!variant.sleeve && sleeveMats.size > 0;
 
   const bodies = new Set([...variantOf.values()].flatMap((s) => [...s]));
   const bothBodies = bodies.has("hd") && bodies.has("legacy");
@@ -904,6 +925,7 @@ function discardableImages(json: Record<string, unknown>, variant: GltfVariant):
     return idx == null ? null : j.textures?.[idx]?.source ?? null;
   };
   j.materials.forEach((m, i) => {
+    if (sleeveOnly && !sleeveMats.has(i)) return;
     const vs = variantOf.get(i);
     // A material on neither body (props, shared parts) is always kept.
     if (bothBodies && vs && !vs.has("any") && !vs.has(surviving)) return;
@@ -1120,20 +1142,37 @@ const GLTF_CACHE_BYTES =
   1024 *
   1024;
 const gltfCache = new ParseCache<Gltf>(GLTF_CACHE_MAX, GLTF_CACHE_BYTES);
-/** Model -> whether any of its GLB's textures has a 2048 copy. Learned by its
- *  first parse; see the cache key in leaseGltf. */
-const modelHasCopies = new Map<string, boolean>();
+/**
+ * Model and variant -> whether any texture that variant KEEPS has a 2048 copy.
+ * Learned by its first parse; see the cache key in leaseGltf.
+ *
+ * Per variant, not per model: a painted AK keeps only its 2048 AO and normal,
+ * and its copies are all of the DEFAULT body's 4096 maps, which a painted parse
+ * never loads. Asked per model, first person (always `full`) re-parsed the very
+ * weapon the item view had just shown — the same files, the same pixels — and
+ * uploaded its textures a second time, on every switch.
+ */
+const variantHasCopies = new Map<string, boolean>();
 /** The parse for `model`, leased to `hold` — release that when done with it. */
 function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promise<Gltf> {
-  // `full` is a parse of its own only where it can differ: for a model none of
-  // whose textures has a 2048 copy — every model, on a mount without them — a
-  // card bake and a viewer share one parse, as they always did. (Until a
-  // model's first parse has said which it is, a bake is kept apart.)
-  const apart = !!variant.full && !variant.bare && sidecarsListed("models") !== false && modelHasCopies.get(model) !== false;
-  const key = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.bare ? "|bare" : ""}${apart ? "|full" : ""}`;
+  // `full` is a parse of its own only where it can differ: for a variant none
+  // of whose kept textures has a 2048 copy — every model, on a mount without
+  // them — a card bake, first person and the item view share one parse, as
+  // they always did. (Until the variant's first parse has said which it is, a
+  // full one is kept apart.)
+  const copiesKey = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.sleeve ? "|sleeve" : ""}`;
+  const apart = !!variant.full && !variant.bare && sidecarsListed("models") !== false && variantHasCopies.get(copiesKey) !== false;
+  let key = `${copiesKey}${variant.bare ? "|bare" : ""}${apart ? "|full" : ""}`;
+  // Known to load the same files either way: whichever of the two is already
+  // parsed is the one. A full parse made before the answer was known (a card
+  // bake, first person readied ahead — fpvWarm) sits under `|full`, and the
+  // item view opened next would otherwise parse the same textures again.
+  if (!variant.bare && variantHasCopies.get(copiesKey) === false && !gltfCache.has(key) && gltfCache.has(`${key}|full`)) key = `${key}|full`;
   // Hit or miss, this parse is in use — src/prefetch.ts won't warm it again,
   // until the cache frees it (the last argument below).
-  const useKey = gltfUseKey(modelUrlFor(model), variant);
+  // A sleeve parse keeps three of an agent's textures: it is not the parse an
+  // agent's own view would warm, so it must not read as that one in use.
+  const useKey = gltfUseKey(modelUrlFor(model), variant) + (variant.sleeve ? "|sleeve" : "");
   notePrefetchUse(useKey);
   return gltfCache.lease(key, async () => {
     const { THREE, GLTFLoader } = await loadThree();
@@ -1151,18 +1190,15 @@ function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promis
     });
     await sidecars;
     const json = glbJson(buf);
-    if (json) {
-      const base = `${getAssetOrigin()}/models/`;
-      modelHasCopies.set(
-        model,
-        ((json as { images?: { uri?: string }[] }).images ?? []).some((i) => !!i.uri && !!sidecarUrl(withAssetVersion(base + i.uri))),
-      );
-    }
     const drop = !json
       ? new Set<string>()
       : variant.bare
         ? new Set(((json as { images?: { uri?: string }[] }).images ?? []).flatMap((i) => (i.uri ? [i.uri] : [])))
         : discardableImages(json, variant);
+    // Whether `full` changes anything for this variant: only a KEPT texture
+    // with a copy loads differently. keptTextureUrls(…, true) names the
+    // originals, version stamp included, which is how sidecarUrl wants them.
+    if (json && !variant.bare) variantHasCopies.set(copiesKey, keptTextureUrls(json, drop, true).some((u) => !!sidecarUrl(u)));
     // Textures a warm is still downloading are waited for rather than asked
     // for a second time — the modifier below can only hand over what is
     // already held. Free when nothing was warmed.
@@ -3354,8 +3390,10 @@ export const bakesInFlight = () => snapshotsInFlight;
  */
 export function shedIdleViewerMemory(): void {
   if (liveViewers > 0 || buildsInFlight > 0 || snapshotsInFlight > 0) return;
+  for (const giveBack of [...fpvWarmsInGrace]) giveBack();
   gltfCache.trimIdle();
   if (sharedGL) trimCompositeCache(sharedGL.renderer);
+  trimArmsComposites(0);
   releaseInputTextures();
   void evictPaintTextures((url) => /paint_wear|gun_grunge/.test(url));
 }
@@ -4293,6 +4331,213 @@ function buildDecalQuad(THREE: typeof import("three"), kind: ViewerKind) {
   return group;
 }
 
+// ---- First-person glove finish ---------------------------------------------------
+/** The three maps first person puts on the arms' glove materials. */
+type ArmsMaps = {
+  albedo: import("three").Texture;
+  rm: import("three").Texture;
+  normal: import("three").Texture;
+  dispose: () => void;
+};
+type ArmsCompositeEntry = {
+  maps: Promise<ArmsMaps | null>;
+  /** Viewers wearing it. */
+  refs: number;
+  /** Resolved — only a finished composite is ever freed. */
+  settled: ArmsMaps | null | undefined;
+};
+/**
+ * THE EQUIPPED GLOVES' FINISH, KEPT BETWEEN FIRST-PERSON MOUNTS.
+ *
+ * Every switch into first person is a new viewer, and every one used to
+ * composite the gloves again — seven passes at 2048 over ~17 MB of finish
+ * textures, a 4096 AO among them — for hands that had not changed since the
+ * last time. It is the same finish, wear and pattern every time (the loadout's
+ * gloves), so the result is kept: on the shared renderer, like the weapon's
+ * composites (paintComposite's LRU), and freed past a spare or two that nobody
+ * is wearing, on a context loss, and when a phone sheds idle memory.
+ */
+const armsComposites = new Map<string, ArmsCompositeEntry>();
+/** Idle composites kept: a 2048 set is three targets with mips, ~65 MB. */
+const ARMS_COMPOSITE_SPARE = COARSE_POINTER ? 1 : 2;
+function trimArmsComposites(keep: number) {
+  const idle = [...armsComposites].filter(([, e]) => e.refs <= 0 && e.settled !== undefined);
+  // Oldest first — the map keeps insertion order and a lease re-inserts.
+  while (idle.length > keep) {
+    const [key, e] = idle.shift()!;
+    armsComposites.delete(key);
+    e.settled?.dispose();
+  }
+}
+/** A context loss takes the targets with it: forget them, nothing to free. */
+function dropArmsComposites() {
+  armsComposites.clear();
+}
+/**
+ * The glove finish for first person's arms, leased — `release` when the viewer
+ * that wears it goes. Null when the finish does not composite (the arms then
+ * keep their own textures, as they always did: not fatal, see the FP block).
+ *
+ * Tries the two generations of `csgo_customglove.vfx` in the same order the
+ * glove item view does — the g_tDetail/g_tLayerMask set first, then the
+ * g_tSubstrate/g_tSurface set. See gloveComposite/gloveCompositeModern.
+ */
+function leaseArmsComposite(
+  THREE: ThreeBundle["THREE"],
+  renderer: import("three").WebGLRenderer,
+  material: string,
+  wear: number,
+  seed: number | null,
+): { maps: Promise<ArmsMaps | null>; release: () => void } {
+  const key = `${material}|${wear}|${seed ?? ""}`;
+  let entry = armsComposites.get(key);
+  if (entry) {
+    armsComposites.delete(key);
+    armsComposites.set(key, entry);
+  } else {
+    const made: ArmsCompositeEntry = { maps: null!, refs: 0, settled: undefined };
+    made.maps = (async () => {
+      try {
+        const def = await loadGlovePaintDef(material);
+        let maps: ArmsMaps | null = def ? await compositeGlove(THREE, renderer, def, { wear, seed }) : null;
+        if (!maps) {
+          const mdef = await loadGloveModernDef(material);
+          maps = mdef ? await compositeGloveModern(THREE, renderer, mdef, { wear, seed }) : null;
+        }
+        return maps;
+      } catch (e) {
+        console.warn(`[viewer3d] first-person glove paint failed (${material})`, e);
+        return null;
+      }
+    })().then((maps) => {
+      made.settled = maps;
+      // Nothing to keep: a failed finish is asked for again next time.
+      if (!maps && armsComposites.get(key) === made) armsComposites.delete(key);
+      trimArmsComposites(ARMS_COMPOSITE_SPARE);
+      return maps;
+    });
+    entry = made;
+    armsComposites.set(key, made);
+  }
+  const held = entry;
+  held.refs++;
+  let given = false;
+  return {
+    maps: held.maps,
+    release: () => {
+      if (given) return;
+      given = true;
+      held.refs--;
+      trimArmsComposites(ARMS_COMPOSITE_SPARE);
+    },
+  };
+}
+
+/** How long an item view has been up before it readies first person: past its
+ *  own opening work (the LOD watch, a charm settling, a scene's rise). */
+const FPV_WARM_AFTER_MS = 1200;
+/** How long what was readied stays leased once the item view is gone. The
+ *  switch into first person disposes the item view and takes its own leases a
+ *  moment later; this only has to outlast that gap. */
+const FPV_WARM_GRACE_MS = 15000;
+/** Readied first person still inside its grace, given back early by
+ *  shedIdleViewerMemory — a phone about to open a case wants that memory now. */
+const fpvWarmsInGrace = new Set<() => void>();
+/** The actions with a button in first person (App.vue FPV_ACTIONS), whose clips
+ *  are fetched on their first press unless they are here already. */
+const FPV_PRESS_CLIPS: readonly ClipAction[] = ["fire", "fire2", "reload", "inspect", "draw"];
+/** ...and the ones pressed often enough that their first sound should not wait
+ *  on a download either. */
+const FPV_SOUNDED: readonly ClipAction[] = ["fire", "fire2", "reload"];
+
+/**
+ * Every action's clip for `model`, and the sounds of the common ones, fetched
+ * ahead of the first press: a press otherwise waits on its clip's download
+ * (the AK's reload is ~160 KB) and its first cue on the sound's. Into the same
+ * caches the press reads — loadViewmodelClip's map, and the browser's for the
+ * sounds (immutable, version-stamped URLs; playSfx fetches the same ones).
+ */
+function warmFpvPresses(model: string): void {
+  void viewmodelActions(model).then((have) => {
+    for (const a of FPV_PRESS_CLIPS) {
+      if (!have?.has(a)) continue;
+      void loadViewmodelClip(model, a).then((raw) => {
+        // Muted is muted: nothing will ever be played (see playSfx).
+        if (!raw?.sounds?.length || !FPV_SOUNDED.includes(a) || fpvVolume() <= 0) return;
+        for (const file of new Set(raw.sounds.map((c) => c.file))) {
+          void fetch(viewmodelAssetUrl(`sfx/${file}`))
+            .then((r) => r.arrayBuffer())
+            .catch(() => {});
+        }
+      });
+    }
+  });
+}
+
+/**
+ * FIRST PERSON, READIED BEFORE IT IS ASKED FOR — see ViewerOpts.fpvWarm.
+ *
+ * Putting the weapon in the hands is a remount, and the new viewer builds from
+ * the caches: leaseGltf's parses, leaseArmsComposite's finishes,
+ * loadViewmodelClip's clips. This fills them for `spec` while the item view
+ * sits idle — the same calls with the same arguments the first-person block
+ * makes, so what that finds is exactly what it would have built — and then puts
+ * the parses' textures on the GPU a slice at a time, the other half of what a
+ * first-person mount waited on (its `tex` stage). Nothing is drawn.
+ *
+ * Parses are leased to `hold`, and the finish is returned for release; the
+ * caller gives both back a while after the item view goes (FPV_WARM_GRACE_MS).
+ */
+async function warmFirstPerson(
+  THREE: ThreeBundle["THREE"],
+  renderer: import("three").WebGLRenderer,
+  model: string,
+  spec: FirstPersonSpec,
+  /** The finish's own normal map (paintTextureUrl), when the finish uses one. */
+  paintNormal: string | null,
+  hold: ParseHold,
+  live: () => boolean,
+): Promise<(() => void) | null> {
+  // The idle clip, and the index it waits on: a revalidated round trip.
+  void loadViewmodelClip(model, spec.action ?? "idle");
+  warmFpvPresses(model);
+  const lease = (m: string, v: GltfVariant) => leaseGltf(m, { ...v, full: true }, hold).catch(() => null);
+  // NOT the weapon. First person shares the item view's own parse wherever
+  // `full` loads the same files (see leaseGltf), which is every painted
+  // weapon; where it does not — a default body's 4096 maps — readying it
+  // would hold ~85 MB a map for a view that may never be asked for.
+  const [parses, normal] = await Promise.all([
+    Promise.all([
+      lease(spec.arms, { legacy: false, painted: false }),
+      spec.sleeve ? lease(spec.sleeve, { legacy: false, painted: false, sleeve: true }) : null,
+    ]),
+    // The same for the finish's normal map, which first person reads as the
+    // original (paintNormalTexture's `full`) and its own LRU keeps.
+    paintNormal && !COARSE_POINTER ? paintNormalTexture(THREE, renderer, paintNormal, true).catch(() => null) : null,
+  ]);
+  if (!live()) return null;
+  const glove = spec.armsPaint?.material
+    ? leaseArmsComposite(THREE, renderer, spec.armsPaint.material, spec.armsPaint.wear ?? 0, spec.armsPaint.seed ?? null)
+    : null;
+  await glove?.maps;
+  if (live()) {
+    const textures = new Set<import("three").Texture>();
+    if (normal) textures.add(normal);
+    for (const g of parses) {
+      g?.scene.traverse((o) => {
+        const mats = (o as import("three").Mesh).material;
+        for (const m of Array.isArray(mats) ? mats : mats ? [mats] : []) {
+          for (const v of Object.values(m as unknown as Record<string, unknown>)) {
+            if ((v as import("three").Texture | null)?.isTexture) textures.add(v as import("three").Texture);
+          }
+        }
+      });
+    }
+    await uploadAcrossFrames(renderer, textures);
+  }
+  return glove?.release ?? null;
+}
+
 // ---- First-person sound ----------------------------------------------------------
 // One AudioContext and one decoded-buffer cache for the module: a shot is the
 // same bytes whichever viewer fires it, and a context per viewer is how a tab
@@ -4455,6 +4700,16 @@ export interface ViewerOpts {
    * "aim at the gun while it swings" is not a gesture worth having.
    */
   firstPerson?: FirstPersonSpec | null;
+  /**
+   * The first person this ITEM VIEW may be switched to — what the HELD tab
+   * would mount — readied in idle time once the view is up, so the switch (a
+   * remount, see App.vue) finds the arms, the agent's sleeve, the gloves'
+   * finish and the clips already loaded and their textures on the GPU. Only
+   * readied: nothing is drawn and the item view does not change. Weapons
+   * only; ignored on a `still` viewer and on one already in first person.
+   * See warmFirstPerson. `?fpvwarm=0` turns it off, for timing a cold switch.
+   */
+  fpvWarm?: FirstPersonSpec | null;
   paintMaterial?: string | null;
   // Pre-CS2 finish → render the legacy body (its UV unwrap is what the
   // pattern was authored against). CS2-native finishes use the HD body.
@@ -4784,6 +5039,51 @@ async function buildViewer(
   // are drawn on a quad we generate, dressed by the same csgo_weapon_sticker
   // material the weapon decals use. `gltf` is faked rather than special-cased
   // downstream so the rest of buildViewer sees an ordinary scene.
+  /**
+   * `?fpv=ct_gloves` — first person without a caller.
+   *
+   * The same door `?inspectclip=` opens onto the clip choice. It exists because
+   * the arms are a rendering question (does the gun sit in the hand, is the
+   * scale right, does the clip drive it) that has nothing to do with which
+   * gloves a player owns, and waiting on the loadout wiring to answer it would
+   * mean debugging two new things at once.
+   *
+   * Resolved HERE, before the weapon loads, because first person changes what
+   * happens to the weapon's skeleton (see the pose below) and starts its own
+   * downloads alongside the weapon's (fpvLoads).
+   *
+   * NEVER on a `still` viewer. Those are card bakes, and a card is cached
+   * forever against its render key — one baked with arms in the frame would
+   * outlive the debug session by months. Same reasoning that forces bloom off
+   * for bakes.
+   */
+  const fpvSpec: FirstPersonSpec | null =
+    opts?.firstPerson ??
+    (!opts?.still && kind === "weapon" && debugText("fpv") ? { arms: debugText("fpv")! } : null);
+  /**
+   * FIRST PERSON'S OWN DOWNLOADS, STARTED WITH THE WEAPON'S.
+   *
+   * The arms, the agent's sleeve and the weapon's idle clip depend on the spec
+   * and nothing else, but they used to be asked for in the first-person block
+   * at the END of the build — one more wait queued behind the weapon, its
+   * paint and its attachments, every time first person was switched on. Started
+   * here they load alongside all of that, and the block (still last, for the
+   * reasons it gives) finds them landed or landing. The clip goes first: it
+   * waits on the action index, a revalidated round trip.
+   */
+  const fpvLoads = fpvSpec
+    ? {
+        vm: loadViewmodelClip(model, fpvSpec.action ?? "idle"),
+        arms: loadGltf(fpvSpec.arms, { legacy: false, painted: false }),
+        // Never fatal: an agent that fails to load costs a sleeve, not the view.
+        sleeve: fpvSpec.sleeve
+          ? loadGltf(fpvSpec.sleeve, { legacy: false, painted: false, sleeve: true }).catch(() => null)
+          : Promise.resolve(null),
+      }
+    : null;
+  // Awaited by the first-person block; a build that dies before it must not
+  // leave the rejection unhandled.
+  fpvLoads?.arms.catch(() => {});
   const gltf = isQuadModel(model)
     ? {
         scene: opts?.decalGroup?.length ? buildDecalGroup(THREE, opts.decalGroup) : buildDecalQuad(THREE, kind),
@@ -5027,27 +5327,6 @@ async function buildViewer(
         undefined,
       ) ?? gltf.animations?.find((a) => !NEVER_POSE.test(a.name)))
     : undefined;
-  /**
-   * `?fpv=ct_gloves` — first person without a caller.
-   *
-   * The same door `?inspectclip=` opens onto the clip choice. It exists because
-   * the arms are a rendering question (does the gun sit in the hand, is the
-   * scale right, does the clip drive it) that has nothing to do with which
-   * gloves a player owns, and waiting on the loadout wiring to answer it would
-   * mean debugging two new things at once.
-   *
-   * Resolved HERE, before the pose is applied, because first person changes
-   * what happens to the weapon's skeleton from this point on — see below.
-   *
-   * NEVER on a `still` viewer. Those are card bakes, and a card is cached
-   * forever against its render key — one baked with arms in the frame would
-   * outlive the debug session by months. Same reasoning that forces bloom off
-   * for bakes.
-   */
-  const fpvSpec: FirstPersonSpec | null =
-    opts?.firstPerson ??
-    (!opts?.still && kind === "weapon" && debugText("fpv") ? { arms: debugText("fpv")! } : null);
-
   /**
    * THE CARD SHOWS BOTH GLOVES FROM THE BACK.
    *
@@ -6024,6 +6303,19 @@ async function buildViewer(
     }
     mt.mark("mat");
   }
+  /**
+   * The gloves' finish for first person, started now rather than once the arms
+   * are built: it needs the renderer and nothing else, so it composites while
+   * the rest of the build runs. After the weapon's own composite, so the two
+   * never take turns on the shared renderer — on the switch into first person
+   * that one is already resident, and this starts at once. Kept between mounts
+   * (leaseArmsComposite); released with the viewer, or by mountViewer's undo
+   * when the build dies first.
+   */
+  const fpvGlove = fpvSpec?.armsPaint?.material
+    ? leaseArmsComposite(THREE, renderer, fpvSpec.armsPaint.material, fpvSpec.armsPaint.wear ?? 0, fpvSpec.armsPaint.seed ?? null)
+    : null;
+  if (fpvGlove) mounted.undo.push(fpvGlove.release);
 
   // Normalise the long axis to X before framing. The camera vector below was
   // tuned against guns, every one of which lies along X; knives lie along Z
@@ -13848,61 +14140,42 @@ async function buildViewer(
   mt.mark("attach");
 
   /**
-   * Composite a glove finish onto whatever object is handed in.
+   * Put a glove finish on whatever object is handed in — first person's ARMS.
    *
-   * The glove item view does this inline for `object`; first person needs the
-   * same thing for the ARMS, which are a different object entirely. Factored to
-   * a function rather than copied so the two generations of
-   * `csgo_customglove.vfx` — the g_tDetail/g_tLayerMask set and the
-   * g_tSubstrate/g_tSurface set — keep being tried in the same order in both
-   * places. See gloveComposite/gloveCompositeModern for why both exist.
+   * The glove item view composites inline for `object`; first person's
+   * composite is leased (leaseArmsComposite, started with fpvGlove above) and
+   * only applied here, so the two generations of `csgo_customglove.vfx` are
+   * still tried in the item view's order — see leaseArmsComposite.
    *
-   * Failure here is NOT fatal, unlike the item view's: a weapon with unpainted
+   * Failure is NOT fatal, unlike the item view's: a weapon with unpainted
    * hands is still a weapon being held, whereas a glove that fails to composite
-   * is a black blob under a named finish.
+   * is a black blob under a named finish. A failed composite arrives as null
+   * and leaves the arms in their own textures.
    */
-  async function paintGloveOnto(root: import("three").Object3D, material: string, wear: number, seed: number | null) {
-    try {
-      const def = await loadGlovePaintDef(material);
-      let maps: GloveMaps | null = def ? await compositeGlove(THREE, renderer, def, { wear, seed }) : null;
-      if (!maps) {
-        const mdef = await loadGloveModernDef(material);
-        maps = mdef ? await compositeGloveModern(THREE, renderer, mdef, { wear, seed }) : null;
-      }
-      if (!maps) return;
-      const comp = maps;
-      root.traverse((n) => {
-        const mesh = n as import("three").Mesh;
-        if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
-        const mat = mesh.material as import("three").MeshStandardMaterial;
-        // THE GLOVE ONLY. Every glove material in the arm models is
-        // `glove_<model>_<side>` (glove_sporty_left, glove_hardknuckle_black…);
-        // the skin is `bare_arm_*`, and the agent's grafted sleeve keeps the
-        // agent's own (sleeve_ctm_sas, tm_leet_v2_body_variantg). This used to
-        // paint everything but the skin, so the sleeve wore the glove's finish
-        // up to the elbow, and since the sleeve's material is the cached agent
-        // model's own, the agent wore it too. Matched positively, and the
-        // sleeve mesh is skipped by name as well.
-        if (!mat || !/^glove_/i.test(mat.name ?? "") || /firstperson_sleeves/i.test(mesh.name ?? "")) return;
-        mat.map = comp.albedo;
-        mat.color.setScalar(1);
-        mat.roughnessMap = comp.rm;
-        mat.metalnessMap = comp.rm;
-        mat.aoMap = comp.rm;
-        mat.roughness = 1;
-        mat.metalness = 1;
-        mat.normalMap = comp.normal;
-        mat.needsUpdate = true;
-      });
-      // Freed with the viewer, alongside the item view's own composite.
-      const prev = gloveRelease;
-      gloveRelease = () => {
-        prev?.();
-        comp.dispose();
-      };
-    } catch (e) {
-      console.warn(`[viewer3d] first-person glove paint failed (${material})`, e);
-    }
+  function paintGloveOnto(root: import("three").Object3D, comp: ArmsMaps) {
+    root.traverse((n) => {
+      const mesh = n as import("three").Mesh;
+      if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
+      const mat = mesh.material as import("three").MeshStandardMaterial;
+      // THE GLOVE ONLY. Every glove material in the arm models is
+      // `glove_<model>_<side>` (glove_sporty_left, glove_hardknuckle_black…);
+      // the skin is `bare_arm_*`, and the agent's grafted sleeve keeps the
+      // agent's own (sleeve_ctm_sas, tm_leet_v2_body_variantg). This used to
+      // paint everything but the skin, so the sleeve wore the glove's finish
+      // up to the elbow, and since the sleeve's material is the cached agent
+      // model's own, the agent wore it too. Matched positively, and the
+      // sleeve mesh is skipped by name as well.
+      if (!mat || !/^glove_/i.test(mat.name ?? "") || /firstperson_sleeves/i.test(mesh.name ?? "")) return;
+      mat.map = comp.albedo;
+      mat.color.setScalar(1);
+      mat.roughnessMap = comp.rm;
+      mat.metalnessMap = comp.rm;
+      mat.aoMap = comp.rm;
+      mat.roughness = 1;
+      mat.metalness = 1;
+      mat.normalMap = comp.normal;
+      mat.needsUpdate = true;
+    });
   }
 
   // ---- First person ------------------------------------------------------------
@@ -14095,21 +14368,25 @@ async function buildViewer(
     scene.environmentRotation.setFromQuaternion(envQuat.copy(fpvLightQ).multiply(envBase));
   }
 
-  if (fpvSpec) {
+  if (fpvSpec && fpvLoads) {
     const spec = fpvSpec;
     const hand = spec.hand ?? "R";
+    // The glove finish is this viewer's from here: freed with it, alongside the
+    // item view's own composite (mountViewer's undo covered the build so far).
+    if (fpvGlove) {
+      const prev = gloveRelease;
+      gloveRelease = () => {
+        prev?.();
+        fpvGlove.release();
+      };
+    }
     try {
-      // The weapon's OWN clip, in parallel with the arms model — both are
-      // needed before anything can be built and neither depends on the other.
-      const [armsGltf, vm, sleeveGltf] = await Promise.all([
-        loadGltf(spec.arms, { legacy: false, painted: false }),
-        loadViewmodelClip(model, spec.action ?? "idle"),
-        // Never fatal: an agent that fails to load costs a sleeve, not the view.
-        spec.sleeve
-          ? loadGltf(spec.sleeve, { legacy: false, painted: false }).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      // The weapon's OWN clip and the arms model, started at the top of the
+      // build (fpvLoads) — both are needed before anything can be built and
+      // neither depends on the other.
+      const [armsGltf, vm, sleeveGltf] = await Promise.all([fpvLoads.arms, fpvLoads.vm, fpvLoads.sleeve]);
       if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+      mt.mark("armsload");
       const rig = buildArms(THREE, cloneSkeleton, armsGltf, { hand, still: opts?.still, viewmodel: vm, noTwist: debugFlag("notwist"), sleeve: sleeveGltf });
       // The seat is computed against the weapon AS IT STANDS — after bakePose,
       // after the recentre — because that is the transform the wrapper has to
@@ -14134,10 +14411,11 @@ async function buildViewer(
         if (spec.offset) rig.root.position.set(spec.offset.x, spec.offset.y, spec.offset.z);
         // THE HANDS WEAR THE EQUIPPED FINISH. Same compositor the glove item
         // view uses, pointed at the arms instead — a glove is a glove whichever
-        // way round it is being looked at.
-        if (spec.armsPaint?.material) {
-          await paintGloveOnto(rig.root, spec.armsPaint.material, spec.armsPaint.wear ?? 0, spec.armsPaint.seed ?? null);
-        }
+        // way round it is being looked at. Composited since the paint stage
+        // (fpvGlove), or kept from the last time first person was on.
+        const gloveMaps = fpvGlove ? await fpvGlove.maps : null;
+        if (gloveMaps) paintGloveOnto(rig.root, gloveMaps);
+        mt.mark("armspaint");
         arms = rig;
 
         // THE WEAPON'S OWN MOVING PARTS — one clip on each skeleton, played
@@ -14312,6 +14590,7 @@ async function buildViewer(
       if ((e as { name?: string })?.name === "AbortError") throw e;
       console.warn(`[viewer3d] first person failed for ${model}`, e);
     }
+    mt.mark("fpv");
   }
   /**
    * FREE LOOK, while first person is on.
@@ -16457,6 +16736,54 @@ async function buildViewer(
   // the program cache lives on the renderer and no longer dies with the viewer.
   let firstFrameDone = false;
   /**
+   * First person, readied while this item view idles — see ViewerOpts.fpvWarm
+   * and warmFirstPerson. Started a while after the first frame, in idle time;
+   * what it leased is given back FPV_WARM_GRACE_MS after this viewer goes, so
+   * the remount into first person (which disposes this one first) finds it
+   * still there.
+   */
+  const fpvWarmSpec =
+    !fpvSpec && !opts?.still && kind === "weapon" && !isQuadModel(model) && debugText("fpvwarm") !== "0"
+      ? opts?.fpvWarm ?? null
+      : null;
+  const fpvWarmHold = parseHold();
+  let fpvWarmTimer: ReturnType<typeof setTimeout> | undefined;
+  let fpvWarmRelease: (() => void) | null = null;
+  let fpvWarmGiven = false;
+  const giveBackFpvWarm = () => {
+    fpvWarmsInGrace.delete(giveBackFpvWarm);
+    fpvWarmGiven = true;
+    fpvWarmHold.release();
+    fpvWarmRelease?.();
+    fpvWarmRelease = null;
+  };
+  const scheduleFpvWarm = () => {
+    const spec = fpvWarmSpec;
+    if (!spec) return;
+    fpvWarmTimer = setTimeout(() => {
+      const go = () => {
+        if (disposed) return;
+        void warmFirstPerson(
+          THREE,
+          renderer,
+          model,
+          spec,
+          paintCtx?.paint.normal && paintCtx.paint.useNormalMap ? paintTextureUrl(paintCtx.paint.normal) : null,
+          fpvWarmHold,
+          () => !disposed,
+        )
+          .then((release) => {
+            // Finished after the grace ran out: nothing is waiting for it.
+            if (fpvWarmGiven) release?.();
+            else fpvWarmRelease = release;
+          })
+          .catch(() => {});
+      };
+      if (typeof requestIdleCallback === "function") requestIdleCallback(go, { timeout: 2000 });
+      else go();
+    }, FPV_WARM_AFTER_MS);
+  };
+  /**
    * Render this viewer and copy the result onto its own canvas.
    *
    * The shared renderer has ONE drawing buffer, so it is resized to whichever
@@ -17178,6 +17505,10 @@ async function buildViewer(
     if (!firstFrameDone) {
       firstFrameDone = true;
       mt.mark("first");
+      // An item view readies first person; one in first person fetches its
+      // actions' clips and sounds, so the first press plays at once.
+      scheduleFpvWarm();
+      if (arms) warmFpvPresses(model);
       // After the first frame, so the model is on screen before anything here
       // can ask for more. Null on every mount whose textures are the originals.
       // Never on a phone: a zoom there swapped in 4096² originals, 85 MB a map
@@ -18040,6 +18371,14 @@ async function buildViewer(
       disposed = true;
       release();
       cancelAnimationFrame(raf);
+      // What was readied for first person outlives this viewer by a little:
+      // the switch into first person is exactly this dispose, then a mount
+      // that leases the same parses and finish (see fpvWarmSpec).
+      clearTimeout(fpvWarmTimer);
+      if (fpvWarmSpec) {
+        fpvWarmsInGrace.add(giveBackFpvWarm);
+        setTimeout(giveBackFpvWarm, FPV_WARM_GRACE_MS);
+      }
       // Before the parses are given back (gltfHold, below): the originals this
       // viewer zoomed in for are closed and the 2048 copies put back, so the
       // parse cache holds what it measured.

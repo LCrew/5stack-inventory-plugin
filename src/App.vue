@@ -4364,15 +4364,9 @@ async function mountModalViewer() {
       frameInset: { right: craftPanelW.value },
       // Held, on the same terms as the focus view: the equipped gloves wear
       // their finish and the equipped agent lends a sleeve.
-      firstPerson:
-        craftHolding.value
-          ? {
-              arms: fpvArms.value,
-              action: "idle" as const,
-              armsPaint: fpvArmsPaint.value,
-              sleeve: fpvSleeve.value,
-            }
-          : null,
+      firstPerson: craftHolding.value ? fpvSpec() : null,
+      // ...and readied while the item view idles, as the focus view does.
+      fpvWarm: craftHeldAvailable.value && !craftHolding.value ? fpvSpec() : null,
       // Live 3D, so a real readout — the owned item's count when the modal is
       // showing one (editing or duplicating), and 0 for a brand-new craft.
       stattrak: craft.value?.stattrak ? { count: craftStatTrakCount() } : null,
@@ -8400,6 +8394,16 @@ const fpvSleeve = computed<string | null>(() => {
   const worn = cellItem("agent") ?? specialDefault("agent");
   return worn ? resolveViewerModelSync(worn)?.model ?? null : null;
 });
+/** First person as the loadout dresses it — the same spec for the focus stage
+ *  and the craft modal, held or warmed (ViewerOpts.firstPerson / fpvWarm). */
+function fpvSpec() {
+  return {
+    arms: fpvArms.value,
+    action: "idle" as const,
+    armsPaint: fpvArmsPaint.value,
+    sleeve: fpvSleeve.value,
+  };
+}
 /** Only weapons go in a hand. A glove, an agent or a music kit has no grip. */
 const fpvAvailable = computed(() => (focusTarget.value?.kind ?? "weapon") === "weapon");
 
@@ -8777,15 +8781,11 @@ async function mount3d() {
       frameInset: { right: focusPanelW.value },
       narrowFit: docked.value,
       // Absent unless asked for, which is what keeps the item view the default.
-      firstPerson:
-        isWeapon && fpvOn.value
-          ? {
-              arms: fpvArms.value,
-              action: "idle",
-              armsPaint: fpvArmsPaint.value,
-              sleeve: fpvSleeve.value,
-            }
-          : null,
+      firstPerson: isWeapon && fpvOn.value ? fpvSpec() : null,
+      // The other way round: what the HELD tab would mount, readied while this
+      // item view sits idle, so putting the weapon in the hands does not start
+      // from nothing. See ViewerOpts.fpvWarm.
+      fpvWarm: isWeapon && !fpvOn.value ? fpvSpec() : null,
     };
   });
 }
