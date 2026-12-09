@@ -1054,6 +1054,24 @@ const QUIET_AFTER = 30;
 const CARD_CAPTURE_DELAY_MS = 3500;
 /** Bloom under a 3D scene: a threshold over white, and two thirds the glow. */
 const SCENE_BLOOM = { threshold: 1.1, strength: 0.65 };
+/** The most one pixel feeds the bloom (linear, before the threshold): see
+ *  the bright-pass in buildComposer. `?bloomcap=` to tune. */
+const BLOOM_CAP = { scene: 6, studio: 12 };
+/**
+ * AN AGENT IN A 3D SCENE TAKES ITS REFLECTIONS AT A FRACTION of what a weapon
+ * does. A scene's probe is the bright outdoor place it was captured in, and
+ * its strength (`vanity.env`, 1.2-1.6) was set against painted metal: on an
+ * agent's cloth and webbing the same reflections read as wet vinyl next to
+ * the matte suit the studio shows (user, 2026-12-09, NZSAS on Train). `?agentsceneenv=` to tune.
+ */
+const AGENT_SCENE_ENV = 0.5;
+/**
+ * And its lamps likewise: a scene's key (the map's sun) and rim (the slot's
+ * item lamp) are set as bright as they light the scene, which is right for an
+ * inspected weapon — the game's item lamp outshines its sun — and left long
+ * glossy streaks down an agent's sleeves and trousers. `?agentscenelamps=`.
+ */
+const AGENT_SCENE_LAMPS = 0.6;
 /** How long the scene's wireframe stand-in takes to rise into view. */
 const PREVIEW_REVEAL_MS = 2200;
 const QUIET_EVERY = 4;
@@ -15522,8 +15540,10 @@ async function buildViewer(
     // (tools/shadertest).
     const lit = { ...r.lighting, ...(opts?.lighting ?? {}) };
     const mult = r.vanity?.lamps ?? {};
-    key.intensity = L?.sun && opts?.lighting?.key === undefined ? L.sun.intensity * (mult.key ?? 1) : lit.key;
-    rim.intensity = L?.rim && opts?.lighting?.rim === undefined ? L.rim.intensity * (mult.rim ?? 1) : lit.rim;
+    // An agent takes a scene's lamps at a share of a weapon's: see AGENT_SCENE_LAMPS.
+    const who = kind === "agent" ? debugNumber("agentscenelamps", AGENT_SCENE_LAMPS) : 1;
+    key.intensity = L?.sun && opts?.lighting?.key === undefined ? L.sun.intensity * (mult.key ?? 1) * who : lit.key;
+    rim.intensity = L?.rim && opts?.lighting?.rim === undefined ? L.rim.intensity * (mult.rim ?? 1) * who : lit.rim;
     if (L && vanityBg) {
       lampTurn.setFromAxisAngle(lampUp, vanityBg.yaw);
       if (L.sun) {
@@ -15653,7 +15673,7 @@ async function buildViewer(
     setBackdrop(null, false);
     scene.environment = v.env;
     // `opts.lighting` still wins, as everywhere (tools/shadertest).
-    scene.environmentIntensity = opts?.lighting?.env ?? r.vanity.env;
+    scene.environmentIntensity = (opts?.lighting?.env ?? r.vanity.env) * (kind === "agent" ? debugNumber("agentsceneenv", AGENT_SCENE_ENV) : 1);
     // The probe was captured in the scene's frame; the scene is turned by
     // `yaw` into this one, and so are its reflections. Rest pose too, or the
     // inspect motion's clearInspect would put the old one back.
@@ -16512,6 +16532,29 @@ async function buildViewer(
     cm.depthWrite = false;
     cm.transparent = true;
     cm.needsUpdate = true;
+    // THE BRIGHT-PASS TAKES NOTHING INSANE. A mirror-smooth blade turned onto
+    // a scene's sun or item lamp reflects past what a half-float target holds
+    // (three's GGX at its 0.0525 roughness floor peaks ~4e4 × the light), the
+    // pixel is stored as Inf — or a degenerate normal makes NaN — and the
+    // blur chain spread it into a white blob with a coloured fringe: a Fade
+    // Karambit on Inferno, a pouch on an agent on Train (user, 2026-12-09).
+    // A pixel that is not a sane finite value feeds nothing; a real one feeds
+    // at most uBloomCap, so a glint glows without swallowing the frame. The
+    // test is a comparison, not isnan()/isinf(), which a fast-math GPU
+    // compiler may fold away.
+    const hp = bloom.materialHighPassFilter as import("three").ShaderMaterial;
+    hp.uniforms.uBloomCap = { value: BLOOM_CAP.studio };
+    hp.fragmentShader = hp.fragmentShader
+      .replace("uniform float smoothWidth;", "uniform float smoothWidth;\nuniform float uBloomCap;")
+      .replace(
+        "vec4 texel = texture2D( tDiffuse, vUv );",
+        "vec4 texel = texture2D( tDiffuse, vUv );" +
+          "float flPeak = max( max( texel.r, texel.g ), texel.b );" +
+          "float flLow = min( min( texel.r, texel.g ), texel.b );" +
+          "if ( !( flPeak <= 65000.0 && flLow >= -1.0 ) ) texel.rgb = vec3( 0.0 );" +
+          "texel.rgb = min( texel.rgb, vec3( uBloomCap ) );",
+      );
+    hp.needsUpdate = true;
     c.addPass(bloom);
     // In OutputPass's place: tone mapping and the sRGB encode, with the game's
     // own grade where the rig has one — see createGradePass.
@@ -16872,6 +16915,8 @@ async function buildViewer(
         bloomPass.strength = inScene ? p.strength * SCENE_BLOOM.strength : p.strength;
         bloomPass.radius = p.radius;
         bloomPass.threshold = inScene ? Math.max(p.threshold, SCENE_BLOOM.threshold) : p.threshold;
+        const cap = (bloomPass.materialHighPassFilter as import("three").ShaderMaterial).uniforms.uBloomCap;
+        if (cap) cap.value = debugNumber("bloomcap", inScene ? BLOOM_CAP.scene : BLOOM_CAP.studio);
       }
       if (composerSized?.c !== c || composerSized.w !== cssW || composerSized.h !== cssH) {
         c.setSize(cssW, cssH);
