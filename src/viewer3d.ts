@@ -311,8 +311,11 @@ function loadThree(): Promise<ThreeBundle> {
  * RoomEnvironment and keep working rather than refusing to render anything.
  */
 let studioHdrPromise: Promise<import("three").DataTexture | null> | null = null;
+/** How long a failed studio HDRI stands before it is asked for again. */
+const STUDIO_RETRY_MS = 10_000;
 function loadStudioHdr(): Promise<import("three").DataTexture | null> {
-  studioHdrPromise ??= (async () => {
+  if (studioHdrPromise) return studioHdrPromise;
+  const p = (async () => {
     const bytes = fetch(HDR_URL)
       .then((r) => (r.ok ? r.blob() : null))
       .catch(() => null);
@@ -327,7 +330,14 @@ function loadStudioHdr(): Promise<import("three").DataTexture | null> {
       URL.revokeObjectURL(url);
     }
   })();
-  return studioHdrPromise;
+  studioHdrPromise = p;
+  // A failure is not kept for the session: it stands for STUDIO_RETRY_MS
+  // (every mount in that stretch gets the same answer, not a fetch apiece),
+  // and the next ask after that fetches again.
+  void p.then((hdr) => {
+    if (!hdr) setTimeout(() => studioHdrPromise === p && (studioHdrPromise = null), STUDIO_RETRY_MS);
+  });
+  return p;
 }
 
 /**
@@ -454,6 +464,8 @@ interface SharedGL {
   env?: Promise<import("three").Texture>;
   /** The same, once it has resolved: a live rig switch applies it synchronously. */
   envReady?: import("three").Texture;
+  /** RoomEnvironment's, built once when the HDRI would not load (getStudioEnv). */
+  envFallback?: import("three").Texture;
   /** The daylight rigs' skies and backdrops, by tone — built on first use, see getDaylight. */
   daylight?: Partial<Record<DaylightTone, { env: import("three").Texture; plate: import("three").Texture }>>;
   /** Reflections built from a backdrop photograph, by its URL — see getBackdropEnv. */
@@ -729,7 +741,18 @@ function getStudioEnv(
   RoomEnvironment: ThreeBundle["RoomEnvironment"],
   gl: SharedGL,
 ): Promise<import("three").Texture> {
-  gl.env ??= loadStudioHdr().then((hdr) => {
+  if (gl.env) return gl.env;
+  const p = loadStudioHdr().then((hdr) => {
+    // THE FALLBACK IS NOT KEPT: an HDRI that failed to load (offline for a
+    // moment) left every studio rig, and every card baked under one, in
+    // RoomEnvironment for the session. It is built once and reused, marked
+    // (studioFallbackEnvs) so a bake knows not to store what it lit
+    // (lookIncomplete), and the next ask after the retry pause tries the
+    // HDRI again.
+    if (!hdr && gl.envFallback) {
+      setTimeout(() => gl.env === p && (gl.env = undefined), STUDIO_RETRY_MS);
+      return (gl.envReady = gl.envFallback);
+    }
     // Image-based studio lighting carries the shading (composited metal/rough
     // maps need real reflections); directionals only shape highlights.
     const pmrem = new THREE.PMREMGenerator(gl.renderer);
@@ -747,10 +770,19 @@ function getStudioEnv(
       : pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     hdr?.dispose();
     pmrem.dispose();
+    if (!hdr) {
+      studioFallbackEnvs.add(env);
+      gl.envFallback = env;
+      setTimeout(() => gl.env === p && (gl.env = undefined), STUDIO_RETRY_MS);
+    }
     return (gl.envReady = env);
   });
-  return gl.env;
+  gl.env = p;
+  return p;
 }
+/** Studio environments that are RoomEnvironment standing in for an HDRI that
+ *  failed to load — see getStudioEnv and ViewerHandle.lookIncomplete. */
+const studioFallbackEnvs = new WeakSet<object>();
 /** Live viewers wanting to know the shared context died under them. */
 const contextLostSubscribers = new Set<() => void>();
 
@@ -1965,12 +1997,16 @@ const texReady = new Map<string, import("three").Texture>();
 async function loadTexture(url: string) {
   let cached = texCache.get(url);
   if (!cached) {
-    cached = loadThree().then(async ({ THREE }) => {
+    const load = loadThree().then(async ({ THREE }) => {
       const tex = await new THREE.TextureLoader().loadAsync(url);
       tex.colorSpace = THREE.SRGBColorSpace;
       texReady.set(url, tex);
       return tex;
     });
+    // A rejection is the caller's to handle — not a cached answer every later
+    // mount gets back without asking.
+    load.catch(() => texCache.get(url) === load && texCache.delete(url));
+    cached = load;
     texCache.set(url, cached);
   }
   return cached;
@@ -2035,8 +2071,29 @@ function loadCharmTexture(url: string) {
 
 async function loadBitmap(url: string, opts?: ImageBitmapOptions): Promise<ImageBitmap> {
   const res = await fetch(url);
+  // The server's answer, as such (it used to surface as a failed decode of an
+  // error page): see failedOnTheWay.
+  if (!res.ok) throw new FetchStatusError(res.status, url);
   return opts ? createImageBitmap(await res.blob(), opts) : createImageBitmap(await res.blob());
 }
+
+/** A response that was not ok, with its status. */
+class FetchStatusError extends Error {
+  constructor(
+    readonly status: number,
+    url: string,
+  ) {
+    super(`${status} ${url}`);
+  }
+}
+
+/**
+ * A failure that says nothing about the file: a request that died on the way
+ * (fetch's TypeError) or a server error. Not a 404 — the file is not there,
+ * which is an answer — and not a decode failure, which the next try would
+ * repeat.
+ */
+const failedOnTheWay = (e: unknown) => e instanceof TypeError || (e instanceof FetchStatusError && e.status >= 500);
 
 /**
  * Sticker art, cropped to the pixels that are actually inked.
@@ -2068,6 +2125,8 @@ async function loadBitmap(url: string, opts?: ImageBitmapOptions): Promise<Image
 // lookups reading the same document is how they end up disagreeing about which
 // sticker they resolved, and a decal needs them together anyway.
 interface StickerArtInfo {
+  /** The lookup itself failed (offline, a 5xx): not an answer, not kept. */
+  failed?: boolean;
   art: string | null;
   artKind: "sticker" | "patch" | null;
   sfx: StickerSfx | null;
@@ -2077,8 +2136,9 @@ const stickerArtCache = new Map<string, Promise<StickerArtInfo>>();
 function stickerArtInfo(image: string): Promise<StickerArtInfo> {
   let hit = stickerArtCache.get(image);
   if (!hit) {
-    hit = fetch(`${API_ORIGIN}/api/catalog/sticker-art?image=${encodeURIComponent(image)}`)
-      .then((r) => (r.ok ? r.json() : null))
+    const ask: Promise<StickerArtInfo> = fetch(`${API_ORIGIN}/api/catalog/sticker-art?image=${encodeURIComponent(image)}`)
+      // A 5xx is a failure (below); a 4xx reads as "no art", as before.
+      .then((r) => (r.ok ? r.json() : r.status >= 500 ? Promise.reject(new Error(`HTTP ${r.status}`)) : null))
       .then((d: { art?: string; artKind?: string; sfx?: StickerSfx; patchBacking?: string } | null): StickerArtInfo => {
         // WHICH param served the art. "sticker" is the licence for the ×12.75
         // alpha expansion — g_tSticker0's alpha is the coverage/wear dual
@@ -2099,11 +2159,27 @@ function stickerArtInfo(image: string): Promise<StickerArtInfo> {
           sfx: d?.sfx ?? null,
         };
       })
-      .catch((): StickerArtInfo => ({ art: null, artKind: null, sfx: null, patchBacking: null }));
-    stickerArtCache.set(image, hit);
+      .catch((): StickerArtInfo => {
+        // FAILED, NOT "NO ART": kept, it read as "this sticker has no art" for
+        // the session — the icon crop instead of the game's art on every
+        // weapon that wore it, and in every card baked meanwhile. Asked again
+        // next time; the caller marks what it built from it (stickerFailures).
+        if (stickerArtCache.get(image) === ask) stickerArtCache.delete(image);
+        return { failed: true, art: null, artKind: null, sfx: null, patchBacking: null };
+      });
+    hit = ask;
+    stickerArtCache.set(image, ask);
   }
   return hit;
 }
+
+/**
+ * Stickers whose last load fell short on a FAILED request — the art lookup,
+ * or the art itself — and drew from a fallback (the icon) or not at all.
+ * Nothing about them is kept (loadStickerTexture), and a card bake that wears
+ * one reports INCOMPLETE rather than storing it (ViewerHandle.lookIncomplete).
+ */
+const stickerFailures = new Set<string>();
 
 /**
  * A texture loaded EXACTLY as authored — no crop, no re-square.
@@ -2117,15 +2193,20 @@ const plainTexCache = new Map<string, Promise<import("three").Texture | null>>()
 function loadPlainTexture(url: string): Promise<import("three").Texture | null> {
   let hit = plainTexCache.get(url);
   if (!hit) {
-    hit = (async () => {
+    const load: Promise<import("three").Texture | null> = (async () => {
       const { THREE } = await loadThree();
       const t = await new THREE.TextureLoader().loadAsync(url);
       t.colorSpace = THREE.SRGBColorSpace;
       t.flipY = false;
       t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
       return t;
-    })().catch(() => null);
-    plainTexCache.set(url, hit);
+    })().catch(() => {
+      // Asked again next time, not "no texture" for the session.
+      if (plainTexCache.get(url) === load) plainTexCache.delete(url);
+      return null;
+    });
+    hit = load;
+    plainTexCache.set(url, load);
   }
   return hit;
 }
@@ -2202,7 +2283,9 @@ function loadStickerTexture(
 ): Promise<{ tex: import("three").Texture; aspect: number; realStickerArt: boolean } | null> {
   let cached = stickerTexCache.get(url);
   if (!cached) {
-    cached = (async (): Promise<import("three").Texture | null> => {
+    /** Built on a failed request (see stickerFailures): drawn, not kept. */
+    let shortOfIt = false;
+    const load = (async (): Promise<import("three").Texture | null> => {
       try {
         const { THREE } = await loadThree();
         // The game's own square texture when the mount has it; the icon, cropped
@@ -2210,6 +2293,7 @@ function loadStickerTexture(
         // paintTextureUrl, not a bare join: the textures live under /paints and
         // are versioned with the extraction, exactly like every other one.
         const info = await stickerArtInfo(url);
+        if (info.failed) shortOfIt = true;
         const art = info.art;
         // premultiplyAlpha "none" is load-bearing: the real sticker art's
         // coverage alphas live in bytes 0-20, and a premultiplied decode
@@ -2220,8 +2304,12 @@ function loadStickerTexture(
         let img: ImageBitmap;
         try {
           img = await loadBitmap(art ? paintTextureUrl(art) : url, bmpOpts);
-        } catch {
-          if (!art) throw new Error("no sticker art");
+        } catch (e) {
+          if (!art) throw e;
+          // The art is named and its request failed on the way: the icon now,
+          // the art asked for again next time. (Not there — a 404 mid-
+          // extraction — is an answer: the icon, kept, as before.)
+          if (failedOnTheWay(e)) shortOfIt = true;
           fromArt = false;
           img = await loadBitmap(url, bmpOpts);
         }
@@ -2328,10 +2416,22 @@ function loadStickerTexture(
         // own aspect, which the decal is sized by.
         tex.userData.stkAspect = w / h;
         return tex;
-      } catch {
+      } catch (e) {
+        if (failedOnTheWay(e)) shortOfIt = true;
         return null;
       }
-    })();
+    })().then((r) => {
+      // NOT KEPT WHEN A REQUEST FAILED ON THE WAY: an icon standing in for
+      // the art, cached here, was the sticker for the session, on every
+      // weapon and in every card baked meanwhile (the LRU already lets a null
+      // go). Marked, so a bake wearing it waits (lookIncomplete).
+      if (shortOfIt) {
+        stickerFailures.add(url);
+        if (stickerTexCache.get(url) === load) stickerTexCache.delete(url);
+      } else stickerFailures.delete(url);
+      return r;
+    });
+    cached = load;
     stickerTexCache.set(url, cached);
     void cached.then(() => stickerTexCache.trim());
   }
@@ -3600,6 +3700,11 @@ async function snapshotModelNow(
     // card made of it is stored for good: a Doppler that came back a plain
     // Butterfly Knife on every refresh. Fail the bake; the caller retries.
     if (handle.paintFailed()) return null;
+    // The same for what else it wears and what it is lit by: a sticker drawn
+    // from its icon (or not at all) because a request failed, or the studio
+    // rig lit by RoomEnvironment because the HDRI did not load, is stored
+    // for good once baked. INCOMPLETE: queued again, by when they load.
+    if (handle.lookIncomplete()) return INCOMPLETE;
     const raw = await handle.snapshot();
     if (!raw) return raw;
     const stats = { visible: 0, lit: 0 };
@@ -3875,6 +3980,11 @@ export interface ViewerHandle {
   /** True when a paint was asked for and is NOT on the model — it failed to load
    *  or composite, and the unpainted model is showing. Never bake that. */
   paintFailed: () => boolean;
+  /** True when something else the frame shows came from a FALLBACK after a
+   *  failed request — a sticker's art (stickerFailures), or the studio HDRI
+   *  (RoomEnvironment standing in) — so a card baked now would store the
+   *  stand-in for good. A bake reports INCOMPLETE and is tried again. */
+  lookIncomplete: () => boolean;
   /** Measured placement frame, for tools/shadertest. See the impl for why. */
   probePlacement: () => PlacementProbe;
   /** Where the name plate landed, measured against the weapon. See NameplateProbe. */
@@ -9050,7 +9160,8 @@ async function buildViewer(
       if (disposed) return { status: "aborted" };
       if (!loaded) return abort("texture failed to load");
       tex = loaded.tex;
-      stickerReady.set(st.image, tex);
+      // Not one built on a failed request (stickerFailures): asked for again.
+      if (!stickerFailures.has(st.image)) stickerReady.set(st.image, tex);
       const current = decals.get(st.slot);
       // Superseded by a newer build — NOT an abort: the newer one owns the slot
       // and restoring `prev` here would undo its bookkeeping.
@@ -19125,6 +19236,15 @@ async function buildViewer(
     },
     paintIncomplete: () => paintWasIncomplete,
     paintFailed: () => paintFailed,
+    lookIncomplete: () => {
+      if (scene.environment && studioFallbackEnvs.has(scene.environment)) return true;
+      const worn = [
+        ...(opts?.stickers ?? []).map((st) => st?.image),
+        opts?.decal?.image,
+        ...(opts?.decalGroup ?? []).map((it) => it.image),
+      ];
+      return worn.some((image) => !!image && stickerFailures.has(image));
+    },
     // Render one fresh frame and hand back a PNG of exactly what's on screen.
     async snapshot(opts?: { live?: boolean }) {
       if (disposed) return null;
