@@ -41,6 +41,7 @@
  *     three chunk. Structure and constants are otherwise the decompile's.
  */
 import type * as ThreeNS from "three";
+import { TextureLru } from "./textureBudget";
 
 type Three = typeof ThreeNS;
 
@@ -310,7 +311,16 @@ const WEAR_GLSL = /* glsl */ `
 }
 `;
 
-const textureCache = new Map<string, Promise<ThreeNS.Texture | null>>();
+/**
+ * The finish textures stickers read (masks, normal/roughness, flake sheets),
+ * least-recently-used first past a byte budget. It was a session-lifetime Map:
+ * every sticker ever shown left its effect textures on the GPU, which on the
+ * iPhone is memory the tab does not have. Evicting one a live decal still
+ * draws costs that decal one re-upload, never a wrong frame (see
+ * textureBudget.ts), and a failed load is no longer remembered.
+ */
+const COARSE = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
+const textureCache = new TextureLru((COARSE ? 32 : 128) * 1024 * 1024);
 
 /**
  * `point` is for the flake sheet and the same rule paintSfx documents applies:
@@ -341,6 +351,9 @@ function loadTex(
       })
       .catch(() => null);
     textureCache.set(key, cached);
+    // Past the budget, the least recently used go — counted once this one has
+    // landed, so it is weighed with the rest.
+    void cached.then(() => textureCache.trim());
   }
   return cached;
 }
