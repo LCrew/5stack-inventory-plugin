@@ -1586,6 +1586,8 @@ export const REVEAL_MS = 2200;
  * wipe always drew.
  */
 const WIPE_MS = 1100;
+/** A frame this late (ms) counts as a hitch the rise waits out (update). */
+const HITCH_MS = 50;
 /** How far off the sky counts as standing for the scene's rise (heightAt). */
 const SKY_WALL_M = 40;
 /** Metres the scene's front keeps under the wireframe's while that rises. */
@@ -1631,6 +1633,9 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
    *  last frame drawn had it. */
   let revealStart = 0;
   let lastRevealT = 1;
+  /** When the last update ran, while the rise or the wipe is going (see
+   *  A HITCH PAUSES THE RISE). 0: not counting. */
+  let lastTick = 0;
   const isPreview = (s: VanityStage | null): s is VanityPreview => !!s && "reveal" in s;
   /** The heights the rise runs through for this camera (seenHeights, on the
    *  stand-in's first frame here), or the stand-in's own guess until then. */
@@ -1862,6 +1867,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         const fromPreview = isPreview(v) && !!next && !isPreview(next) && v.map === next.map;
         wipeFrom = fromPreview ? (v as VanityPreview) : null;
         wipeStart = performance.now();
+        lastTick = 0;
         if (!wipeFrom) endWipe();
         // A new wireframe starts rising.
         if (isPreview(next)) {
@@ -1941,6 +1947,21 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       // While the wireframe rises, or the scene over it, every frame is a
       // new one.
       const now = performance.now();
+      // A HITCH PAUSES THE RISE rather than jumping it: a frame that came
+      // late (the page busy loading — a scene's textures going up, the item's
+      // programs linking) moves both clocks on by what it lost, so the fronts
+      // carry on from where they stood instead of leaping a stretch at once.
+      // Only a clock still running: a finished rise moved on would sink back.
+      const rising = (isPreview(v) || !!wipeFrom) && now - revealStart < REVEAL_MS;
+      if (rising || wipeFrom) {
+        const gap = lastTick ? now - lastTick : 0;
+        if (gap > HITCH_MS) {
+          const lost = gap - 1000 / 60;
+          if (rising) revealStart += lost;
+          if (wipeFrom) wipeStart += lost;
+        }
+        lastTick = now;
+      } else lastTick = 0;
       const revealT = isPreview(v) ? Math.min(1, (now - revealStart) / REVEAL_MS) : 1;
       let same = !dirty && blur === lastBlur && !wipeFrom && revealT === lastRevealT;
       for (let i = 0; i < 16 && same; i++) same = wm[i] === lastWorld[i] && pm[i] === lastProj[i];
