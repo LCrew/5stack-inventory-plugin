@@ -16742,8 +16742,13 @@ async function buildViewer(
    * the remount into first person (which disposes this one first) finds it
    * still there.
    */
+  // NOT ON A PHONE unless asked (`?fpvwarm=1`): it holds the arms, the
+  // sleeve and the gloves' finish (~65 MB at 2048) for as long as the item
+  // view is open, and a phone's tab is killed over memory (the case-opening
+  // crashes of 2026-12-09); there the switch still reuses the item view's
+  // weapon and loads only the sleeve.
   const fpvWarmSpec =
-    !fpvSpec && !opts?.still && kind === "weapon" && !isQuadModel(model) && debugText("fpvwarm") !== "0"
+    !fpvSpec && !opts?.still && kind === "weapon" && !isQuadModel(model) && debugText("fpvwarm") !== "0" && (!COARSE_POINTER || debugText("fpvwarm") === "1")
       ? opts?.fpvWarm ?? null
       : null;
   const fpvWarmHold = parseHold();
@@ -16763,6 +16768,15 @@ async function buildViewer(
     fpvWarmTimer = setTimeout(() => {
       const go = () => {
         if (disposed) return;
+        // NOT WHILE A 3D SCENE COMES IN: its uploads and links (~10 frames
+        // over 34 ms in WebKit, the worst ~230 ms) would land in the
+        // wireframe's rise or the scene's wipe. Asked again until the scene
+        // is up and has risen in.
+        if (vanityHeld && (!vanityNow || vanityBg?.animating)) {
+          fpvWarmTimer = setTimeout(go, 500);
+          return;
+        }
+        if (/[?&]sceneperf/.test(location.search)) console.info(`[perf] first person readied from ${performance.now().toFixed(0)}`);
         void warmFirstPerson(
           THREE,
           renderer,

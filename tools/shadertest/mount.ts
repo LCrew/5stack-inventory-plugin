@@ -118,6 +118,9 @@ async function shoot(va: number, plain: boolean) {
       // Edit mode: also the one way to hold a LIVE camera still (no idle spin).
       interactive: q.get("interactive") === "1",
       still,
+      // `?fpvready=1`: first person readied while the item view idles
+      // (ViewerOpts.fpvWarm), as the app's focus stage asks for it.
+      ...(q.get("fpvready") === "1" ? { fpvWarm: { arms: "ct_gloves", action: "idle" as const } } : {}),
       viewAngle: va || undefined,
       viewElevation: num("ve", 0) || undefined,
       stickers: plain
