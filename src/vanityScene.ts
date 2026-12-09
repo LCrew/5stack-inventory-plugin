@@ -46,7 +46,7 @@ import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFL
 import { getAssetOrigin, withAssetVersion } from "./api";
 import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
-import { programsReady, uploadAcrossFrames } from "./bitmapTexture";
+import { decodedSmall, halfIfOver, imageSize, programsReady, uploadAcrossFrames } from "./bitmapTexture";
 
 type Three = typeof ThreeNS;
 
@@ -338,6 +338,44 @@ const SCENE_TEX_MAX = (() => {
  * Per picture (two textures may share one); a bitmap that will not resize is
  * left as it was.
  */
+/**
+ * THE SCENE'S PICTURES DECODED AT THE SIZE A PHONE DRAWS THEM: GLTFLoader's
+ * own ImageBitmapLoader, but the picture's size read from its header first
+ * (bitmapTexture.ts imageSize) and, over `maxSide`, decoded at half size in the
+ * decode itself. Halving after the decode (shrinkSceneTextures, which now
+ * only sees what this could not size) is main-thread work in WebKit — ~48 ms
+ * a 2048², the frames of 100-250 ms an iPhone-sized viewer showed while the
+ * wireframe rose (Train, 2026-12-09) — where the decode at half size costs
+ * what the full one did, off the main thread.
+ */
+function smallBitmapLoader(THREE: Three, manager: ThreeNS.LoadingManager, maxSide: number): ThreeNS.ImageBitmapLoader {
+  const loader = new THREE.ImageBitmapLoader(manager);
+  loader.load = (url, onLoad, _onProgress, onError) => {
+    const at = manager.resolveURL((loader.path ?? "") + url);
+    manager.itemStart(at);
+    void (async () => {
+      const res = await fetch(at, { credentials: loader.crossOrigin === "anonymous" ? "same-origin" : "include", headers: loader.requestHeader });
+      const blob = await res.blob();
+      const size = imageSize(new Uint8Array(await blob.slice(0, 32).arrayBuffer()));
+      // As ImageBitmapLoader asks (GLTFLoader leaves its options as they come).
+      const bitmap = await createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none", ...halfIfOver(size, maxSide) });
+      if (size) decodedSmall.add(bitmap);
+      return bitmap;
+    })().then(
+      (bitmap) => {
+        onLoad?.(bitmap);
+        manager.itemEnd(at);
+      },
+      (e) => {
+        onError?.(e);
+        manager.itemError(at);
+        manager.itemEnd(at);
+      },
+    );
+  };
+  return loader;
+}
+
 async function shrinkSceneTextures(textures: Iterable<ThreeNS.Texture>): Promise<void> {
   if (typeof createImageBitmap === "undefined") return;
   const sources = new Set<ThreeNS.Texture["source"]>();
@@ -349,7 +387,8 @@ async function shrinkSceneTextures(textures: Iterable<ThreeNS.Texture>): Promise
   let slice = performance.now();
   for (const source of sources) {
     const img = source.data as (ImageBitmap & { close?: () => void }) | null;
-    if (!img || typeof img.close !== "function" || Math.max(img.width, img.height) <= SCENE_TEX_MAX) continue;
+    // Decoded at its size already (smallBitmapLoader, loadTextureOffThread's maxSide).
+    if (!img || typeof img.close !== "function" || decodedSmall.has(img) || Math.max(img.width, img.height) <= SCENE_TEX_MAX) continue;
     try {
       const small = await createImageBitmap(img, {
         resizeWidth: Math.max(1, img.width >> 1),
@@ -580,6 +619,8 @@ function stripGlb(buf: ArrayBuffer): ArrayBuffer | null {
   return out.buffer;
 }
 
+/** `?sceneperf`: each stage of a scene's load, timed, in the console. */
+const SCENE_PERF = typeof location !== "undefined" && new URLSearchParams(location.search).has("sceneperf");
 /** `?revealseen=0`: the rise runs through the stand-in's own guess, for comparing. */
 const REVEAL_SEEN = typeof location === "undefined" || new URLSearchParams(location.search).get("revealseen") !== "0";
 /** Points sampled from the stand-in's geometry for seenHeights: at most this many. */
@@ -944,10 +985,13 @@ async function loadVanity(
   pick?: VanityPick,
 ): Promise<VanityScene | null> {
   const base = `${getAssetOrigin()}/models/`;
+  const t0 = performance.now();
+  const mark = (what: string) => SCENE_PERF && console.info(`[perf] ${map} ${what} ${(performance.now() - t0).toFixed(0)} ms @${performance.now().toFixed(0)}`);
   const tag = await sceneCutTag(map, pick?.cut);
   const res = await fetch(withCutTag(withAssetVersion(`${base}scenes/${map}${pick?.cut ? `.${pick.cut}` : ""}.view.glb`), tag));
   if (!res.ok) throw new Error(`no viewer scene (HTTP ${res.status}) — run the vanity-scenes extraction step`);
   const buf = await res.arrayBuffer();
+  mark(`glb ${(buf.byteLength / 1048576).toFixed(1)} MB`);
   // The wireframe first: geometry only, so it is up while the textures load.
   let preview: (VanityPreview & { dispose: () => void }) | null = null;
   if (pick?.noPreview) holder.settlePreview(null);
@@ -967,12 +1011,16 @@ async function loadVanity(
   const manager = new THREE.LoadingManager();
   // And the cut's own tag (sceneCutTag): a re-cut may keep a texture's name.
   manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withCutTag(withAssetVersion(url), tag)));
+  // A phone's pictures decoded at the size it draws them (smallBitmapLoader).
+  if (SCENE_TEX_MAX > 0) manager.addHandler(/\.(webp|png)([?#]|$)/i, smallBitmapLoader(THREE, manager, SCENE_TEX_MAX));
   const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
+  mark("parsed (textures decoded)");
   const root = gltf.scene;
   const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
   const ents = (vanity?.entities ?? []) as Entity[];
   if (!((vanity?.overlayLift ?? 0) >= 2)) settleOverlays(root);
   const snapped = await snapFloatingOverlays(THREE, root);
+  mark("overlays");
   if (snapped) console.info(`[vanity] ${map}: ${snapped} overlay sheet(s) laid back on their surfaces`);
   // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
   // `?scenelight=0` shows the scene without it, for comparing.
@@ -1079,6 +1127,7 @@ async function loadVanity(
     anisotropy,
     tune: { baked: tune.baked, sun: tune.bakedSun, sunWhiten: tune.sunWhiten, lamp: tune.bakedLamp, sky: tune.bakedSky, wet: tune.wet, look: tune.look },
     renderer,
+    texMax: SCENE_TEX_MAX,
     // The other preview slots' item lights are not this spot's.
     keepLamp: (name) => !/light_item/.test(name) || name === ownLight,
     // CS2's fog: a falloff exponent and a ceiling (fogmaxopacity) on three's
@@ -1086,13 +1135,24 @@ async function loadVanity(
     fog: { max: fogMax, exp: fogExp },
   });
   for (const t of lighting.textures) textures.add(t);
+  mark("lighting");
   // ON THE GPU A FEW AT A TIME, before anything draws the scene: ~230 textures
   // uploaded (and mipmapped) inside the first frame that showed it was the
   // stall the user saw as the scene arrived. Spread over frames here, while
   // the wireframe stand-in is still animating, the first frame has nothing
   // left to upload.
   if (SCENE_TEX_MAX > 0) await shrinkSceneTextures(textures);
+  if (SCENE_PERF) {
+    const sizes: Record<string, number> = {};
+    for (const t of textures) {
+      const d = t?.source?.data as { width?: number; height?: number } | null;
+      if (d?.width) sizes[`${d.width}x${d.height}`] = (sizes[`${d.width}x${d.height}`] ?? 0) + 1;
+    }
+    console.info(`[perf] texture sizes ${JSON.stringify(Object.entries(sizes).sort())}`);
+  }
+  mark("shrunk");
   await uploadAcrossFrames(renderer, textures);
+  mark(`uploaded ${textures.size}`);
   if (lighting.sky) scene.add(lighting.sky);
   scene.add(root);
   scene.updateMatrixWorld(true);
@@ -1119,7 +1179,9 @@ async function loadVanity(
   scene.environment = standIn.texture;
   scene.environmentIntensity = tune.envSelf;
   const programmed = await compileForBackdrop(THREE, renderer, scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
+  mark("compiled");
   await programsReady(renderer, before);
+  mark("linked");
   // The objects that carry a program first (their pipelines), then the rest
   // (their vertex buffers, which also go up on a first draw: Cobblestone's
   // 406 meshes put the whole 24 MB cut on the GPU in the frame that showed it).
@@ -1129,6 +1191,7 @@ async function loadVanity(
     if ((o as ThreeNS.Mesh).isMesh && !drawn.has(o)) rest.push(o);
   });
   await warmDraws(THREE, renderer, scene, [...programmed, ...rest]);
+  mark("warm draws");
   const cubeRT = new THREE.WebGLCubeRenderTarget(PROBE_SIZE, { type: THREE.HalfFloatType });
   const cube = new THREE.CubeCamera(0.05, 400, cubeRT);
   cube.position.copy(marker);
@@ -1136,6 +1199,7 @@ async function loadVanity(
   // A face a frame (six renders of the cut in one frame were most of that
   // 120 ms), then the filtering in a frame of its own.
   await captureCubeAcrossFrames(THREE, renderer, scene, cube, sky);
+  mark("probe");
   await nextFrame();
   const env = keepRendererState(THREE, renderer, () => pmrem.fromCubemap(cubeRT.texture).texture);
   pmrem.dispose();
@@ -1171,6 +1235,7 @@ async function loadVanity(
     itemLight: itemLight(THREE, ents, marker, ownLight, tune, !!baked),
   };
   holder.value = value;
+  mark("ready");
   // The viewer swaps the stand-in out as this resolves; its geometry goes a
   // moment later, once no frame can still be drawing it.
   holder.settlePreview(null);
@@ -1981,13 +2046,21 @@ const OLD_OVERLAY_LIFT_M = 0.3977 - 0.004;
  * its surface, or one the casts disagree about (it overhangs an edge), is
  * left as it is.
  *
- * A FEW CASTS A FRAME (OVERLAY_SLICE_MS): a cast tests every triangle of the
- * meshes near it (no acceleration structure), and done at once they held one
- * frame 380 ms on Inferno — the wireframe stand-in froze mid-rise (Chromium
- * and WebKit, measured 2026-12-09; 1.4 s at a quarter of the CPU).
+ * CASTS AGAINST WHAT LIES ON THEIR OWN PATH ONLY, a little at a time. A cast
+ * used to test every triangle of every mesh whose bounds reached the sheet
+ * (no acceleration structure): nine casts a sheet, against Train's and
+ * Inferno's ground meshes, held single frames 380-500 ms while the wireframe
+ * stand-in rose (Chromium and WebKit, 2026-12-09). Now each cast's path — a
+ * metre from just in front of the sheet — has a box, and one pass over the
+ * meshes near any of them (in each mesh's own space: no per-vertex
+ * transform) hands each cast the few triangles that reach into its box. The
+ * casts then test only those — three's own triangle test, facing the way the
+ * mesh's material draws, as Raycaster would; the same sheets move by the
+ * same amounts (checked on Train, Inferno, Mirage and Italy). The pass yields
+ * every few thousand triangles once OVERLAY_SLICE_MS is spent.
  */
 const OVERLAY_GAP_M = 0.004;
-/** Milliseconds of overlay casts per frame before the rest waits for the next. */
+/** Milliseconds of overlay work per frame before the rest waits for the next. */
 const OVERLAY_SLICE_MS = 6;
 async function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): Promise<number> {
   root.updateMatrixWorld(true);
@@ -2002,48 +2075,139 @@ async function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): Promi
     if (m.isMesh) (isOverlay(m) ? overlays : solids).push(m);
   });
   if (!overlays.length) return 0;
-  const ray = new THREE.Raycaster();
-  const box = new THREE.Box3();
+  const ray = new THREE.Ray();
+  const union = new THREE.Box3();
   const other = new THREE.Box3();
-  const from = new THREE.Vector3();
-  const dir = new THREE.Vector3();
+  const localUnion = new THREE.Box3();
+  const inv = new THREE.Matrix4();
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const at = new THREE.Vector3();
   const normalMatrix = new THREE.Matrix3();
+  type Cast = { o: ThreeNS.Vector3; d: ThreeNS.Vector3; box: ThreeNS.Box3; local: ThreeNS.Box3; tri: number[]; face: number[] };
   let moved = 0;
   let slice = performance.now();
+  let busy = 0;
+  let scanned = 0;
+  let gathered = 0;
   const yieldIfDue = async () => {
     if (performance.now() - slice < OVERLAY_SLICE_MS) return;
+    busy += performance.now() - slice;
     await nextFrame();
     slice = performance.now();
   };
+  const faceOf = (m: ThreeNS.Material | undefined) => (!m ? -1 : m.side === THREE.DoubleSide ? 2 : m.side === THREE.BackSide ? 1 : 0);
   for (const mesh of overlays) {
     await yieldIfDue();
     const g = mesh.geometry;
     const p = g.getAttribute("position");
     const n = g.getAttribute("normal");
     if (!p || !n || g.userData.overlaySnapped) continue;
-    box.setFromObject(mesh).expandByScalar(1);
-    const near = solids.filter((s) => {
-      if (!s.geometry.boundingBox) s.geometry.computeBoundingBox();
-      return other.copy(s.geometry.boundingBox!).applyMatrix4(s.matrixWorld).intersectsBox(box);
-    });
-    if (!near.length) continue;
     normalMatrix.getNormalMatrix(mesh.matrixWorld);
     const samples = Math.min(9, p.count);
     const step = Math.max(1, Math.floor(p.count / samples));
+    // Every cast the sheet may need, in order (the first `samples` that hit
+    // count): from just in front of the sheet, back through it, a metre.
+    const casts: Cast[] = [];
+    union.makeEmpty();
+    for (let i = 0; i < p.count; i += step) {
+      const o = new THREE.Vector3().fromBufferAttribute(p, i).applyMatrix4(mesh.matrixWorld);
+      const d = new THREE.Vector3().fromBufferAttribute(n, i).applyMatrix3(normalMatrix).normalize();
+      o.addScaledVector(d, 0.02);
+      d.negate();
+      const box = new THREE.Box3().setFromPoints([o, a.copy(o).addScaledVector(d, 1)]).expandByScalar(1e-3);
+      union.union(box);
+      casts.push({ o, d, box, local: new THREE.Box3(), tri: [], face: [] });
+    }
+    for (const s of solids) {
+      if (!s.geometry.boundingBox) s.geometry.computeBoundingBox();
+      if (!other.copy(s.geometry.boundingBox!).applyMatrix4(s.matrixWorld).intersectsBox(union)) continue;
+      const sg = s.geometry;
+      const sp = sg.getAttribute("position");
+      if (!sp) continue;
+      const idx = sg.index;
+      inv.copy(s.matrixWorld).invert();
+      localUnion.copy(union).applyMatrix4(inv);
+      const mine = casts.filter((k) => k.local.copy(k.box).applyMatrix4(inv).intersectsBox(localUnion));
+      const { min, max } = localUnion;
+      const e = s.matrixWorld.elements;
+      const mats = s.material;
+      const drawEnd = Math.min(idx ? idx.count : sp.count, sg.drawRange.start + sg.drawRange.count);
+      const ranges =
+        Array.isArray(mats) && sg.groups.length
+          ? sg.groups.map((gr) => ({ start: Math.max(gr.start, sg.drawRange.start), end: Math.min(gr.start + gr.count, drawEnd), f: faceOf(mats[gr.materialIndex ?? 0]) }))
+          : [{ start: sg.drawRange.start, end: drawEnd, f: faceOf(Array.isArray(mats) ? mats[0] : mats) }];
+      for (const r of ranges) {
+        if (r.f < 0) continue;
+        let since = 0;
+        for (let i = r.start; i + 2 < r.end; i += 3) {
+          if (++since === 4096) {
+            since = 0;
+            await yieldIfDue();
+          }
+          scanned++;
+          const i0 = idx ? idx.getX(i) : i;
+          const i1 = idx ? idx.getX(i + 1) : i + 1;
+          const i2 = idx ? idx.getX(i + 2) : i + 2;
+          const x0 = sp.getX(i0);
+          const x1 = sp.getX(i1);
+          const x2 = sp.getX(i2);
+          const xl = Math.min(x0, x1, x2);
+          const xh = Math.max(x0, x1, x2);
+          if (xh < min.x || xl > max.x) continue;
+          const z0 = sp.getZ(i0);
+          const z1 = sp.getZ(i1);
+          const z2 = sp.getZ(i2);
+          const zl = Math.min(z0, z1, z2);
+          const zh = Math.max(z0, z1, z2);
+          if (zh < min.z || zl > max.z) continue;
+          const y0 = sp.getY(i0);
+          const y1 = sp.getY(i1);
+          const y2 = sp.getY(i2);
+          const yl = Math.min(y0, y1, y2);
+          const yh = Math.max(y0, y1, y2);
+          if (yh < min.y || yl > max.y) continue;
+          for (const k of mine) {
+            const lb = k.local;
+            if (xh < lb.min.x || xl > lb.max.x || yh < lb.min.y || yl > lb.max.y || zh < lb.min.z || zl > lb.max.z) continue;
+            gathered++;
+            k.face.push(r.f);
+            k.tri.push(
+              e[0] * x0 + e[4] * y0 + e[8] * z0 + e[12],
+              e[1] * x0 + e[5] * y0 + e[9] * z0 + e[13],
+              e[2] * x0 + e[6] * y0 + e[10] * z0 + e[14],
+              e[0] * x1 + e[4] * y1 + e[8] * z1 + e[12],
+              e[1] * x1 + e[5] * y1 + e[9] * z1 + e[13],
+              e[2] * x1 + e[6] * y1 + e[10] * z1 + e[14],
+              e[0] * x2 + e[4] * y2 + e[8] * z2 + e[12],
+              e[1] * x2 + e[5] * y2 + e[9] * z2 + e[13],
+              e[2] * x2 + e[6] * y2 + e[10] * z2 + e[14],
+            );
+          }
+        }
+      }
+    }
     const offs: number[] = [];
-    for (let i = 0; i < p.count && offs.length < samples; i += step) {
-      await yieldIfDue();
-      from.fromBufferAttribute(p, i).applyMatrix4(mesh.matrixWorld);
-      dir.fromBufferAttribute(n, i).applyMatrix3(normalMatrix).normalize();
-      // From just in front of the sheet, back through it.
-      from.addScaledVector(dir, 0.02);
-      ray.set(from, dir.negate());
-      ray.far = 1;
-      const hit = ray.intersectObjects(near, false)[0];
-      if (hit) offs.push(hit.distance - 0.02);
+    for (const k of casts) {
+      if (offs.length >= samples) break;
+      ray.set(k.o, k.d);
+      let best = Infinity;
+      for (let t = 0; t < k.face.length; t++) {
+        a.fromArray(k.tri, t * 9);
+        b.fromArray(k.tri, t * 9 + 3);
+        c.fromArray(k.tri, t * 9 + 6);
+        // As three's Mesh.raycast: a back-side material is hit from behind.
+        const f = k.face[t];
+        const hit = f === 1 ? ray.intersectTriangle(c, b, a, true, at) : ray.intersectTriangle(a, b, c, f === 0, at);
+        if (!hit) continue;
+        const d = k.o.distanceTo(at);
+        if (d <= 1 && d < best) best = d;
+      }
+      if (best < Infinity) offs.push(best - 0.02);
     }
     if (offs.length < Math.max(3, Math.ceil(samples * 0.6))) continue;
-    offs.sort((a, b) => a - b);
+    offs.sort((x, y) => x - y);
     const median = offs[offs.length >> 1];
     const agree = offs.filter((x) => Math.abs(x - median) < 0.05).length;
     if (median < 0.03 || median > 0.8 || agree < offs.length * 0.6) continue;
@@ -2061,6 +2225,8 @@ async function snapFloatingOverlays(THREE: Three, root: ThreeNS.Object3D): Promi
     g.userData.overlaySnapped = true;
     moved++;
   }
+  busy += performance.now() - slice;
+  if (SCENE_PERF) console.info(`[perf] overlay snap: ${overlays.length} sheets, ${solids.length} solids, ${scanned} triangles scanned, ${gathered} gathered, ${busy.toFixed(0)} ms of work`);
   return moved;
 }
 

@@ -15805,7 +15805,9 @@ async function buildViewer(
       .then(async (v) => {
         if (disposed || vanityHeld !== want || rigKey !== r.key) return;
         if (!v) return dropVanityPreview(r);
+        const primeAt = performance.now();
         await primeForScene(v);
+        if (/[?&]sceneperf/.test(location.search)) console.info(`[perf] ${v.map} item primed in ${(performance.now() - primeAt).toFixed(0)} ms`);
         if (disposed || vanityHeld !== want || rigKey !== r.key) return;
         // Up at once, whatever the wireframe's front has reached: the scene
         // rises in behind it (vanityScene.ts WIPE_MS) — the user's ask of

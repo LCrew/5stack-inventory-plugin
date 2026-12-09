@@ -196,6 +196,9 @@ export async function applySceneLighting(
     tune: { baked: number; sun: number; sunWhiten: number; lamp: number; sky: number; wet: number; look: ComputedLook };
     /** Draws the sun's shadow map (once). */
     renderer: ThreeNS.WebGLRenderer;
+    /** A phone's longest texture side: pictures over it are decoded at half
+     *  size (loadTextureOffThread's maxSide). 0 or absent: as cut. */
+    texMax?: number;
     /** Lamps left out by name (other preview slots' item lights). */
     keepLamp?: (name: string) => boolean;
     /** Fog, patched into the same program. */
@@ -211,7 +214,7 @@ export async function applySceneLighting(
     // is decoded inside its upload: 57-96 ms of main thread a 2048² lightmap
     // in WebKit, while the wireframe was up (2026-12-09). The manager's URL
     // (asset version, the cut's tag) all the same.
-    const tex = await loadTextureOffThread(THREE, opts.manager.resolveURL(opts.base + t.uri), { flipY: false });
+    const tex = await loadTextureOffThread(THREE, opts.manager.resolveURL(opts.base + t.uri), { flipY: false, maxSide: opts.texMax || undefined });
     // glTF's UV origin (top left), no mips (a lightmap's charts would bleed
     // into each other down the chain), straight numbers.
     tex.flipY = false;

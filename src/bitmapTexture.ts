@@ -46,6 +46,42 @@ const bitmapOptions = (flipY: boolean): ImageBitmapOptions => ({
   colorSpaceConversion: "none",
 });
 
+/**
+ * A picture's width and height from its first bytes (WebP, PNG), or null.
+ * Enough to ask the decoder for a smaller picture before decoding: see
+ * DECODED SMALL in loadTextureOffThread.
+ */
+export function imageSize(b: Uint8Array): { w: number; h: number } | null {
+  const tag = (o: number) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+  if (b.length >= 30 && tag(0) === "RIFF" && tag(8) === "WEBP") {
+    const kind = tag(12);
+    if (kind === "VP8 ") return { w: (b[26] | (b[27] << 8)) & 0x3fff, h: (b[28] | (b[29] << 8)) & 0x3fff };
+    if (kind === "VP8L" && b[20] === 0x2f) {
+      const bits = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+      return { w: (bits & 0x3fff) + 1, h: ((bits >>> 14) & 0x3fff) + 1 };
+    }
+    if (kind === "VP8X") return { w: 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), h: 1 + (b[27] | (b[28] << 8) | (b[29] << 16)) };
+    return null;
+  }
+  if (b.length >= 24 && b[0] === 0x89 && tag(12) === "IHDR") {
+    const be = (o: number) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+    return { w: be(16), h: be(20) };
+  }
+  return null;
+}
+
+/** Bitmaps decoded at the size they are to be drawn at (`maxSide`): nothing
+ *  halves them again (vanityScene.ts shrinkSceneTextures). */
+export const decodedSmall = new WeakSet<object>();
+
+/** createImageBitmap's resize for a picture of `size` whose longest side is
+ *  over `maxSide`: half of it, once (as the scene's phone textures were
+ *  halved after decoding). Nothing when it is not over. */
+export function halfIfOver(size: { w: number; h: number } | null, maxSide: number | undefined): ImageBitmapOptions {
+  if (!size || !maxSide || Math.max(size.w, size.h) <= maxSide) return {};
+  return { resizeWidth: Math.max(1, size.w >> 1), resizeHeight: Math.max(1, size.h >> 1), resizeQuality: "high" };
+}
+
 interface Exactness {
   opaque: boolean;
   alpha: boolean;
@@ -183,7 +219,12 @@ export function headerSaysOpaque(b: Uint8Array): boolean {
 export async function loadTextureOffThread(
   THREE: typeof import("three"),
   src: string,
-  opts: { flipY: boolean },
+  /** `maxSide`: DECODED SMALL — a picture whose longest side is over it is
+   *  decoded at half size, in the decode, off the main thread. Halving the
+   *  decoded bitmap after (createImageBitmap from a bitmap) is main-thread
+   *  work in WebKit: ~48 ms a 2048², sixteen of them without a frame between
+   *  (measured 2026-12-09); from the file it costs what the decode did. */
+  opts: { flipY: boolean; maxSide?: number },
 ): Promise<import("three").Texture> {
   const exact = await bitmapExactness();
   if (!exact.opaque) return new THREE.TextureLoader().loadAsync(src);
@@ -198,10 +239,14 @@ export async function loadTextureOffThread(
     if (e instanceof Error && /^\d{3} /.test(e.message)) throw e;
     return new THREE.TextureLoader().loadAsync(src);
   }
-  const usable = exact.alpha || headerSaysOpaque(new Uint8Array(await blob.slice(0, 4096).arrayBuffer()));
+  const head = new Uint8Array(await blob.slice(0, 4096).arrayBuffer());
+  const usable = exact.alpha || headerSaysOpaque(head);
   if (usable) {
     try {
-      const t = new THREE.Texture(await createImageBitmap(blob, bitmapOptions(opts.flipY)));
+      const size = opts.maxSide ? imageSize(head) : null;
+      const bitmap = await createImageBitmap(blob, { ...bitmapOptions(opts.flipY), ...halfIfOver(size, opts.maxSide) });
+      if (size) decodedSmall.add(bitmap);
+      const t = new THREE.Texture(bitmap);
       // Ignored for a bitmap by a conforming browser; false so that one which
       // does honour it cannot flip a second time.
       t.flipY = false;
