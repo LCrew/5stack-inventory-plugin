@@ -46,8 +46,8 @@ import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFL
 import { getAssetOrigin, withAssetVersion } from "./api";
 import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
-import { decodedSmall, halfIfOver, imageSize, programsReady, uploadAcrossFrames } from "./bitmapTexture";
-import { decodePictureOffThread, isPixels } from "./pixelDecode";
+import { decodedSmall, disposeForGood, halfIfOver, imageSize, programsReady, uploadAcrossFrames } from "./bitmapTexture";
+import { PictureLetGo, decodePictureOffThread, isPixels, type Pixels } from "./pixelDecode";
 
 type Three = typeof ThreeNS;
 
@@ -278,8 +278,28 @@ interface Entry {
   timer?: ReturnType<typeof setTimeout>;
   /** The context its GPU copy lives in (dropVanityCache). */
   renderer: ThreeNS.WebGLRenderer;
+  /** Let go of by its last holder while still loading (letGo): the load
+   *  stops at its next stage — unless it is acquired again first. */
+  aborted: boolean;
+  /** The load has stopped for it (loadVanity's checkpoint): too late to revive. */
+  stopped: boolean;
+  /** The load has answered, with the scene or with null. */
+  settled: boolean;
+  /** What the load has built so far, undone if it fails or is let go of
+   *  part-way; emptied once the scene is ready (`dispose` has it then). */
+  undo: (() => void)[];
+  /** Gives the loader's own hold on the wireframe stand-in back (set by
+   *  loadVanity): when the scene is ready, or the load fails. */
+  endPreview: () => void;
 }
 const cache = new Map<string, Entry>();
+
+/** A load let go of part-way (Entry.aborted): not a failure to report. */
+class LoadLetGo extends Error {
+  constructor() {
+    super("let go of while it loaded");
+  }
+}
 
 /** The scene for `map`, loading it on first ask. Pair every call with
  *  releaseVanity(vanityKey(map, pick)). Null when the map's viewer scene is
@@ -292,15 +312,43 @@ export function acquireVanity(
 ): Promise<VanityScene | null> {
   const key = vanityKey(map, pick);
   let e = cache.get(key);
+  // A load that has already stopped is on its way out of the cache: a new one.
+  if (e?.stopped) e = undefined;
   if (!e) {
     let settlePreview: (p: VanityPreview | null) => void = () => {};
     const preview = new Promise<VanityPreview | null>((r) => (settlePreview = r));
-    const holder: Entry = { promise: Promise.resolve(null), preview, settlePreview, refs: 0, value: null, dispose: () => {}, renderer };
+    const holder: Entry = {
+      promise: Promise.resolve(null),
+      preview,
+      settlePreview,
+      refs: 0,
+      value: null,
+      dispose: () => {},
+      renderer,
+      aborted: false,
+      stopped: false,
+      settled: false,
+      undo: [],
+      endPreview: () => {},
+    };
     holder.promise = loadVanity(bundle, renderer, map, holder, pick).then((v) => {
+      holder.settled = true;
       if (v) releaseDecodedImages(renderer, v.scene);
       return v;
     }).catch((err) => {
-      console.warn(`[vanity] ${key}: ${(err as Error).message} — keeping the photographed backdrop`);
+      holder.settled = true;
+      if (err instanceof LoadLetGo) {
+        if (SCENE_PERF) console.info(`[perf] ${key} let go of part-way: the rest of its load skipped`);
+      } else console.warn(`[vanity] ${key}: ${(err as Error).message} — keeping the photographed backdrop`);
+      // What it had built so far, given back.
+      for (const f of holder.undo.splice(0).reverse()) {
+        try {
+          f();
+        } catch {
+          /* gone already */
+        }
+      }
+      holder.endPreview();
       holder.settlePreview(null);
       if (cache.get(key) === holder) cache.delete(key);
       return null;
@@ -308,9 +356,31 @@ export function acquireVanity(
     cache.set(key, holder);
     e = holder;
   }
+  // LET GO OF MID-LOAD AND ASKED FOR AGAIN before it stopped (a switch away
+  // and straight back): the load carries on for its new holder, rather than
+  // a second copy starting beside it.
+  e.aborted = false;
   e.refs++;
   clearTimeout(e.timer);
   return e.promise;
+}
+
+/**
+ * A scene nobody holds goes. One still loading is not dropped as it stands:
+ * it is marked, and stops at its next stage (loadVanity's checkpoints), giving
+ * back what it had built — it used to run its whole load (the downloads, ~280
+ * decodes, 100-250 MB of uploads, the reflection capture) only to be disposed
+ * as it landed, and an acquire meanwhile started a second copy beside it.
+ * Until it stops it stays in the cache, where an acquire revives it.
+ */
+function letGo(key: string, e: Entry) {
+  clearTimeout(e.timer);
+  if (!e.value && !e.settled) {
+    e.aborted = true;
+    return;
+  }
+  if (cache.get(key) === e) cache.delete(key);
+  void e.promise.then(() => e.dispose());
 }
 
 /** A phone (coarse pointer): see shrinkSceneTextures. */
@@ -349,8 +419,12 @@ const SCENE_TEX_MAX = (() => {
  * wireframe rose (Train, 2026-12-09) — where the decode at half size costs
  * what the full one did, off the main thread.
  */
-function smallBitmapLoader(THREE: Three, manager: ThreeNS.LoadingManager, maxSide: number): ThreeNS.ImageBitmapLoader {
+function smallBitmapLoader(THREE: Three, manager: ThreeNS.LoadingManager, maxSide: number, stop: () => boolean): ThreeNS.ImageBitmapLoader {
   const loader = new THREE.ImageBitmapLoader(manager);
+  /** A picture's stand-in once its scene is let go of (Entry.aborted): one
+   *  black texel, so the parse finishes at once and quietly — a rejection
+   *  apiece would be ~280 of GLTFLoader's errors — and is then given back. */
+  const skipped = (): Pixels => ({ width: 1, height: 1, data: new Uint8Array(4) });
   loader.load = (url, onLoad, _onProgress, onError) => {
     const at = manager.resolveURL((loader.path ?? "") + url);
     manager.itemStart(at);
@@ -361,7 +435,13 @@ function smallBitmapLoader(THREE: Three, manager: ThreeNS.LoadingManager, maxSid
       // a bitmap took 30-75 ms of main thread in WebKit. GLTFLoader wraps
       // whichever comes in a Texture; loadVanity marks the pixels' as data
       // textures before they are uploaded.
-      const off = await decodePictureOffThread(at, { maxSide: maxSide || undefined, init }).catch(() => null);
+      let letGoNow = false;
+      const off = await decodePictureOffThread(at, { maxSide: maxSide || undefined, init, stop }).catch((e) => {
+        letGoNow = e instanceof PictureLetGo;
+        return null;
+      });
+      // (One already decoded is kept: the parse's cleanup gives it back.)
+      if (letGoNow || (!off && stop())) return skipped() as unknown as ImageBitmap;
       if (off) {
         if ("bitmap" in off) {
           if (off.sized) decodedSmall.add(off.bitmap);
@@ -482,6 +562,30 @@ function releaseDecodedImages(renderer: ThreeNS.WebGLRenderer, root: ThreeNS.Obj
   if (freed) console.info(`[vanity] ${Math.round(freed / 1048576)} MB of decoded textures let go (on the GPU already)`);
 }
 
+/** A texture whose picture came as pixels (pixelDecode.ts), marked as the data
+ *  texture three must upload it as — before anything uploads it. */
+export function markPixels(v: unknown) {
+  const t = v as ThreeNS.Texture | null;
+  if (!t?.isTexture || !isPixels(t.source?.data) || (t as { isDataTexture?: boolean }).isDataTexture) return;
+  (t as { isDataTexture?: boolean }).isDataTexture = true;
+  t.needsUpdate = true;
+}
+
+/** A parse given back before it was ever shown (a load let go of, or failed,
+ *  part-way): its geometry, its materials, and their pictures, closed. */
+function disposeTree(root: ThreeNS.Object3D) {
+  root.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    if (!m.isMesh) return;
+    m.geometry?.dispose();
+    for (const mat of Array.isArray(m.material) ? m.material : [m.material]) {
+      if (!mat) continue;
+      for (const v of Object.values(mat)) if ((v as ThreeNS.Texture | null)?.isTexture) disposeForGood(v as ThreeNS.Texture);
+      mat.dispose();
+    }
+  });
+}
+
 /**
  * The wireframe stand-in for a scene acquireVanity is loading (same `map` and
  * `pick`): null when that scene is already up, or is not being loaded.
@@ -509,9 +613,8 @@ export function releaseVanity(map: string, linger = 0) {
   clearTimeout(e.timer);
   const drop = () => {
     if (e.refs > 0 || cache.get(map) !== e) return;
-    cache.delete(map);
-    // A load still in flight is disposed when it lands.
-    void e.promise.then(() => e.dispose());
+    // A load still in flight stops at its next stage (letGo).
+    letGo(map, e);
   };
   if (linger > 0) e.timer = setTimeout(drop, linger);
   else drop();
@@ -527,9 +630,7 @@ export function releaseVanity(map: string, linger = 0) {
 export function evictIdleVanity(keep?: ThreeNS.WebGLRenderer) {
   for (const [key, e] of cache) {
     if (e.refs > 0 || (keep && e.renderer === keep)) continue;
-    clearTimeout(e.timer);
-    cache.delete(key);
-    void e.promise.then(() => e.dispose());
+    letGo(key, e);
   }
 }
 
@@ -540,6 +641,9 @@ export function dropVanityCache(renderer?: ThreeNS.WebGLRenderer) {
   for (const [key, e] of cache) {
     if (renderer && e.renderer !== renderer) continue;
     clearTimeout(e.timer);
+    // A load in flight stops at its next stage; nothing revives it (it is
+    // out of the cache, and its context is gone).
+    if (!e.value && !e.settled) e.aborted = true;
     void e.promise.then(() => e.dispose());
     cache.delete(key);
   }
@@ -748,7 +852,7 @@ async function buildPreview(
   base: string,
   map: string,
   pick?: VanityPick,
-): Promise<(VanityPreview & { dispose: () => void }) | null> {
+): Promise<VanityPreview | null> {
   const stripped = stripGlb(buf);
   if (!stripped) return null;
   const gltf = await new GLTFLoader().parseAsync(stripped, base);
@@ -803,6 +907,8 @@ async function buildPreview(
   const to = Math.min(box.max.y, spot.marker.y + 9);
   // ~5-11 ms (Mirage 65k points, Inferno 80k; WebKit, phone emulation).
   const points = REVEAL_SEEN ? samplePoints(root) : undefined;
+  // The loader's own hold to start with (see VanityPreview.hold).
+  let holds = 1;
   return {
     map,
     scene,
@@ -811,7 +917,13 @@ async function buildPreview(
     dof: { farCrisp: 1e5, farBlurry: 2e5 },
     sky: new THREE.Color(0x05070a),
     reveal: { front, from, to, points },
-    dispose() {
+    hold() {
+      if (holds <= 0) return false;
+      holds++;
+      return true;
+    },
+    release() {
+      if (holds <= 0 || --holds > 0) return;
       root.traverse((o) => {
         const m = o as ThreeNS.Mesh;
         if (m.isMesh) m.geometry.dispose();
@@ -1002,22 +1114,42 @@ async function loadVanity(
   const base = `${getAssetOrigin()}/models/`;
   const t0 = performance.now();
   const mark = (what: string) => SCENE_PERF && console.info(`[perf] ${map} ${what} ${(performance.now() - t0).toFixed(0)} ms @${performance.now().toFixed(0)}`);
+  /** Between stages: a scene let go of meanwhile (letGo) stops here, and
+   *  acquireVanity's catch undoes what it had built (holder.undo). */
+  const stopped = () => holder.aborted;
+  const checkpoint = () => {
+    if (!holder.aborted) return;
+    holder.stopped = true;
+    throw new LoadLetGo();
+  };
   const tag = await sceneCutTag(map, pick?.cut);
+  checkpoint();
   const res = await fetch(withCutTag(withAssetVersion(`${base}scenes/${map}${pick?.cut ? `.${pick.cut}` : ""}.view.glb`), tag));
   if (!res.ok) throw new Error(`no viewer scene (HTTP ${res.status}) — run the vanity-scenes extraction step`);
   const buf = await res.arrayBuffer();
   mark(`glb ${(buf.byteLength / 1048576).toFixed(1)} MB`);
+  checkpoint();
   // The wireframe first: geometry only, so it is up while the textures load.
-  let preview: (VanityPreview & { dispose: () => void }) | null = null;
+  // The loader holds it (VanityPreview.hold) until the scene is ready or the
+  // load fails (holder.endPreview, from acquireVanity's catch).
+  let preview: VanityPreview | null = null;
+  let previewEnded = false;
+  holder.endPreview = () => {
+    previewEnded = true;
+    preview?.release();
+    preview = null;
+  };
   if (pick?.noPreview) holder.settlePreview(null);
   else void buildPreview(THREE, GLTFLoader, buf, base, map, pick)
     .then((p) => {
-      preview = p;
-      // The scene proper already up: nobody will show this one.
-      if (holder.value || !p) {
-        p?.dispose();
+      // The scene proper already up, or the load over: nobody will show it.
+      if (p && (holder.value || previewEnded)) {
+        p.release();
         holder.settlePreview(null);
-      } else holder.settlePreview(p);
+        return;
+      }
+      preview = p;
+      holder.settlePreview(p);
     })
     .catch(() => holder.settlePreview(null));
   const bytes = buf.byteLength;
@@ -1028,15 +1160,32 @@ async function loadVanity(
   manager.setURLModifier((url) => (/^(data|blob):/.test(url) || /[?&]v=/.test(url) ? url : withCutTag(withAssetVersion(url), tag)));
   // The pictures decoded off the main thread, an opaque one as pixels, and a
   // phone's at the size it draws them (smallBitmapLoader).
-  manager.addHandler(/\.(webp|png)([?#]|$)/i, smallBitmapLoader(THREE, manager, SCENE_TEX_MAX));
+  manager.addHandler(/\.(webp|png)([?#]|$)/i, smallBitmapLoader(THREE, manager, SCENE_TEX_MAX, stopped));
   const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
   mark("parsed (textures decoded)");
   const root = gltf.scene;
+  // Given back if the load stops from here on: its geometry, materials and
+  // decoded pictures (and, once lit, the variants that replaced them).
+  holder.undo.push(() => disposeTree(root));
+  // PICTURES THAT CAME AS PIXELS (pixelDecode.ts) ARE DATA TEXTURES from the
+  // start: three uploads a data texture's array with texSubImage2D, mipmaps
+  // and all, and anything else as an image element — a TypeError for a plain
+  // object. They used to be marked only after the scene's lighting, whose
+  // sun shadow map uploads the cut-outs' leaf textures first: those failed,
+  // and the leaves cast no shadow. (The lighting's own layer textures are
+  // marked as they arrive: vanityLight.ts layerTexture.)
+  root.traverse((o) => {
+    const m = o as ThreeNS.Mesh;
+    if (!m.isMesh) return;
+    for (const mat of Array.isArray(m.material) ? m.material : [m.material]) for (const v of Object.values(mat)) markPixels(v);
+  });
+  checkpoint();
   const vanity = root.userData?.vanity as { entities?: Entity[]; light?: SceneLight; overlayLift?: number } | undefined;
   const ents = (vanity?.entities ?? []) as Entity[];
   if (!((vanity?.overlayLift ?? 0) >= 2)) settleOverlays(root);
   const snapped = await snapFloatingOverlays(THREE, root);
   mark("overlays");
+  checkpoint();
   if (snapped) console.info(`[vanity] ${map}: ${snapped} overlay sheet(s) laid back on their surfaces`);
   // CS2's own baked lighting, when the cut carries it (scripts/scene-light.mjs).
   // `?scenelight=0` shows the scene without it, for comparing.
@@ -1151,7 +1300,12 @@ async function loadVanity(
     fog: { max: fogMax, exp: fogExp },
   });
   for (const t of lighting.textures) textures.add(t);
+  holder.undo.push(() => {
+    lighting.dispose();
+    for (const t of textures) disposeForGood(t);
+  });
   mark("lighting");
+  checkpoint();
   // ON THE GPU A FEW AT A TIME, before anything draws the scene: ~230 textures
   // uploaded (and mipmapped) inside the first frame that showed it was the
   // stall the user saw as the scene arrived. Spread over frames here, while
@@ -1167,18 +1321,17 @@ async function loadVanity(
     console.info(`[perf] texture sizes ${JSON.stringify(Object.entries(sizes).sort())}`);
   }
   mark("shrunk");
-  // Pictures that came as pixels (pixelDecode.ts) go up as data textures:
-  // three uploads a data texture's array with texSubImage2D, mipmaps and all.
+  checkpoint();
+  // Every picture that came as pixels is a data texture by now (marked as
+  // parsed, and as the lighting's layers arrived); any other is caught here.
   let asPixels = 0;
   for (const t of textures) {
-    if (t && isPixels(t.source?.data) && !(t as { isDataTexture?: boolean }).isDataTexture) {
-      (t as { isDataTexture?: boolean }).isDataTexture = true;
-      t.needsUpdate = true;
-      asPixels++;
-    }
+    markPixels(t);
+    if (t && isPixels(t.source?.data)) asPixels++;
   }
   await uploadAcrossFrames(renderer, textures);
   mark(`uploaded ${textures.size} (${asPixels} as pixels)`);
+  checkpoint();
   if (lighting.sky) scene.add(lighting.sky);
   scene.add(root);
   scene.updateMatrixWorld(true);
@@ -1202,12 +1355,17 @@ async function loadVanity(
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileCubemapShader();
   const standIn = cubeUvStandIn(THREE, renderer);
+  holder.undo.push(() => {
+    pmrem.dispose();
+    standIn.dispose();
+  });
   scene.environment = standIn.texture;
   scene.environmentIntensity = tune.envSelf;
   const programmed = await compileForBackdrop(THREE, renderer, scene, new THREE.PerspectiveCamera(fov, 1, 0.05, 400));
   mark("compiled");
   await programsReady(renderer, before);
   mark("linked");
+  checkpoint();
   // The objects that carry a program first (their pipelines), then the rest
   // (their vertex buffers, which also go up on a first draw: Cobblestone's
   // 406 meshes put the whole 24 MB cut on the GPU in the frame that showed it).
@@ -1218,7 +1376,9 @@ async function loadVanity(
   });
   await warmDraws(THREE, renderer, scene, [...programmed, ...rest]);
   mark("warm draws");
+  checkpoint();
   const cubeRT = new THREE.WebGLCubeRenderTarget(PROBE_SIZE, { type: THREE.HalfFloatType });
+  holder.undo.push(() => cubeRT.dispose());
   const cube = new THREE.CubeCamera(0.05, 400, cubeRT);
   cube.position.copy(marker);
   cube.position.y += pick?.probeLift ?? 0;
@@ -1227,7 +1387,9 @@ async function loadVanity(
   await captureCubeAcrossFrames(THREE, renderer, scene, cube, sky);
   mark("probe");
   await nextFrame();
-  const env = keepRendererState(THREE, renderer, () => pmrem.fromCubemap(cubeRT.texture).texture);
+  // The last stage: from here to the answer is all synchronous.
+  checkpoint();
+  const env =keepRendererState(THREE, renderer, () => pmrem.fromCubemap(cubeRT.texture).texture);
   pmrem.dispose();
   cubeRT.dispose();
   scene.environment = env;
@@ -1260,12 +1422,15 @@ async function loadVanity(
     baked: baked ? lighting.counts : null,
     itemLight: itemLight(THREE, ents, marker, ownLight, tune, !!baked),
   };
+  // Undone no more: the scene's dispose (below) has it all from here.
+  holder.undo.length = 0;
   holder.value = value;
   mark("ready");
-  // The viewer swaps the stand-in out as this resolves; its geometry goes a
-  // moment later, once no frame can still be drawing it.
+  // The viewer swaps the stand-in out as this resolves. The loader's hold on
+  // it goes now; it stays for as long as a backdrop still draws it — under
+  // the scene's priming, and through the wipe (VanityPreview.hold).
   holder.settlePreview(null);
-  setTimeout(() => (preview as (VanityPreview & { dispose: () => void }) | null)?.dispose(), 3000);
+  holder.endPreview();
   holder.dispose = () => {
     env.dispose();
     lighting.dispose();
@@ -1537,6 +1702,18 @@ export type VanityStage = Pick<VanityScene, "map" | "scene" | "marker" | "toCame
  */
 export type VanityPreview = VanityStage & {
   reveal: { front: ThreeNS.IUniform<number>; from: number; to: number; points?: Float32Array };
+  /**
+   * HELD WHILE ANYTHING MAY DRAW IT: its loader until the scene is ready (or
+   * fails), and each backdrop that shows it — through the wipe that rises
+   * the scene in over it, too. The last release gives its geometry back.
+   * It used to go on a fixed 3 s timer once the scene was ready, while it
+   * was still being drawn under the scene's priming and wipe (a hitch
+   * delays the wipe further): drawn again after that, its buffers went back
+   * up mid-wipe — a hitch — and were never let go of. And never at all when
+   * the load failed after it was up. `hold` answers false once it has gone.
+   */
+  hold(): boolean;
+  release(): void;
 };
 
 export interface VanityBackdrop {
@@ -1665,6 +1842,17 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
    *  A HITCH PAUSES THE RISE). 0: not counting. */
   let lastTick = 0;
   const isPreview = (s: VanityStage | null): s is VanityPreview => !!s && "reveal" in s;
+  /** The stand-ins this backdrop holds (VanityPreview.hold): the one up, and
+   *  the one a scene is rising over. */
+  const held = new Set<VanityPreview>();
+  /** Gives back every stand-in this backdrop no longer draws. */
+  const releaseUnused = () => {
+    for (const p of held) {
+      if (p === v || p === wipeFrom) continue;
+      held.delete(p);
+      p.release();
+    }
+  };
   /** The heights the rise runs through for this camera (seenHeights, on the
    *  stand-in's first frame here), or the stand-in's own guess until then. */
   let range: { from: number; to: number } | null = null;
@@ -1946,6 +2134,8 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     rtSky?.dispose();
     rtSkyRaw?.dispose();
     rtSky = rtSkyRaw = null;
+    // The wireframe the scene rose over is drawn no more.
+    releaseUnused();
   };
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), quadMat);
   mesh.frustumCulled = false;
@@ -1981,6 +2171,13 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       return renders;
     },
     setScene(next, viewDir) {
+      // A stand-in is held for as long as this backdrop may draw it. One
+      // already let go of (its scene came up in the moment it took to get
+      // here) is not drawn: its geometry would go back up, and stay.
+      if (isPreview(next) && !held.has(next)) {
+        if (next.hold()) held.add(next);
+        else next = null;
+      }
       if (next !== v) {
         // From a wireframe stand-in to the scene it stood in for: rise in.
         // (The same stage again — a preset re-applied — leaves a rise be.)
@@ -1997,6 +2194,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         }
       }
       v = next;
+      releaseUnused();
       dirty = true;
       mesh.visible = !!next;
       if (!next) return;
@@ -2174,6 +2372,8 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       mesh.geometry.dispose();
       mesh.removeFromParent();
       v = null;
+      wipeFrom = null;
+      releaseUnused();
     },
   };
 }

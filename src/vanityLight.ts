@@ -52,6 +52,7 @@
 import type * as ThreeNS from "three";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
+import { isPixels } from "./pixelDecode";
 
 /** Meshes drawn into the sun's shadow map per frame (see applySceneLighting). */
 const SHADOW_SLICE = 64;
@@ -300,6 +301,9 @@ export async function applySceneLighting(
         // one of Cobblestone's 300 files, 2026-12-09) is a layer left off,
         // not the whole scene: this used to throw and drop the scene.
         if (!t) return;
+        // Pixels from the decode worker go up as a data texture (see
+        // vanityScene.ts markPixels) — marked before anything uploads it.
+        if (isPixels(t.source?.data)) (t as { isDataTexture?: boolean }).isDataTexture = true;
         t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         t.anisotropy = opts.anisotropy;
         t.needsUpdate = true;
