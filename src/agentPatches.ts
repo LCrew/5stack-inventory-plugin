@@ -362,6 +362,10 @@ export function applyAgentPatches(
         minFilter: THREE.LinearMipmapLinearFilter,
         magFilter: THREE.LinearFilter,
         generateMipmaps: true,
+        // One fullscreen pass with depth test off: a depth buffer the size of
+        // the agent's albedo (often 2048 or 4096 square) would be pure waste,
+        // and it lived as long as the patch did.
+        depthBuffer: false,
       });
       // Match the source's addressing, or a patch near a seam samples the wrong
       // edge — the render target's own default is ClampToEdge.
