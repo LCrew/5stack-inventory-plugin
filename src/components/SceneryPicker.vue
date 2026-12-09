@@ -20,9 +20,9 @@
 // For a 3D scene the footer offers "Adjust camera" (SceneCamPad, drawn by the
 // stage): turn, tilt and move the scene's camera, then read off the numbers.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { Box, ChevronDown, Droplets, Image as ImageIcon, Move3d, Snowflake } from "lucide-vue-next";
+import { Box, Check, ChevronDown, Droplets, Image as ImageIcon, Move3d, RotateCcw, Snowflake } from "lucide-vue-next";
 import { choiceValue, choicesVersion, setChoice } from "../devFlags";
-import { SCENERIES, VIEWER_ENVIRONMENTS, presetWeather, type ViewerEnvironment } from "../viewerEnvironments";
+import { DEFAULT_ENVIRONMENT, SCENERIES, VIEWER_ENVIRONMENTS, presetWeather, viewerEnvironment, type ViewerEnvironment } from "../viewerEnvironments";
 import { isScenePattern, resolveSceneMap, sceneIndex } from "../sceneIndex";
 import { loadIndexedScenes } from "../indexedScenes";
 import { sceneryCard } from "../sceneryCards";
@@ -69,6 +69,19 @@ const currentEnv = computed(() => {
 });
 const currentWeather = computed(() => presetWeather(currentEnv.value));
 /**
+ * WHAT IS ON SCREEN WHEN IT IS NOT IN THE DECK. The deck holds the 3D scenes
+ * only; a picture or CS2's own lighting is picked in Settings. With one of
+ * those up, the deck showed no selection at all, and nothing said where the
+ * current look had come from (usability audit, 2026-12-10).
+ */
+const currentIs3d = computed(() => currentEnv.value.scenery === "3d" || !!currentEnv.value.vanity);
+const currentNote = computed(() => {
+  const e = currentEnv.value;
+  return `${e.label}${e.scenery === "picture" ? " (picture)" : ""}`;
+});
+/** The way back from a 3D scene to the default look, without a trip to Settings. */
+const defaultEnv = viewerEnvironment(DEFAULT_ENVIRONMENT);
+/**
  * The 3D scenes this mount has exported (models/scenes/index.json): a card for
  * a scene the server does not have would open onto nothing. Asked when the
  * panel first opens; until the answer, only the current pick shows.
@@ -112,21 +125,47 @@ const acc = ref("");
 /** Three cards across where there is room; two on a narrow screen. */
 const PANEL_W = 572;
 const GAP = 6;
+/** Below this the pane has no room for a deck beside the item's name, and
+ *  the deck goes back to spanning the screen (a phone). */
+const MIN_IN_PANE = 300;
 
+/** The card the button sits in: the first ancestor that clips. */
+function clippingBox(el: HTMLElement): DOMRect | null {
+  for (let a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+    const o = getComputedStyle(a).overflowX;
+    if (o !== "visible") return a.getBoundingClientRect();
+  }
+  return null;
+}
+
+/**
+ * WHERE THE DECK GOES: inside the pane, right of the item's name.
+ *
+ * It hung from the button's right edge and opened 572px leftward, which on
+ * the Mac's Focus view ran out of the 3D pane, over the item's name and onto
+ * the slot rail (usability audit, shot mac-40-scenery-open). It now starts at
+ * the left edge of the header's controls (the name is to their left) and runs
+ * no further right than the pane does, as wide as that allows up to three
+ * cards across. A pane too narrow for that (a phone) gets the old placement:
+ * the width of the screen, where a deck over the name costs nothing because
+ * the deck is all there is to look at.
+ */
 function place() {
   const el = root.value;
   if (!el) return;
   const r = el.getBoundingClientRect();
   const vw = window.innerWidth;
+  const pane = clippingBox(el);
+  const controls = el.parentElement?.getBoundingClientRect();
+  const left = Math.max(8, (pane?.left ?? 0) + 8, controls?.left ?? r.left);
+  const right = Math.min(vw - 8, (pane?.right ?? vw) - 8);
+  const max = Math.max(220, window.innerHeight - r.bottom - GAP - 16);
+  if (right - left >= MIN_IN_PANE) {
+    box.value = { left, top: r.bottom + GAP, width: Math.min(PANEL_W, right - left), max };
+    return;
+  }
   const width = Math.min(PANEL_W, vw - 16);
-  box.value = {
-    // Hangs from the button's RIGHT edge: it lives in the viewer's top-right
-    // corner, so opening leftward keeps it over the pane.
-    left: Math.max(8, Math.min(r.right - width, vw - width - 8)),
-    top: r.bottom + GAP,
-    width,
-    max: Math.max(220, window.innerHeight - r.bottom - GAP - 16),
-  };
+  box.value = { left: Math.max(8, Math.min(r.right - width, vw - width - 8)), top: r.bottom + GAP, width, max };
 }
 
 function onDocPointerDown(e: PointerEvent) {
@@ -167,6 +206,9 @@ function pick(e: ViewerEnvironment) {
 function adjust() {
   sceneCamAdjusting.value = true;
   open.value = false;
+}
+function backToDefault() {
+  pick(defaultEnv);
 }
 
 const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
@@ -211,13 +253,17 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
             <span class="text-f11 font-semibold uppercase tracking-cs2 text-foreground">Scenery</span>
             <span class="truncate text-f11 text-muted-foreground">Where the item is shown</span>
           </div>
+          <!-- Not a 3D scene on screen: say what is, and where it is picked. -->
+          <div v-if="!currentIs3d" class="flex items-center gap-2 border-b border-border bg-secondary/30 px-4 py-2 text-f11 text-muted-foreground">
+            <span class="min-w-0 truncate">Now: <span class="text-foreground">{{ currentNote }}</span> — change in Settings</span>
+          </div>
           <div class="overflow-y-auto p-3">
             <template v-for="(g, gi) in groups" :key="g.key">
             <div class="flex items-baseline justify-between gap-3 px-0.5 pb-1.5" :class="gi ? 'pt-3' : ''">
               <span class="text-f11 font-semibold uppercase tracking-cs2 text-muted-foreground">{{ g.title }}</span>
               <span class="truncate text-f11 text-muted-foreground">{{ g.note }}</span>
             </div>
-            <div class="grid gap-2.5" :style="{ gridTemplateColumns: `repeat(${box.width < 420 ? 2 : 3}, minmax(0, 1fr))` }">
+            <div class="grid gap-2.5" :style="{ gridTemplateColumns: `repeat(${box.width < 500 ? 2 : 3}, minmax(0, 1fr))` }">
               <button
                 v-for="e in g.cards"
                 :key="e.key"
@@ -238,6 +284,16 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
                   class="pointer-events-none absolute inset-0 transition-opacity group-hover:opacity-80"
                   style="background: linear-gradient(180deg, rgba(0,0,0,0) 45%, rgba(0,0,0,0.78) 100%)"
                 ></span>
+                <!-- The current scene, marked: the amber ring alone was easy to
+                     miss on a bright card. -->
+                <span
+                  v-if="e.key === current"
+                  class="absolute left-1.5 top-1.5 grid h-5 w-5 place-items-center rounded-full"
+                  :style="{ background: `${AMBER} / 0.95)`, boxShadow: '0 1px 4px rgba(0,0,0,0.6)' }"
+                  aria-hidden="true"
+                >
+                  <Check class="h-3.5 w-3.5" style="color: #111" />
+                </span>
                 <!-- What the scenery does: top-right, one chip per effect. -->
                 <span v-if="effectsOf(e).length" class="absolute right-1.5 top-1.5 flex gap-1">
                   <span
@@ -260,14 +316,22 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
             </template>
           </div>
           <!-- A 3D scene's camera: line it up, then hand over the numbers. -->
-          <div v-if="currentEnv.vanity" class="flex items-center justify-between gap-3 border-t border-border px-4 py-2.5">
-            <span class="truncate text-f11 text-muted-foreground">Scene camera for {{ currentEnv.label }}</span>
+          <div v-if="currentEnv.vanity" class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-border px-4 py-2.5">
+            <span class="min-w-0 flex-1 basis-40 truncate text-f11 text-muted-foreground">Scene camera for {{ currentEnv.label }}</span>
             <button
-              class="flex h-7 flex-none items-center gap-1.5 rounded-md bg-muted px-2.5 text-f11 uppercase tracking-cs2 text-foreground transition-all hover:brightness-125 active:scale-95"
+              class="flex h-8 flex-none items-center gap-1.5 rounded-md bg-muted px-2.5 text-f11 uppercase tracking-cs2 text-foreground transition-all hover:brightness-125 active:scale-95"
               @click="adjust"
             >
               <Move3d class="h-3.5 w-3.5" />
               Adjust camera
+            </button>
+            <!-- Out of 3D, back to the look the app opens with. -->
+            <button
+              class="flex h-8 flex-none items-center gap-1.5 rounded-md border border-border px-2.5 text-f11 uppercase tracking-cs2 text-muted-foreground transition-colors hover:text-foreground active:scale-95"
+              @click="backToDefault"
+            >
+              <RotateCcw class="h-3.5 w-3.5" />
+              Back to the default ({{ defaultEnv.label }})
             </button>
           </div>
         </div>
