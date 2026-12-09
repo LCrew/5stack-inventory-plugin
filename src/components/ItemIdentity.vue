@@ -16,6 +16,7 @@
 // thing people want at a glance.
 import ItemPrice from "./ItemPrice.vue";
 import { isCompact } from "../responsive";
+import { gestureFadeStyle, stageGesture } from "../stageGesture";
 
 defineProps<{
   /** "RIFLES · SLOT 2" — the line above the name. Absent in the modal, which is
@@ -31,6 +32,16 @@ defineProps<{
    */
   price?: InstanceType<typeof ItemPrice>["$props"] | null;
 }>();
+
+/**
+ * THE VALUE ON ITS OWN DARK CHIP. The name and the finish are big enough to
+ * carry their own shadow over a picture; the value block is not — 9px
+ * "est. value" and a sales line, and over a sunlit wall in a 3D scene they
+ * read as nothing (usability audit, 2026-12-10). A chip under the block alone,
+ * not a scrim across the header (ItemScreen says why not). It fades while the
+ * model is being handled (stageGesture), like the details panel's boxes.
+ */
+const PRICE_CHIP = { background: "rgba(9, 9, 11, 0.8)", boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.06)" };
 </script>
 
 <template>
@@ -51,7 +62,9 @@ defineProps<{
       <!-- The price rides with the name as another fact about the item. Same
            block on every screen — what differs is how much any of them knows,
            not how it is drawn. -->
-      <ItemPrice v-if="price" v-bind="price" />
+      <span v-if="price && price.total != null" class="-my-0.5 rounded-md px-2 py-1" :style="[PRICE_CHIP, gestureFadeStyle(stageGesture)]">
+        <ItemPrice v-bind="price" />
+      </span>
       <slot />
     </div>
   </div>

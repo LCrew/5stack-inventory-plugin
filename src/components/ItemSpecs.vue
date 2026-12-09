@@ -22,6 +22,7 @@ import type { AttachSource } from "../api";
 import { PET_STAGE_NAMES, PET_TRAIT_NAMES, petPresetKey } from "../pets";
 import { petSeedTable, petStyleOptions, type PetStyleOption } from "../petMaterial";
 import { petPoseWeights, type PetSeedTable } from "../petPattern";
+import { gestureFadeStyle, stageGesture } from "../stageGesture";
 
 const props = withDefaults(
   defineProps<{
@@ -108,22 +109,36 @@ const petTraits = computed<TraitRow[]>(() => {
 /**
  * The box each reading sits in. The surface is what separates one reading from
  * the next — it stays, over a map environment as much as on a card.
+ *
+ * SOLID AND DARK, not `bg-secondary/40`. A 40% grey box let the scene through,
+ * and over a sunlit Italy wall PATTERN and WEAR were grey text on a light grey
+ * blur (usability audit, 2026-12-10, mac-34-focus-3d-hover). The box is the
+ * app's own background at 88% now, with a hairline edge so two boxes do not
+ * run together over a dark scene. On a card it reads as it did: a darker well.
+ *
+ * It FADES WHILE THE MODEL IS HANDLED (stageGesture): a zoomed weapon slides
+ * under the column, and the reading is not what anyone looks at mid-drag.
  */
-const box = "animate-sheet-in rounded-md bg-secondary/40 p-2.5";
+const box = "animate-sheet-in rounded-md p-2.5";
+const BOX_BG = {
+  background: "hsl(var(--background) / 0.88)",
+  boxShadow: "inset 0 0 0 1px hsl(var(--border) / 0.7)",
+};
 const label = "w-16 flex-none text-f10 uppercase tracking-cs1 text-muted-foreground";
+const fade = computed(() => gestureFadeStyle(stageGesture.value));
 </script>
 
 <template>
   <template v-if="inst">
     <!-- Name tag leads, same as the form. -->
-    <div v-if="inst.nametag" :class="[box, 'flex items-center gap-2']" :style="still ? {} : { '--i': 0 }">
+    <div v-if="inst.nametag" :class="[box, 'flex items-center gap-2']" :style="[BOX_BG, fade, still ? {} : { '--i': 0 }]">
       <span :class="label">{{ tr('inventory.specs.nametag', 'Name tag') }}</span>
       <span class="min-w-0 flex-1 truncate text-f13 italic">“{{ inst.nametag }}”</span>
     </div>
 
     <!-- A pet's look and stage, where a gun has its stickers: what this one
          chicken is, as opposed to every chicken of its breed. -->
-    <div v-if="pet?.style || pet?.stage" :class="[box, 'flex flex-col gap-1.5']" :style="still ? {} : { '--i': 1 }">
+    <div v-if="pet?.style || pet?.stage" :class="[box, 'flex flex-col gap-1.5']" :style="[BOX_BG, fade, still ? {} : { '--i': 1 }]">
       <div v-if="pet.style" class="flex items-center gap-2">
         <span :class="label">{{ tr('inventory.specs.style', 'Style') }}</span>
         <span class="text-f13">{{ pet.style }}</span>
@@ -134,7 +149,7 @@ const label = "w-16 flex-none text-f10 uppercase tracking-cs1 text-muted-foregro
       </div>
     </div>
 
-    <div v-if="attachments.length" :class="box" :style="still ? {} : { '--i': 1 }">
+    <div v-if="attachments.length" :class="box" :style="[BOX_BG, fade, still ? {} : { '--i': 1 }]">
       <div class="mb-1.5 text-f10 uppercase tracking-cs1 text-muted-foreground">{{ tr('inventory.specs.applied', 'Applied') }}</div>
       <div class="flex flex-col gap-1.5">
         <span v-for="(a, k) in attachments" :key="k" class="flex items-center gap-2" :title="a.name ?? undefined">
@@ -168,7 +183,7 @@ const label = "w-16 flex-none text-f10 uppercase tracking-cs1 text-muted-foregro
          picked with are computed by one piece of code.
          A weapon's pattern is not a colour — it moves artwork — so it stays a
          number. -->
-    <div v-if="inst.seed != null" :class="[box, 'flex items-center gap-2']" :style="still ? {} : { '--i': 2 }">
+    <div v-if="inst.seed != null" :class="[box, 'flex items-center gap-2']" :style="[BOX_BG, fade, still ? {} : { '--i': 2 }]">
       <PatternRail
         v-if="seedIsCharm"
         readonly
@@ -198,7 +213,7 @@ const label = "w-16 flex-none text-f10 uppercase tracking-cs1 text-muted-foregro
          a sticker "Factory New" over an empty track (WearBar drops the ramp
          itself, the tier caption was left saying it anyway). The scratch gets its
          own box below, with a number instead of a tier. -->
-    <div v-if="inst.wear != null && hasWear(inst.item)" :class="box" :style="still ? {} : { '--i': 3 }">
+    <div v-if="inst.wear != null && hasWear(inst.item)" :class="box" :style="[BOX_BG, fade, still ? {} : { '--i': 3 }]">
       <div class="flex items-baseline gap-2">
         <span :class="label">{{ tr('inventory.specs.wear', 'Wear') }}</span>
         <span class="text-f10 uppercase tracking-cs1 text-muted-foreground">{{ wearTier(inst.wear) }}</span>
@@ -208,7 +223,7 @@ const label = "w-16 flex-none text-f10 uppercase tracking-cs1 text-muted-foregro
     <div
       v-if="inst.wear != null && hasScratch(inst.item)"
       :class="[box, 'flex items-baseline gap-2']"
-      :style="still ? {} : { '--i': 3 }"
+      :style="[BOX_BG, fade, still ? {} : { '--i': 3 }]"
     >
       <span :class="label">{{ tr('inventory.specs.wear', 'Wear') }}</span>
       <span class="font-mono text-f13">{{ inst.wear.toFixed(2) }}</span>
@@ -218,14 +233,14 @@ const label = "w-16 flex-none text-f10 uppercase tracking-cs1 text-muted-foregro
     <div
       v-if="inst.souvenir"
       :class="[box, 'flex items-center']"
-      :style="still ? {} : { '--i': 4 }"
+      :style="[BOX_BG, fade, still ? {} : { '--i': 4 }]"
     >
       <span class="text-f10 uppercase tracking-cs1 text-[hsl(var(--tac-souvenir))]">{{ tr('inventory.badges.souvenir', 'Souvenir') }}</span>
     </div>
     <div
       v-if="inst.stattrak"
       :class="[box, 'flex flex-col']"
-      :style="still ? {} : { '--i': 4 }"
+      :style="[BOX_BG, fade, still ? {} : { '--i': 4 }]"
     >
       <div class="flex items-center justify-between">
         <span class="text-f10 uppercase tracking-cs1 text-[hsl(var(--tac-stattrak))]">StatTrak™</span>
