@@ -1880,6 +1880,51 @@ function mountTimer(): MountTimer {
   };
 }
 
+/**
+ * A weapon body's STICKER MASK, once per file for the session.
+ *
+ * Every mount used to load its own copy through a TextureLoader and never
+ * free it, so each reopen of a stickered gun fetched, decoded and uploaded
+ * the mask again and kept the old one: one more full-size texture on the GPU
+ * per open, for the life of the page. The mask is a fact about the body, the
+ * same for every viewer of it, so it is shared like the sticker art and never
+ * disposed by a viewer.
+ *
+ * Decoded to an ImageBitmap — off the main thread — as data: no colour
+ * management, no premultiply, exactly the bytes a TextureLoader upload of a
+ * NoColorSpace texture gets. Unflipped, which is what flipY = false asked of
+ * the image (UV1 comes straight out of the GLB). A failed load is not kept, so
+ * the next mount tries again.
+ */
+const stickerMaskCache = new Map<string, Promise<import("three").Texture | null>>();
+function loadStickerMask(url: string): Promise<import("three").Texture | null> {
+  let cached = stickerMaskCache.get(url);
+  if (!cached) {
+    cached = (async () => {
+      try {
+        const { THREE } = await loadThree();
+        const img = await loadBitmap(url, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+        const t = new THREE.Texture(img);
+        t.flipY = false;
+        t.colorSpace = THREE.NoColorSpace;
+        // REPEAT, like every texture the game reads in UV0. The legacy bodies
+        // tile their unwrap well past the unit square — the legacy AK-47
+        // spans u -0.12..2.01 and v -4.0..3.41 on 2,014 of its 12,935
+        // vertices — and a clamped mask read those islands off its border, so
+        // a sticker crossing one was cut along the seam (the Redline AK).
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        t.needsUpdate = true;
+        return t;
+      } catch {
+        stickerMaskCache.delete(url);
+        return null;
+      }
+    })();
+    stickerMaskCache.set(url, cached);
+  }
+  return cached;
+}
+
 // Shared texture cache (sticker/charm images are tiny and reused across
 // viewer mounts — never disposed with a viewer).
 /**
@@ -7846,30 +7891,16 @@ async function buildViewer(
     undefined,
   );
   /**
-   * The weapon's sticker mask for the body on screen, loaded once per mount on
-   * the first decal that wants it. Null when the mount has none (before v34),
-   * which draws stickers whole, as before. Flipped like every glTF texture: the
-   * UV1 the decal samples it at comes straight out of the GLB.
+   * The weapon's sticker mask for the body on screen, asked for on the first
+   * decal that wants it — shared across mounts, see loadStickerMask. Null when
+   * the mount has none (before v34), which draws stickers whole, as before.
    */
   let stickerMaskTex: Promise<import("three").Texture | null> | null = null;
   const stickerMask = () =>
     (stickerMaskTex ??= (() => {
       const file = opts?.stickerMasks?.[bodyVariant as "body_hd" | "body_legacy"];
       if (!file) return Promise.resolve(null);
-      return new THREE.TextureLoader()
-        .loadAsync(withAssetVersion(`${getAssetOrigin()}/models/${encodeURIComponent(file)}`))
-        .then((t) => {
-          t.flipY = false;
-          t.colorSpace = THREE.NoColorSpace;
-          // REPEAT, like every texture the game reads in UV0. The legacy bodies
-          // tile their unwrap well past the unit square — the legacy AK-47
-          // spans u -0.12..2.01 and v -4.0..3.41 on 2,014 of its 12,935
-          // vertices — and a clamped mask read those islands off its border, so
-          // a sticker crossing one was cut along the seam (the Redline AK).
-          t.wrapS = t.wrapT = THREE.RepeatWrapping;
-          return t;
-        })
-        .catch(() => null);
+      return loadStickerMask(withAssetVersion(`${getAssetOrigin()}/models/${encodeURIComponent(file)}`));
     })());
   const slotMarkup = (slot: number): { mk: StickerSlot | undefined; shared: boolean } => {
     const exact = anchors.find((sm) => sm.index === slot);
