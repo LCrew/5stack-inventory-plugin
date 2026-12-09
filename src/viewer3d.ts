@@ -15356,6 +15356,9 @@ async function buildViewer(
    */
   /** What is playing right now — the gates below read it. */
   let fpvNow: ClipAction = "idle";
+  /** When an action was last seen playing — the render loop runs the arms'
+   *  clock past it even with Motion off, see there. */
+  let fpvActedAt = -1e9;
   /** The actions this weapon has clips for, once the index answers — which of
    *  its inspects a repeated press can step to (requestFpvAction). */
   let fpvHave: Set<ClipAction> | null = null;
@@ -17974,9 +17977,19 @@ async function buildViewer(
       // AFTER the mixer, never before: it overwrites every bone it keys, so a
       // constraint applied first is simply thrown away on the same frame.
       twist?.apply();
-      if (arms) arms.update(motionOn ? dt : 0);
-      // The weapon's own parts, on the same clock and the same Motion gate.
-      if (weaponMixer) weaponMixer.update(motionOn ? dt : 0);
+      // An ACTION plays through whatever Motion says. Motion is the ambient
+      // animation, the kind nobody asked for; a Reload, a Draw or a shot is a
+      // press, and with the clock held at zero it never reached its end — the
+      // `finished` that hands control back never fired, fpvNow stayed on
+      // "reload", every later press was refused and the app's button stayed
+      // lit. The clock keeps running a moment past the end as well, for the
+      // crossfade back to rest (FADE, 0.12s) to land rather than freeze
+      // halfway. With Motion off and nothing pressed it is still held.
+      if (fpvNow !== "idle") fpvActedAt = performance.now();
+      const fpvDt = motionOn || performance.now() - fpvActedAt < 400 ? dt : 0;
+      if (arms) arms.update(fpvDt);
+      // The weapon's own parts, on the same clock and the same gate.
+      if (weaponMixer) weaponMixer.update(fpvDt);
       // The weapon follows the clip's own `wpn` track. AFTER the mixer, because
       // that is what moved the node this reads.
       syncFpvSeat();
