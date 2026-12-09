@@ -314,6 +314,17 @@ export function acquireVanity(
 
 /** A phone (coarse pointer): see shrinkSceneTextures. */
 const SHRINK_SCENE_TEXTURES = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
+/** The longest side over which a scene texture is halved before upload: 512
+ *  on a phone; `?scenetexmax=N` to try another (0: as cut). */
+const SCENE_TEX_MAX = (() => {
+  try {
+    const q = new URLSearchParams(location.search).get("scenetexmax");
+    if (q !== null && Number.isFinite(Number(q))) return Math.max(0, Number(q));
+  } catch {
+    /* no location: the default */
+  }
+  return SHRINK_SCENE_TEXTURES ? 512 : 0;
+})();
 
 /**
  * HALF-SIZE SCENE TEXTURES ON A PHONE, before they are uploaded: every one
@@ -334,7 +345,7 @@ async function shrinkSceneTextures(textures: Iterable<ThreeNS.Texture>): Promise
   await Promise.all(
     [...sources].map(async (source) => {
       const img = source.data as (ImageBitmap & { close?: () => void }) | null;
-      if (!img || typeof img.close !== "function" || Math.max(img.width, img.height) <= 512) return;
+      if (!img || typeof img.close !== "function" || Math.max(img.width, img.height) <= SCENE_TEX_MAX) return;
       try {
         const small = await createImageBitmap(img, {
           resizeWidth: Math.max(1, img.width >> 1),
@@ -962,7 +973,7 @@ async function loadVanity(
   // stall the user saw as the scene arrived. Spread over frames here, while
   // the wireframe stand-in is still animating, the first frame has nothing
   // left to upload.
-  if (SHRINK_SCENE_TEXTURES) await shrinkSceneTextures(textures);
+  if (SCENE_TEX_MAX > 0) await shrinkSceneTextures(textures);
   await uploadAcrossFrames(renderer, textures);
   if (lighting.sky) scene.add(lighting.sky);
   scene.add(root);

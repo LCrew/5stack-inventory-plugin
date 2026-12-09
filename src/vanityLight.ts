@@ -51,7 +51,7 @@
  */
 import type * as ThreeNS from "three";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { programsReady, uploadAcrossFrames } from "./bitmapTexture";
+import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
 
 type Three = typeof ThreeNS;
 
@@ -200,11 +200,15 @@ export async function applySceneLighting(
   },
 ): Promise<SceneLighting> {
   const { gltf, root, light, tune } = opts;
-  const loader = new THREE.TextureLoader(opts.manager);
   const textures: ThreeNS.Texture[] = [];
   const data = async (t: LightTexture | undefined, srgb = false) => {
     if (!t) return null;
-    const tex = await loader.loadAsync(opts.base + t.uri);
+    // DECODED OFF THE MAIN THREAD (an exact ImageBitmap where the browser
+    // decodes this kind exactly, the <img> otherwise). A TextureLoader <img>
+    // is decoded inside its upload: 57-96 ms of main thread a 2048² lightmap
+    // in WebKit, while the wireframe was up (2026-12-09). The manager's URL
+    // (asset version, the cut's tag) all the same.
+    const tex = await loadTextureOffThread(THREE, opts.manager.resolveURL(opts.base + t.uri), { flipY: false });
     // glTF's UV origin (top left), no mips (a lightmap's charts would bleed
     // into each other down the chain), straight numbers.
     tex.flipY = false;
