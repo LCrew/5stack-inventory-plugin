@@ -1843,8 +1843,15 @@ function loadTex(
       // prefetchedUrl: held bytes when src/prefetch.ts warmed this file. The
       // cache key above stays the real URL either way.
       // ...and decoded off the main thread where that gives the same pixels
-      // (bitmapTexture.ts); TextureLoader where it does not.
-      .then((raw) => raw ?? prefetchedUrl(url).then((src) => loadTextureOffThread(THREE, src, { flipY: false })))
+      // (bitmapTexture.ts); TextureLoader where it does not. A WebP comes
+      // back as PLAIN PIXELS from pixelDecode's workers where they can read
+      // it exactly — an opaque one anywhere, one with alpha (a pattern sheet,
+      // a grunge map) in WebKit — and goes up as a data texture in a
+      // millisecond or two. In WebKit it was a frame apiece as the item view
+      // opened: a 2048² bitmap 17-36 ms of main thread inside its upload, an
+      // <img> 57-96 (2026-12-10). Nothing but the composite's passes reads
+      // these, so nothing needs them drawable.
+      .then((raw) => raw ?? prefetchedUrl(url).then((src) => loadTextureOffThread(THREE, src, { flipY: false, pixels: true })))
       .then((t) => {
         t.colorSpace = opts.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         if (opts.addr) {

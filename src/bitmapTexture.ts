@@ -30,6 +30,7 @@
 // uploaded texture compared between the two paths: in Chromium all 61 equal;
 // in WebKit the 39 with no texel under alpha 255 equal and the other 22 not —
 // which is the split the probe reports, and the header check errs inside it.
+import { decodePictureOffThread, exactAlphaOffThread, type Decoded } from "./pixelDecode";
 
 /** 1x2 RGB PNG (no alpha channel), base64. Top texel (255,128,0), bottom (10,200,100). */
 const OPAQUE_PNG =
@@ -224,7 +225,15 @@ export async function loadTextureOffThread(
    *  decoded bitmap after (createImageBitmap from a bitmap) is main-thread
    *  work in WebKit: ~48 ms a 2048², sixteen of them without a frame between
    *  (measured 2026-12-09); from the file it costs what the decode did. */
-  opts: { flipY: boolean; maxSide?: number },
+  opts: {
+    flipY: boolean;
+    maxSide?: number;
+    /** A WebP may come back as PLAIN PIXELS (a DataTexture) — see
+     *  pixelTexture. Only for a caller whose texture is sampled and nothing
+     *  else: a canvas cannot draw it. Decoded ahead of a 3D scene's pictures
+     *  (pixelDecode's `urgent`): what asks for it is what the view waits on. */
+    pixels?: boolean;
+  },
 ): Promise<import("three").Texture> {
   const exact = await bitmapExactness();
   if (!exact.opaque) return new THREE.TextureLoader().loadAsync(src);
@@ -240,6 +249,17 @@ export async function loadTextureOffThread(
     return new THREE.TextureLoader().loadAsync(src);
   }
   const head = new Uint8Array(await blob.slice(0, 4096).arrayBuffer());
+  if (opts.pixels && !opts.flipY && !opts.maxSide && isWebp(head)) {
+    // With alpha, only where the bitmap below cannot carry it exactly
+    // (WebKit), so it was an <img> decoded again inside its upload — 57-96 ms
+    // of main thread a 2048² pattern sheet or grunge map — and only where the
+    // workers can (pixelDecode.ts exactAlphaOffThread).
+    const opaque = headerSaysOpaque(head);
+    if (opaque || (!exact.alpha && String.fromCharCode(head[12], head[13], head[14], head[15]) === "VP8L" && (await exactAlphaOffThread()))) {
+      const t = await pixelTexture(THREE, blob, !opaque);
+      if (t) return t;
+    }
+  }
   const usable = exact.alpha || headerSaysOpaque(head);
   if (usable) {
     try {
@@ -265,6 +285,60 @@ export async function loadTextureOffThread(
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+/** A WebP by its RIFF header: the format pixelDecode's workers read the
+ *  alpha flag of, and so hand back as pixels when it is clear. */
+const isWebp = (b: Uint8Array) =>
+  b.length >= 16 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
+
+/**
+ * A WEBP AS PLAIN PIXELS: decoded in pixelDecode's workers and handed back as
+ * RGBA bytes, which go up as a data texture. Or null — no worker that can be
+ * trusted with it, a decode that failed there, or a bitmap back (one with
+ * alpha the workers cannot read exactly) — and the caller decodes as it did
+ * before.
+ *
+ * WHY. The bitmap this replaces is decoded off the main thread, but in WebKit
+ * its UPLOAD is not: a 2048² ImageBitmap was 17-36 ms of main thread inside
+ * texSubImage2D, one frame each, and an <img> (a picture with alpha) 57-96,
+ * the decode inside it; the same bytes as a typed array go up in one or two
+ * (measured 2026-12-10, a paint composite's inputs as the item view opened;
+ * pixelDecode.ts has a scene's numbers). In Chromium the two cost the same.
+ *
+ * THE SAME TEXELS. Rows top first, which is what a bitmap made with flipY
+ * false uploads (hence only for `flipY` false), no colour conversion, and the
+ * workers are trusted only once they have returned known files byte for byte
+ * (pixelDecode's self-tests: an opaque one, and one with colour under alpha 0
+ * and 128 for `exactAlpha`). Not premultiplied, as three uploads it. Sampled
+ * as TextureLoader leaves an <img> texture — linear, trilinear mips, RGBA8 or
+ * SRGB8_ALPHA8 by the colour space the caller sets — which a DataTexture's own
+ * defaults (nearest, no mips) are not.
+ */
+async function pixelTexture(THREE: typeof import("three"), blob: Blob, exactAlpha: boolean): Promise<import("three").Texture | null> {
+  // The bytes are here already: the worker reads them back from a blob: URL
+  // (a copy in memory) instead of asking the network a second time.
+  const url = URL.createObjectURL(blob);
+  let got: Decoded | null;
+  try {
+    got = await decodePictureOffThread(url, { exactAlpha, urgent: true }).catch(() => null);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  if (!got) return null;
+  if (!("pixels" in got)) {
+    got.bitmap.close();
+    return null;
+  }
+  const { width, height, data } = got.pixels;
+  const t = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.unpackAlignment = 4;
+  t.flipY = false;
+  t.needsUpdate = true;
+  return t;
 }
 
 /**

@@ -12,7 +12,9 @@
  * for an OPAQUE picture draws it onto an OffscreenCanvas and returns its
  * pixels. A picture with alpha comes back as the ImageBitmap it always was: a
  * 2D canvas keeps premultiplied colour, which would round the colour of
- * see-through texels and lose it where alpha is 0 (a leaf's filtered edge).
+ * see-through texels and lose it where alpha is 0 (a leaf's filtered edge) —
+ * unless the caller asks for `exactAlpha` and this engine passes its test
+ * (exactAlphaOffThread: WebKit, for a paint composite's inputs).
  *
  * Built from this file's function text, as rawPng.ts builds its PNG worker
  * (this plugin runs in its host page from another origin, where a worker
@@ -61,7 +63,7 @@ function pictureInfo(b: Uint8Array): { w: number; h: number; alpha: boolean | nu
 /** The worker's whole body. Self-contained but for pictureInfo, prepended as
  *  text. */
 function workerMain() {
-  type Ask = { id: number; url?: string; bytes?: ArrayBuffer; init?: RequestInit; maxSide?: number };
+  type Ask = { id: number; url?: string; bytes?: ArrayBuffer; init?: RequestInit; maxSide?: number; exactAlpha?: boolean };
   const info = (globalThis as unknown as { pictureInfo: typeof pictureInfo }).pictureInfo;
   // ONE CANVAS for every opaque picture this worker reads back, sized to each
   // in turn (the draw and the read are one synchronous stretch, so the two
@@ -69,8 +71,26 @@ function workerMain() {
   // picture was a 2048² backing store apiece, waiting on the collector.
   let cv: OffscreenCanvas | null = null;
   let cx: OffscreenCanvasRenderingContext2D | null = null;
+  /** A decoded picture's RGBA as the canvas holds it, the bitmap closed. */
+  const readBack = (bitmap: ImageBitmap): Uint8ClampedArray | null => {
+    const w = bitmap.width;
+    const h = bitmap.height;
+    if (!cv) {
+      cv = new OffscreenCanvas(w, h);
+      cx = cv.getContext("2d", { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D | null;
+    } else if (cv.width !== w || cv.height !== h) {
+      // Resizing clears it, and resets the context's state.
+      cv.width = w;
+      cv.height = h;
+    }
+    if (!cx) return null;
+    cx.globalCompositeOperation = "copy";
+    cx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return cx.getImageData(0, 0, w, h).data;
+  };
   onmessage = async (e: MessageEvent<Ask>) => {
-    const { id, url, bytes, init, maxSide } = e.data;
+    const { id, url, bytes, init, maxSide, exactAlpha } = e.data;
     try {
       let blob: Blob;
       if (bytes) blob = new Blob([bytes]);
@@ -86,24 +106,33 @@ function workerMain() {
         opts.resizeHeight = Math.max(1, head.h >> 1);
         opts.resizeQuality = "high";
       }
+      // EXACT ALPHA (see decodePictureOffThread): a lossless WebP with alpha,
+      // read twice — its colour from a copy whose header says it has none,
+      // which this decoder then leaves unpremultiplied, and its alpha, which
+      // premultiplying never changes, from the file as it is.
+      const b = exactAlpha && head?.alpha && !opts.resizeWidth ? new Uint8Array(await blob.arrayBuffer()) : null;
+      if (b && b[20] === 0x2f && String.fromCharCode(b[12], b[13], b[14], b[15]) === "VP8L") {
+        const opaque = b.slice();
+        opaque[24] &= ~0x10; // VP8L alpha_is_used
+        const w = head!.w;
+        const h = head!.h;
+        // One after the other: started together they took as long (WebKit),
+        // with two decoded pictures alive at once.
+        const rgb = readBack(await createImageBitmap(new Blob([opaque]), opts));
+        const a = rgb && readBack(await createImageBitmap(blob, opts));
+        if (rgb && a && rgb.length === w * h * 4 && a.length === rgb.length) {
+          for (let i = 3; i < rgb.length; i += 4) rgb[i] = a[i];
+          postMessage({ id, w, h, px: rgb.buffer, sized: true }, { transfer: [rgb.buffer] });
+          return;
+        }
+      }
       const bitmap = await createImageBitmap(blob, opts);
       if (head && head.alpha === false) {
         const w = bitmap.width;
         const h = bitmap.height;
-        if (!cv) {
-          cv = new OffscreenCanvas(w, h);
-          cx = cv.getContext("2d", { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D | null;
-        } else if (cv.width !== w || cv.height !== h) {
-          // Resizing clears it, and resets the context's state.
-          cv.width = w;
-          cv.height = h;
-        }
-        if (cx) {
-          // Opaque, so drawn over whatever the last picture left (copy).
-          cx.globalCompositeOperation = "copy";
-          cx.drawImage(bitmap, 0, 0);
-          const px = cx.getImageData(0, 0, w, h).data;
-          bitmap.close();
+        // Opaque, so drawn over whatever the last picture left (copy).
+        const px = readBack(bitmap);
+        if (px) {
           postMessage({ id, w, h, px: px.buffer, sized: true }, { transfer: [px.buffer] });
           return;
         }
@@ -118,10 +147,18 @@ function workerMain() {
 /** 2x2 lossless WebP: (255,128,0) (10,200,100) / (1,2,3) (250,251,252), opaque. */
 const SELF_TEST_WEBP = "UklGRkAAAABXRUJQVlA4TDMAAAAvAUAAAB8gICHKOseM9kRp2wZMJ+r/x5YpbduAScep/Z+XzX/A/FfLDcgGKFOFWUT/4wMA";
 const SELF_TEST_RGBA = "255,128,0,255,10,200,100,255,1,2,3,255,250,251,252,255";
+/** 1x2 lossless WebP WITH alpha, made with `cwebp -lossless -exact` (the same
+ *  file as bitmapTexture.ts ALPHA_WEBP): (255,128,0,0) over (10,200,100,128) —
+ *  colour under alpha 0, and under a half. */
+const ALPHA_TEST_WEBP = "UklGRhwAAABXRUJQVlA4TA8AAAAvAEAAEDgg8hX+h2wAQxoA";
+const ALPHA_TEST_RGBA = "255,128,0,0,10,200,100,128";
+/** Whether the workers' EXACT ALPHA read (decodePictureOffThread) gave the
+ *  alpha test file back byte for byte; false until it has. */
+let alphaExact = false;
 
 type Reply = { id: number; w?: number; h?: number; px?: ArrayBuffer; bitmap?: ImageBitmap; sized?: boolean; error?: string };
-type Msg = { url?: string; bytes?: ArrayBuffer; init?: RequestInit; maxSide?: number };
-type Ask = (msg: Msg, stop?: () => boolean) => Promise<Reply>;
+type Msg = { url?: string; bytes?: ArrayBuffer; init?: RequestInit; maxSide?: number; exactAlpha?: boolean };
+type Ask = (msg: Msg, stop?: () => boolean, urgent?: boolean) => Promise<Reply>;
 let started: Promise<Ask | null> | null = null;
 
 /** Workers decoding at once: the browser decoded a scene's ~280 pictures
@@ -204,10 +241,19 @@ function startWorker(): Promise<Ask | null> {
         first.end();
         return null;
       }
+      // EXACT ALPHA is the engine's decoder doing what it was never asked to
+      // promise, so it is used only where it does it: the test file's colour
+      // under alpha 0 and 128 must come back whole (WebKit, 2026-12-10: yes;
+      // Chromium: no — its decoder keeps the alpha whatever the header says,
+      // and its bitmaps are exact anyway, bitmapTexture.ts).
+      const alphaBytes = Uint8Array.from(atob(ALPHA_TEST_WEBP), (c) => c.charCodeAt(0)).buffer;
+      const ra = await Promise.race([first.ask({ bytes: alphaBytes, exactAlpha: true }), new Promise<Reply>((resolve) => setTimeout(() => resolve({ id: 0, error: "timeout" }), 3000))]);
+      alphaExact = !ra.error && !!ra.px && ra.w === 1 && ra.h === 2 && Array.from(new Uint8Array(ra.px)).join(",") === ALPHA_TEST_RGBA;
+      ra.bitmap?.close();
       // The same text: the rest need no test of their own.
       const pool = [first];
       for (let i = 1; i < POOL; i++) pool.push(spawn(workerUrl()));
-      const queue: { msg: Msg; stop?: () => boolean; resolve: (r: Reply) => void }[] = [];
+      const queue: { msg: Msg; stop?: () => boolean; urgent?: boolean; resolve: (r: Reply) => void }[] = [];
       const pump = () => {
         while (queue.length) {
           // One ended (timed out, or died) is replaced as work comes.
@@ -227,9 +273,11 @@ function startWorker(): Promise<Ask | null> {
           });
         }
       };
-      return (msg, stop) =>
+      return (msg, stop, urgent) =>
         new Promise<Reply>((resolve) => {
-          queue.push({ msg, stop, resolve });
+          // URGENT: ahead of every picture that is not, behind any that is.
+          const at = urgent ? queue.findIndex((j) => !j.urgent) : -1;
+          queue.splice(at < 0 ? queue.length : at, 0, { msg, stop, urgent, resolve });
           pump();
         });
     } catch {
@@ -255,15 +303,46 @@ export class PictureLetGo extends Error {
  * with it (the caller then decodes as it did before). Rejects as a fetch or a
  * decode would, and with a PictureLetGo when `stop` answers true as its turn
  * comes (its scene let go of while it waited).
+ *
+ * `exactAlpha`: a lossless WebP WITH alpha comes back as pixels too, every
+ * byte as stored (the colour under alpha 0 included), where this engine's
+ * decoder allows it — see exactAlphaOffThread; elsewhere as the bitmap. Twice
+ * the decode, all of it in the worker. Not with `maxSide`.
+ *
+ * `urgent`: ahead of every picture waiting that is not — what the item view
+ * is waiting on (a paint composite's inputs), where a 3D scene's ~100-280
+ * pictures, asked for with the weapon, would otherwise be decoded first.
  */
-export async function decodePictureOffThread(url: string, opts: { maxSide?: number; init?: RequestInit; stop?: () => boolean } = {}): Promise<Decoded | null> {
+export async function decodePictureOffThread(
+  url: string,
+  opts: { maxSide?: number; init?: RequestInit; stop?: () => boolean; exactAlpha?: boolean; urgent?: boolean } = {},
+): Promise<Decoded | null> {
   const ask = await startWorker();
   if (!ask) return null;
-  const r = await ask({ url, init: opts.init, maxSide: opts.maxSide }, opts.stop);
+  const r = await ask({ url, init: opts.init, maxSide: opts.maxSide, exactAlpha: !!opts.exactAlpha && alphaExact }, opts.stop, opts.urgent);
   if (r.error === LET_GO) throw new PictureLetGo();
   if (r.error) throw new Error(r.error);
   if (r.px) return { pixels: { width: r.w!, height: r.h!, data: new Uint8Array(r.px) }, sized: !!r.sized };
   return { bitmap: r.bitmap!, sized: !!r.sized };
+}
+
+/**
+ * Whether `exactAlpha` works here: the workers read a lossless WebP with alpha
+ * back exactly. Where it does not (Chromium) such a picture comes back as the
+ * bitmap.
+ *
+ * HOW. WebKit premultiplies a picture whose header says it has alpha, in a
+ * bitmap and on a canvas alike (bitmapTexture.ts measured it), which rounds
+ * the colour of see-through texels and loses it under alpha 0; it leaves the
+ * colour of one whose header says it has none exactly as stored, and
+ * premultiplying never changes alpha itself. So the worker decodes a copy with
+ * the VP8L header's alpha_is_used bit cleared for the colour, and the file as
+ * it is for the alpha. Measured 2026-12-10 against Chromium's exact bitmap read
+ * back from WebGL: the AK-47 | Asiimov sheet, a grunge map, a glitter normal
+ * map and the AK-47's colour input (alpha 0 on 30% of it) — every byte equal.
+ */
+export async function exactAlphaOffThread(): Promise<boolean> {
+  return !!(await startWorker()) && alphaExact;
 }
 
 /** Whether a texture's image is plain pixels from decodePictureOffThread. */
