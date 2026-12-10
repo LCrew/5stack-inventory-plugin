@@ -468,7 +468,7 @@ interface SharedGL {
   envFallback?: import("three").Texture;
   /** The daylight rigs' backdrops, and their skies as 8-bit (a card bake) or
    *  with highlight range (a live viewer), by tone — built on first use, see getDaylight. */
-  daylight?: Partial<Record<DaylightTone, { plate: import("three").Texture; env: Partial<Record<EnvRange, import("three").Texture>> }>>;
+  daylight?: Partial<Record<DaylightTone, { plate: import("three").Texture; env: Partial<Record<string, import("three").Texture>> }>>;
   /** Reflections built from a backdrop photograph, by range and URL — see getBackdropEnv. */
   backdropEnvs?: Map<string, import("three").Texture>;
 }
@@ -741,12 +741,16 @@ function drawQuad(
  * bilinearCubeUV): every level smaller than 16 texels is a 16-texel tile,
  * 48 × 32, along one row at y = 4 × (cube − 16); mip m sits at x = 48 × (4 − m),
  * so -1 and -2 are x 240-335.
+ *
+ * `diffuse` scales what is copied: a preset's live balance can turn the
+ * diffuse light down under reflections it leaves alone (ViewerEnvironment.hdrBalance).
  */
 function prefilterRanged(
   THREE: ThreeBundle["THREE"],
   renderer: import("three").WebGLRenderer,
   ldr: import("three").Texture,
   hdr: import("three").Texture,
+  diffuse = 1,
 ): import("three").Texture {
   const pmrem = new THREE.PMREMGenerator(renderer);
   const into = pmrem.fromEquirectangular(hdr);
@@ -755,9 +759,10 @@ function prefilterRanged(
   const x = 48 * 5;
   const y = 4 * (from.height / 4 - 16);
   const mat = new THREE.ShaderMaterial({
-    uniforms: { src: { value: from.texture }, size: { value: new THREE.Vector2(from.width, from.height) } },
+    uniforms: { src: { value: from.texture }, size: { value: new THREE.Vector2(from.width, from.height) }, scale: { value: diffuse } },
     vertexShader: "void main() { gl_Position = vec4(position.xy * 2.0, 0.0, 1.0); }",
-    fragmentShader: "uniform sampler2D src; uniform vec2 size; void main() { gl_FragColor = texture2D(src, gl_FragCoord.xy / size); }",
+    fragmentShader:
+      "uniform sampler2D src; uniform vec2 size; uniform float scale; void main() { gl_FragColor = vec4(texture2D(src, gl_FragCoord.xy / size).rgb * scale, 1.0); }",
     depthTest: false,
     depthWrite: false,
     blending: THREE.NoBlending,
@@ -816,11 +821,14 @@ function getDaylight(
   renderer: import("three").WebGLRenderer,
   tone: DaylightTone = "day",
   range: EnvRange = "ldr",
+  diffuse = 1,
 ): { env: import("three").Texture; plate: import("three").Texture } {
   const gl = sharedGL;
   const own = !!gl && gl.renderer === renderer;
   const set = own ? gl!.daylight?.[tone] : undefined;
-  const have = set?.env[range];
+  // The 8-bit sky has no balance to strike: see prefilterRanged.
+  const slot = range === "hdr" && diffuse !== 1 ? `hdr ${diffuse}` : range;
+  const have = set?.env[slot];
   if (set && have) return { env: have, plate: set.plate };
   const paint = (w: number, h: number, stops: [number, string][], glow?: { x: number; y: number; r: number; a: number }) => {
     const c = document.createElement("canvas");
@@ -885,7 +893,7 @@ function getDaylight(
     }
   }
   let env: import("three").Texture;
-  if (ranged) env = prefilterRanged(THREE, renderer, sky, ranged.texture);
+  if (ranged) env = prefilterRanged(THREE, renderer, sky, ranged.texture, diffuse);
   else {
     const pmrem = new THREE.PMREMGenerator(renderer);
     env = pmrem.fromEquirectangular(sky).texture;
@@ -921,7 +929,7 @@ function getDaylight(
     );
   if (own) {
     const into = ((gl!.daylight ??= {})[tone] ??= { plate, env: {} });
-    into.env[range] = env;
+    into.env[slot] = env;
   }
   return { env, plate };
 }
@@ -6025,7 +6033,15 @@ async function buildViewer(
   // A bake follows the SERVER's rig when it names one: the cards land in its
   // store, so it alone decides how they are lit (Catalog.bakeEnvironment).
   const rig = mountRig(opts);
-  const L = { ...rig.lighting, ...(opts?.lighting ?? {}) };
+  // A live viewer reflects the painted sky and the photographs with highlight
+  // range; a card bake the 8-bit originals (envRangeFor). Under the former a
+  // preset may strike its own balance of diffuse light and key lamp
+  // (ViewerEnvironment.hdrBalance) — never on a card.
+  const envRange = envRangeFor(opts);
+  const balance = (r: ViewerEnvironment) => (envRange === "hdr" ? r.hdrBalance : undefined);
+  const lampsOf = (r: ViewerEnvironment) => ({ ...r.lighting, ...(balance(r) ? { key: balance(r)!.key } : {}), ...(opts?.lighting ?? {}) });
+  const daylightOf = (r: ViewerEnvironment) => getDaylight(THREE, renderer, daylightTone(r.daylight), envRange, balance(r)?.diffuse ?? 1);
+  const L = lampsOf(rig);
   // Which preset those numbers came from, so a live re-light can skip the frames
   // where nothing changed — the poll runs every frame and the answer is the same
   // one all but a handful of times in a session.
@@ -6033,10 +6049,7 @@ async function buildViewer(
   // The daylight rig lights by its own painted sky (getDaylight), and sets its
   // own exposure — read by drawFrame, since the renderer is shared and every
   // other viewer on the page has a say in it too.
-  // A live viewer reflects the painted sky and the photographs with highlight
-  // range; a card bake the 8-bit originals (envRangeFor).
-  const envRange = envRangeFor(opts);
-  if (rig.daylight) scene.environment = getDaylight(THREE, renderer, daylightTone(rig.daylight), envRange).env;
+  if (rig.daylight) scene.environment = daylightOf(rig).env;
   // A photographed scene is AWAITED here, before anything draws: otherwise the
   // first frames reflect the studio sunset and swap to the scene a beat later,
   // and a card baked under such a rig could catch the wrong one. One small image
@@ -16975,7 +16988,7 @@ async function buildViewer(
   // 2026-12-08): no photograph or haze in front of it first. They still light
   // the item until the scene's own reflections arrive; they are only not drawn.
   const standInHidden = (r: ViewerEnvironment) => !!r.vanity && !opts?.noBackdrop;
-  if (rig.daylight && !opts?.still && !standInHidden(rig)) setBackdrop(getDaylight(THREE, renderer, daylightTone(rig.daylight), envRange).plate, true);
+  if (rig.daylight && !opts?.still && !standInHidden(rig)) setBackdrop(daylightOf(rig).plate, true);
   /**
    * A PHOTOGRAPHED scene: fetched (it ships with the bundle, so it is one cached
    * request), then made both the reflections and — live only — the backdrop.
@@ -17123,7 +17136,7 @@ async function buildViewer(
     // As bright as the scene lights itself — × the preset's `vanity.lamps` —
     // or the rig's own numbers off a scene. `opts.lighting` still wins
     // (tools/shadertest).
-    const lit = { ...r.lighting, ...(opts?.lighting ?? {}) };
+    const lit = lampsOf(r);
     const mult = r.vanity?.lamps ?? {};
     // An agent keeps the lamps' direction and colour but at the rig's own
     // strength: see AGENT_RIG_BALANCE.
@@ -17385,7 +17398,7 @@ async function buildViewer(
       void loadPlate(THREE, b.image).then((plate) => {
         if (plate && !disposed && rigKey === r.key && !vanityNow) setBackdrop(plate, true, b.blur);
       });
-    } else if (r.daylight) setBackdrop(getDaylight(THREE, renderer, daylightTone(r.daylight), envRange).plate, true);
+    } else if (r.daylight) setBackdrop(daylightOf(r).plate, true);
   }
   const previewFor = (r: ViewerEnvironment, live: () => boolean, map: string, pick?: VanityPick) =>
     void previewVanity(map, pick).then((p) => {
@@ -17644,7 +17657,7 @@ async function buildViewer(
       setBackdrop(null, false);
       applyPhotoBackdrop(next);
     } else if (next.daylight) {
-      const day = getDaylight(THREE, renderer, daylightTone(next.daylight), envRange);
+      const day = daylightOf(next);
       scene.environment = day.env;
       setBackdrop(standInHidden(next) ? null : day.plate, true);
     } else {
@@ -17659,7 +17672,7 @@ async function buildViewer(
       }
       setBackdrop(null, false);
     }
-    const lit = { ...next.lighting, ...(opts?.lighting ?? {}) };
+    const lit = lampsOf(next);
     scene.environmentIntensity = lit.env;
     ambient.intensity = lit.ambient;
     key.intensity = lit.key;

@@ -109,6 +109,16 @@ export interface ViewerEnvironment {
    */
   daylight?: boolean | "winter";
   /**
+   * A LIVE VIEWER'S BALANCE, under the HDR reflections (viewer3d.ts,
+   * envRangeFor and prefilterRanged): the environment's DIFFUSE light ×
+   * `diffuse` — the roughest prefiltered levels; its reflections untouched —
+   * and the key lamp at `key` instead of `lighting.key`. Less even fill and
+   * more of a sun, so a dark material keeps a shadow side. Never on a card
+   * bake: a card store baked under this rig (a server's BAKE_ENVIRONMENT)
+   * keeps `lighting` and the 8-bit sky, and its cached cards stay right.
+   */
+  hdrBalance?: { diffuse: number; key: number };
+  /**
    * A PHOTOGRAPH of a CS2 scene to stand the item in — a screenshot taken in
    * game, shipped with the bundle (src/assets/backdrops). It is drawn behind the
    * model in live viewers, blurred like the game's own out-of-focus backdrop,
@@ -461,6 +471,14 @@ export const VIEWER_ENVIRONMENTS: ViewerEnvironment[] = [
     hint: "Bright, neutral daylight with the main-menu haze behind — how the game's own inspect shows an item.",
     ...CS2_LIGHT,
     daylight: true,
+    // Its painted sky's fill is several times the lamps on a face turned to
+    // the camera (~1.05 against ~0.28 for a grey card), so dark leather and
+    // black polymer read pale and evenly lit (visual audit, 2026-12-10). A
+    // quarter of the fill goes and the key makes up the lit side: measured,
+    // the dark gloves' shaded 10th percentile 12-14% darker, their mean and
+    // the agent's within 3-6%, the Asiimov's white ~7% down; the metal's
+    // reflections untouched.
+    hdrBalance: { diffuse: 0.75, key: 2 },
   },
   cs2Scene(
     "cs2-ancient-night",
