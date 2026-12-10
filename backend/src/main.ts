@@ -181,6 +181,52 @@ app.setErrorHandler((error, request, reply) => {
   return reply.send(error);
 });
 
+/**
+ * ONE WRITE AT A TIME PER PLAYER on the routes that move attachments between
+ * items: craft, edit, delete, a case opening and copying a loadout. Each reads
+ * which stickers and charms are free, then writes, with no transaction
+ * around it; two at once (two tabs, a double tap) could both see the same
+ * loose sticker as free and put it on two guns, or leave minted rows behind
+ * a half-finished copy (review, 2026-12-09). A player's calls on these routes
+ * queue behind each other in this process; other players are not affected.
+ * Bounded both ways: a call waits at most USER_WRITE_WAIT_MS for the one
+ * before it, and a slot is let go after USER_WRITE_HOLD_MS whatever happens,
+ * so nothing can wedge a player's account.
+ */
+const USER_WRITE_ROUTES = new Set([
+  "POST /api/inventory/craft",
+  "POST /api/inventory/:id",
+  "DELETE /api/inventory/:id",
+  "POST /api/cases/:id/open",
+  "POST /api/loadout/copy-from/:steamId",
+]);
+const USER_WRITE_WAIT_MS = 30_000;
+const USER_WRITE_HOLD_MS = 60_000;
+const userWriteTail = new Map<string, Promise<void>>();
+const userWriteRelease = new WeakMap<object, () => void>();
+app.addHook("preHandler", async (request) => {
+  if (!USER_WRITE_ROUTES.has(`${request.method} ${request.routeOptions.url}`)) return;
+  const identity = await getIdentity(request);
+  if (!identity) return; // the route answers 401 itself
+  const id = identity.steamId;
+  const before = userWriteTail.get(id) ?? Promise.resolve();
+  let release!: () => void;
+  const done = new Promise<void>((r) => (release = r));
+  const tail = before.then(() => done);
+  userWriteTail.set(id, tail);
+  await Promise.race([before, new Promise((r) => setTimeout(r, USER_WRITE_WAIT_MS))]);
+  const hold = setTimeout(() => release(), USER_WRITE_HOLD_MS);
+  userWriteRelease.set(request, () => {
+    clearTimeout(hold);
+    release();
+    if (userWriteTail.get(id) === tail) userWriteTail.delete(id);
+  });
+});
+app.addHook("onResponse", async (request) => {
+  userWriteRelease.get(request)?.();
+  userWriteRelease.delete(request);
+});
+
 // The process stays up through a stray rejection — an extraction it is
 // running is not detached and would die with it — but says so.
 process.on("unhandledRejection", (reason) => {
@@ -6728,24 +6774,61 @@ async function assetVersion(): Promise<string> {
  *  A stale lock naming pid 66 would then match some unrelated process and
  *  report a phantom run forever, blocking every future extraction. So confirm
  *  the process is actually our script before believing the lock. */
+/**
+ * WHOSE LOCK IT IS. The dev and the installed backend share this models
+ * folder and so this lock, but each runs in its own container with its own
+ * pid namespace: the other's pid either does not exist here (read as "dead",
+ * and the lock was cleared) or is some unrelated process. Two extractions
+ * then wrote one mount at once (review, 2026-12-09). So the lock names the
+ * container (its hostname), its owner touches the file every
+ * LOCK_HEARTBEAT_MS while the run lives, and a lock from another container
+ * counts as live while that touch is recent.
+ */
+const LOCK_HOST = os.hostname();
+const LOCK_HEARTBEAT_MS = 30_000;
+const LOCK_STALE_MS = 3 * 60_000;
 async function liveExtractionPid(): Promise<number | null> {
   try {
-    const { pid } = JSON.parse(await fs.readFile(EXTRACT_LOCK_FILE, "utf8")) as { pid?: number };
+    const lock = JSON.parse(await fs.readFile(EXTRACT_LOCK_FILE, "utf8")) as { pid?: number; host?: string; starting?: boolean };
+    const pid = lock.pid;
     if (typeof pid !== "number") return null;
-    // Signal 0 tests for existence without touching the process.
-    process.kill(pid, 0);
-    const cmdline = await fs.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
-    // No /proc (non-Linux dev box): fall back to trusting the pid, since the
-    // pod-restart collision this guards against can't happen there anyway.
-    if (cmdline && !cmdline.includes("extract-models")) {
-      await fs.rm(EXTRACT_LOCK_FILE, { force: true }).catch(() => {});
-      return null;
+    if (lock.host && lock.host !== LOCK_HOST) {
+      const { mtimeMs } = await fs.stat(EXTRACT_LOCK_FILE);
+      return Date.now() - mtimeMs < LOCK_STALE_MS ? pid : null;
     }
-    return pid;
+    // Our own claim while the run is being set up (install check, jobs file):
+    // the pid is still this backend's, whose command line is not the
+    // script's, and the check below would have cleared it — letting a status
+    // poll or the boot auto-run start a second run in that window.
+    if (lock.starting && pid === process.pid) return pid;
+    // Signal 0 tests for existence without touching the process.
+    const alive = (() => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false; // ESRCH: no such process HERE
+      }
+    })();
+    const cmdline = alive ? await fs.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "") : "";
+    if (alive && (!cmdline || cmdline.includes("extract-models"))) return pid;
+    // Not a live run of ours. A lock naming no container was written by a
+    // backend from before the hostname went in — after this one shipped, that
+    // can only be the OTHER backend on older code, whose pid this check
+    // cannot see. It writes no heartbeat, so its age is all there is: held
+    // for as long as an extraction can run, then given up.
+    if (!lock.host) {
+      const { mtimeMs } = await fs.stat(EXTRACT_LOCK_FILE);
+      if (Date.now() - mtimeMs < LEGACY_LOCK_MAX_MS) return pid;
+    }
+    if (alive && cmdline) await fs.rm(EXTRACT_LOCK_FILE, { force: true }).catch(() => {});
+    return null;
   } catch {
-    return null; // no lock, unreadable, or the pid is gone (ESRCH)
+    return null; // no lock, or unreadable
   }
 }
+/** The longest a whole extraction runs, for a lock with no heartbeat. */
+const LEGACY_LOCK_MAX_MS = 6 * 60 * 60_000;
 
 /** Create the lock exclusively. Returns why it failed rather than throwing, and
  *  clears a lock whose owner is gone so a killed run can't wedge this forever. */
@@ -6753,7 +6836,7 @@ async function acquireExtractLock(): Promise<{ ok: true } | { ok: false; error: 
   for (const attempt of [0, 1]) {
     try {
       const fh = await fs.open(EXTRACT_LOCK_FILE, "wx");
-      await fh.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+      await fh.writeFile(JSON.stringify({ pid: process.pid, host: LOCK_HOST, starting: true, startedAt: new Date().toISOString() }));
       await fh.close();
       return { ok: true };
     } catch (e) {
@@ -6858,7 +6941,13 @@ async function startExtraction(run: ExtractRun = {}): Promise<{ started: true } 
   const stateFile = run.scope ? VANITY_STATE_FILE : EXTRACT_STATE_FILE;
   // Record the CHILD's pid in the lock we already hold — it is the thing that
   // survives a restart of this process.
-  await fs.writeFile(EXTRACT_LOCK_FILE, JSON.stringify({ pid: child.pid, startedAt })).catch(() => {});
+  await fs.writeFile(EXTRACT_LOCK_FILE, JSON.stringify({ pid: child.pid, host: LOCK_HOST, startedAt })).catch(() => {});
+  // The heartbeat the other backend reads (liveExtractionPid).
+  const lockBeat = setInterval(() => {
+    const now = new Date();
+    fs.utimes(EXTRACT_LOCK_FILE, now, now).catch(() => {});
+  }, LOCK_HEARTBEAT_MS);
+  lockBeat.unref?.();
   app.log.info(
     `[extract-models] started: pid=${child.pid} script=${script} CS2_DIR=${CS2_DIR} OUT_DIR=${MODELS_ROOT} WORK_DIR=${workDir}` +
       (run.scope ? ` scope=${run.scope} ${JSON.stringify(run.env ?? {})}` : ""),
@@ -6879,6 +6968,7 @@ async function startExtraction(run: ExtractRun = {}): Promise<{ started: true } 
 
   const settle = async (exitCode: number | null, error: string | null) => {
     if (extractChild !== child) return; // superseded; ignore late events
+    clearInterval(lockBeat);
     extractChild = null;
     extractScope = null;
     await fs.rm(EXTRACT_LOCK_FILE, { force: true }).catch(() => {});
