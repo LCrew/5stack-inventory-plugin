@@ -29,6 +29,7 @@ import {
   TooltipContent,
   TooltipProvider,
 } from "reka-ui";
+import { onBeforeUnmount, ref } from "vue";
 import { Z } from "../zLayers";
 
 withDefaults(
@@ -41,14 +42,62 @@ withDefaults(
   }>(),
   { side: "bottom", sideOffset: 6, delay: 500 },
 );
+
+/**
+ * PRESS AND HOLD ON A TOUCH SCREEN. A tooltip opens on hover, and a finger
+ * never hovers — so on the phone every icon-only button (the header's sync,
+ * prices, settings, share) said nothing about itself (review, 2026-12-09).
+ * Held for LONG_PRESS_MS, the tip opens and stays a moment after the finger
+ * lifts, and the press does NOT also fire the button: holding to ask "what
+ * is this?" must not do it. A short tap is untouched.
+ */
+const LONG_PRESS_MS = 450;
+const open = ref(false);
+let pressTimer: ReturnType<typeof setTimeout> | undefined;
+let closeTimer: ReturnType<typeof setTimeout> | undefined;
+let longPressed = false;
+function onPressDown(e: PointerEvent) {
+  if (e.pointerType !== "touch") return;
+  longPressed = false;
+  clearTimeout(pressTimer);
+  pressTimer = setTimeout(() => {
+    longPressed = true;
+    clearTimeout(closeTimer);
+    open.value = true;
+  }, LONG_PRESS_MS);
+}
+function onPressEnd() {
+  clearTimeout(pressTimer);
+  if (longPressed) {
+    clearTimeout(closeTimer);
+    closeTimer = setTimeout(() => (open.value = false), 1800);
+  }
+}
+function onClickCapture(e: MouseEvent) {
+  if (!longPressed) return;
+  longPressed = false;
+  e.preventDefault();
+  e.stopPropagation();
+}
+onBeforeUnmount(() => {
+  clearTimeout(pressTimer);
+  clearTimeout(closeTimer);
+});
 </script>
 
 <template>
   <TooltipProvider :delay-duration="delay" :skip-delay-duration="300" disable-hoverable-content>
-    <TooltipRoot>
+    <TooltipRoot :open="open" @update:open="(v: boolean) => (open = v)">
       <!-- as-child: the trigger IS the caller's button, so we add no wrapper
            box to the flex row we're being dropped into. -->
-      <TooltipTrigger as-child>
+      <TooltipTrigger
+        as-child
+        @pointerdown="onPressDown"
+        @pointerup="onPressEnd"
+        @pointercancel="onPressEnd"
+        @pointerleave="onPressEnd"
+        @click.capture="onClickCapture"
+      >
         <slot />
       </TooltipTrigger>
       <TooltipPortal to="[data-5stack-plugin]">
