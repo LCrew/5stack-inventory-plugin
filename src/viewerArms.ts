@@ -972,6 +972,18 @@ export function fadeArmStumps(
   root.traverse((n) => {
     const mesh = n as import("three").SkinnedMesh;
     if (!(mesh as unknown as { isSkinnedMesh?: boolean }).isSkinnedMesh) return;
+    // NOT THE AGENT'S SLEEVE. Faded, it was drawn as a transparent surface
+    // like the skin inside it, and at the very bottom of the frame — where
+    // our camera, lower than the game's eye, looks a little way into the
+    // sleeve's hollow upper end — the bare forearm showed through as
+    // skin-coloured spikes (visual review, 2026-12-09). Drawn opaque, as an
+    // ordinary surface, the sleeve hides the skin; at most a thin sliver of
+    // background in the sleeve's own grey can show at the bottom edge. Its
+    // cut end never otherwise comes into view: checked through idle,
+    // inspect, reload and draw on the AK-47 with the SAS sleeve. (Drawing
+    // its inside walls instead showed a large flat grey patch — worse.) The
+    // skin and gloves still fade at the shoulder.
+    if (/firstperson_sleeves/i.test(mesh.name ?? "")) return;
     const geom = mesh.geometry;
     const si = geom.getAttribute("skinIndex");
     const sw = geom.getAttribute("skinWeight");
