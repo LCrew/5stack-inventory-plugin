@@ -611,13 +611,15 @@ export function gltfFullLoader(
   return async () => {
     // A 4096² original decoded on the main thread held a frame for 150-500 ms
     // in WebKit, and its bitmap's upload another 65-80; as pixels it goes up
-    // in a fraction of that (WebKit, 2026-12-10).
-    const off = offThread && typeof ImageBitmap !== "undefined" && low.data instanceof ImageBitmap ? await offThread(url).catch(() => null) : null;
+    // in a fraction of that (WebKit, 2026-12-10). A copy that itself came as
+    // pixels (a parse decoded in the workers, GltfVariant.pixels) was a
+    // bitmap's decode too.
+    const isBitmap = (typeof ImageBitmap !== "undefined" && low.data instanceof ImageBitmap) || isPlainPixels(low.data);
+    const off = offThread && isBitmap ? await offThread(url).catch(() => null) : null;
     if (off) return makeSource(THREE, off);
     const res = await fetch(url);
     if (!res.ok) throw new Error(`${res.status} ${url}`);
     const blob = await res.blob();
-    const isBitmap = typeof ImageBitmap !== "undefined" && low.data instanceof ImageBitmap;
     if (isBitmap) {
       // ImageBitmapLoader's own options — see three's ImageBitmapLoader.load.
       return makeSource(THREE, await createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" }));

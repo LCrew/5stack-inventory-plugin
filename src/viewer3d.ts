@@ -57,7 +57,7 @@ import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefet
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
 import { releaseInputTextures, TextureLru, trimInputTextures } from "./textureBudget";
 import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
-import { decodePictureOffThread } from "./pixelDecode";
+import { decodePictureOffThread, isPixels } from "./pixelDecode";
 import {
   gltfFullLoader,
   loadAllSidecars,
@@ -868,6 +868,15 @@ export interface GltfVariant {
    * the switch into first person and never drawn.
    */
   sleeve?: boolean;
+  /**
+   * The images decoded in pixelDecode's workers, an opaque one handed over as
+   * PLAIN PIXELS (a data texture) — see offThreadImages. Only for a model whose
+   * textures nothing but a draw reads: a canvas cannot take pixels, and the
+   * StatTrak module, the name plate and the charms draw theirs into one.
+   * Not part of the cache key: a parse made either way is the same picture,
+   * and every caller of a model that may ask for it can take either.
+   */
+  pixels?: boolean;
 }
 
 /** The agent mesh first person takes (see GltfVariant.sleeve). Same test as
@@ -1049,6 +1058,75 @@ export async function gltfTextureUrls(buf: ArrayBuffer, variant: GltfVariant): P
  * GLTFLoader clones a texture per sampler and per UV set, and a clone is not
  * always in that record.
  */
+/**
+ * A GLB'S IMAGES DECODED IN A WORKER (GltfVariant.pixels): GLTFLoader's own
+ * ImageBitmapLoader, but the fetch and the decode in pixelDecode's workers,
+ * and an opaque picture handed back as plain pixels.
+ *
+ * In WebKit both halves of the loader's work were main-thread time while the
+ * item view was on screen and being turned: createImageBitmap from a blob
+ * decodes there, and a bitmap's upload is a copy there too — first person
+ * readied behind an AK-47 (fpvWarm: the CT gloves' arms and the SAS sleeve)
+ * was 6 frames over 34 ms, the worst 121 (2026-12-10, Mac; four of the six
+ * with no GL call in them: the decodes). As pixels the decode is the
+ * worker's and the upload ~1 ms.
+ *
+ * THE SAME TEXELS: the worker asks createImageBitmap for what
+ * ImageBitmapLoader asks (premultiplyAlpha and colorSpaceConversion "none",
+ * the file's own orientation — GLTFLoader sets flipY false on the texture),
+ * and is trusted only once it has read a known file back byte for byte. A
+ * picture with alpha comes back as that bitmap, as it always was. A data:
+ * URL (an image the variant skips, BLANK_PNG) or a worker that cannot be
+ * trusted: ImageBitmapLoader's own fetch and decode, unchanged.
+ */
+function offThreadImages(THREE: typeof import("three"), manager: import("three").LoadingManager): import("three").ImageBitmapLoader {
+  const loader = new THREE.ImageBitmapLoader(manager);
+  loader.load = (url, onLoad, _onProgress, onError) => {
+    const at = manager.resolveURL((loader.path ?? "") + url);
+    manager.itemStart(at);
+    void (async () => {
+      const init: RequestInit = { credentials: loader.crossOrigin === "anonymous" ? "same-origin" : "include", headers: loader.requestHeader };
+      const off = /^data:/.test(at) ? null : await decodePictureOffThread(at, { init }).catch(() => null);
+      if (off) return ("pixels" in off ? off.pixels : off.bitmap) as unknown as ImageBitmap;
+      const res = await fetch(at, init);
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${at}`);
+      return createImageBitmap(await res.blob(), { ...loader.options, colorSpaceConversion: "none" });
+    })().then(
+      (img) => {
+        onLoad?.(img);
+        manager.itemEnd(at);
+      },
+      (e) => {
+        onError?.(e);
+        manager.itemError(at);
+        manager.itemEnd(at);
+      },
+    );
+  };
+  return loader;
+}
+
+/**
+ * Every texture of a parse whose image came as plain pixels, marked as a data
+ * texture: three uploads a data texture's array, and hands anything else to
+ * texImage2D as an image — a TypeError for a plain object. Before the parse is
+ * handed out, so before anything can draw it.
+ */
+function markPixelTextures(gltf: Gltf) {
+  const mark = (v: unknown) => {
+    const t = v as import("three").Texture | null;
+    if (!t?.isTexture || !isPixels(t.source?.data)) return;
+    (t as { isDataTexture?: boolean }).isDataTexture = true;
+  };
+  for (const obj of (gltf.parser.associations as unknown as Map<unknown, unknown>).keys()) mark(obj);
+  for (const scene of gltf.scenes?.length ? gltf.scenes : [gltf.scene]) {
+    scene?.traverse((o) => {
+      const mats = (o as import("three").Mesh).material;
+      for (const m of Array.isArray(mats) ? mats : mats ? [mats] : []) for (const v of Object.values(m as unknown as Record<string, unknown>)) mark(v);
+    });
+  }
+}
+
 /** A texture's original for textureLod, fetched and decoded in a worker
  *  (pixelDecode.ts) — the bytes the copy's bitmap would have had. */
 const lodOffThread = (url: string): Promise<unknown | null> =>
@@ -1308,6 +1386,8 @@ function leaseGltfNow(model: string, variant: GltfVariant, hold: ParseHold, copi
         }
         return src;
       });
+      // GLTFLoader asks the manager for a loader by the image's own uri.
+      if (variant.pixels) manager.addHandler(/\.(webp|png)([?#]|$)/i, offThreadImages(THREE, manager));
       const loader = new GLTFLoader(manager);
       // Textures are flat-copied to the models ROOT, but a .glb in a subdirectory
       // (extra/, knives/) references them by RELATIVE uri — which would resolve to
@@ -1324,6 +1404,7 @@ function leaseGltfNow(model: string, variant: GltfVariant, hold: ParseHold, copi
         for (const original of lost) sidecarFailed(original);
         return parse();
       }
+      if (variant.pixels) markPixelTextures(gltf);
       if (json) registerGltfLods(THREE, gltf, json, copies);
       anisotropicGltf(gltf);
       return gltf;
@@ -4832,8 +4913,9 @@ async function warmFirstPerson(
   warmFpvPresses(model);
   // As the first-person mount reads them (its `fullTextures`): originals,
   // but the copies on a phone (`?fpvwarm=1`), or this would be a parse the
-  // switch never takes.
-  const lease = (m: string, v: GltfVariant) => leaseGltf(m, { ...v, full: !COARSE_POINTER }, hold).catch(() => null);
+  // switch never takes. Decoded in the workers (GltfVariant.pixels), as the
+  // first-person mount asks for them: this runs while the item view is up.
+  const lease = (m: string, v: GltfVariant) => leaseGltf(m, { ...v, full: !COARSE_POINTER, pixels: true }, hold).catch(() => null);
   // NOT the weapon. First person shares the item view's own parse wherever
   // `full` loads the same files (see leaseGltf), which is every painted
   // weapon; where it does not — a default body's 4096 maps — readying it
@@ -5438,10 +5520,12 @@ async function buildViewer(
   const fpvLoads = fpvSpec
     ? {
         vm: loadViewmodelClip(model, fpvSpec.action ?? "idle"),
-        arms: loadGltf(fpvSpec.arms, { legacy: false, painted: false }),
+        // Images decoded in the workers (GltfVariant.pixels): nothing draws
+        // the arms' or the sleeve's into a canvas.
+        arms: loadGltf(fpvSpec.arms, { legacy: false, painted: false, pixels: true }),
         // Never fatal: an agent that fails to load costs a sleeve, not the view.
         sleeve: fpvSpec.sleeve
-          ? loadGltf(fpvSpec.sleeve, { legacy: false, painted: false, sleeve: true }).catch(() => null)
+          ? loadGltf(fpvSpec.sleeve, { legacy: false, painted: false, sleeve: true, pixels: true }).catch(() => null)
           : Promise.resolve(null),
       }
     : null;
