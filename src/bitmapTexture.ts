@@ -249,7 +249,7 @@ export async function loadTextureOffThread(
     return new THREE.TextureLoader().loadAsync(src);
   }
   const head = new Uint8Array(await blob.slice(0, 4096).arrayBuffer());
-  if (opts.pixels && !opts.flipY && !opts.maxSide && isWebp(head)) {
+  if (opts.pixels && !opts.flipY && !opts.maxSide && isWebp(head) && pixelsFit(imageSize(head))) {
     // With alpha, only where the bitmap below cannot carry it exactly
     // (WebKit), so it was an <img> decoded again inside its upload — 57-96 ms
     // of main thread a 2048² pattern sheet or grunge map — and only where the
@@ -286,6 +286,15 @@ export async function loadTextureOffThread(
     URL.revokeObjectURL(url);
   }
 }
+
+/**
+ * NOT OVER 2048 A SIDE ON A PHONE. A worker reading a picture back holds its
+ * decode, a canvas the same size and the pixels at once — ~192 MB for a 4096²
+ * one, ~256 when it has alpha (read twice) — on the device whose tab is
+ * reloaded over memory. Such a picture takes the path it always did.
+ */
+const COARSE_POINTER = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
+const pixelsFit = (size: { w: number; h: number } | null) => !COARSE_POINTER || (!!size && Math.max(size.w, size.h) <= 2048);
 
 /** A WebP by its RIFF header: the format pixelDecode's workers read the
  *  alpha flag of, and so hand back as pixels when it is clear. */

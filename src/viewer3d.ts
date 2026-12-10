@@ -5543,6 +5543,12 @@ async function buildViewer(
           legacy: !!opts?.legacyPaint,
           painted: !!weaponPaint,
           bare: !!opts?.outline,
+          // NOT decoded in the workers (GltfVariant.pixels), though nothing
+          // draws a weapon's images into a canvas: tried 2026-12-10, the
+          // weapon's two maps then queued in the workers beside the paint
+          // composite's inputs, and the AK-47 | Asiimov opened on Mirage 3D
+          // in WebKit 945 -> 1280 ms (medians of 4), its worst frame 86 ->
+          // 161 ms. Decoded on the main thread they overlap that wait instead.
         },
         weaponFull,
       );
