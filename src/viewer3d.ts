@@ -466,334 +466,14 @@ interface SharedGL {
   envReady?: import("three").Texture;
   /** RoomEnvironment's, built once when the HDRI would not load (getStudioEnv). */
   envFallback?: import("three").Texture;
-  /** The daylight rigs' backdrops, and their skies as 8-bit (a card bake) or
-   *  with highlight range (a live viewer), by tone — built on first use, see getDaylight. */
-  daylight?: Partial<Record<DaylightTone, { plate: import("three").Texture; env: Partial<Record<EnvRange, import("three").Texture>> }>>;
-  /** Reflections built from a backdrop photograph, by range and URL — see getBackdropEnv. */
+  /** The daylight rigs' skies and backdrops, by tone — built on first use, see getDaylight. */
+  daylight?: Partial<Record<DaylightTone, { env: import("three").Texture; plate: import("three").Texture }>>;
+  /** Reflections built from a backdrop photograph, by its URL — see getBackdropEnv. */
   backdropEnvs?: Map<string, import("three").Texture>;
 }
 let sharedGL: SharedGL | null = null;
 /** The calibrated tone-mapping exposure — see getSharedGL. */
 const BASE_EXPOSURE = 0.75;
-
-/**
- * Which reflections a painted sky or a photograph is built into: "ldr", the
- * 8-bit picture as it is (what a card bake reflects, see envRangeFor), or
- * "hdr", the same picture given highlight range (rangedEquirect, prefilterRanged).
- */
-type EnvRange = "ldr" | "hdr";
-
-/**
- * HIGHLIGHT RANGE FOR AN 8-BIT SKY — why polished metal read as paint.
- *
- * The daylight rig's sky and the photographed scenes were reflected as the
- * 8-bit pictures they are: the brightest thing in them is 1.0, the sky barely
- * three times the shaded wall. A rough surface does not care — it sees the
- * average, and the presets were tuned on that average. A MIRROR shows the
- * picture itself, and a picture with 3:1 contrast made a candy-metal Doppler
- * read as flat pink paint, gold as yellow paint, a navy sheen as pale
- * lavender, a diamond charm as a white golf ball. In the 3D sceneries the
- * same items look right, because their probe is a real HDR capture: the sky
- * there is an order of magnitude over the walls, and a metal's colour lives
- * in the dark it mirrors as much as in the glint.
- *
- * So, in half-float, the picture gets back the range 8 bits threw away:
- *
- *  1. A PHOTOGRAPH's linear luminance over its own mean is stretched:
- *     Y' = mean × (Y / mean)^(1 + lift), with the lift that puts its
- *     brightest percent (its 99th percentile, by solid angle) at HDR_RANGE ×
- *     its mean, and nothing over 1.5 × that. Relative to the picture itself,
- *     because the photographs' brightest pixels sit anywhere from 0.37 (the
- *     alley) to 0.8 linear (the street) — no fixed threshold or gain fits them
- *     all; this gives each the same range whatever its 8 bits had kept (lifts
- *     measured: Italy 1.9, Ancient at night 1.1). One factor per pixel: hue
- *     is kept.
- *  2. The PAINTED SKY is split at the horizon instead: everything above it ×
- *     SKY_GAIN over everything below — a bright dome over a dark ground, the
- *     line between them sharp, which is what a polished blade shows as a
- *     bright upper half, a crisp horizon and a dark lower half. The stretch in
- *     1 was tried on it and reads wrong: the gradient's mean is set by its
- *     bright horizon and glow, so the dome fell under the mean and went as
- *     dark as the ground — a sky darker than the ground it lights.
- *     And a SUN: a small disk of high radiance on the key lamp's own
- *     direction (inside the painted glow; the sky turns with the lamps in an
- *     inspect, so the two stay one sun) — the glint a polished blade catches
- *     as it turns. Its strength is a share of the sky's irradiance, so it does
- *     not depend on the disk's size.
- *  3. The AVERAGE IS HELD: the result is scaled back to the 8-bit picture's
- *     mean luminance. What 1 or 2 added is paid for by everything else going
- *     darker — the shade a metal mirrors is darker now, and that is half of
- *     what makes it read as metal — and a half-rough metal, which sees the
- *     average, stays as bright as it was.
- *
- * The DIFFUSE light is not this picture's at all: see prefilterRanged.
- *
- * Statistics on the CPU from the 8-bit pixels (one pass and a histogram); the
- * per-pixel work in one draw into a half-float target — done per pixel in
- * script it cost 75-125 ms a picture at a phone's speed (4× CPU throttle),
- * most of it pow() and the half-float packing.
- */
-const HDR_RANGE = 32;
-/**
- * The most a photograph is stretched: (Y / mean)^(1 + 2). A picture with
- * little range of its own is a softly lit place, not a compressed bright one:
- * the Italy alley (99th percentile 2.5 × its mean) asked for 2.8 and its
- * shade turned gold to dark brown. The street (1.9), Ancient at night (1.1)
- * and Cobblestone (1.9) are under it.
- */
-const MAX_LIFT = 2;
-/** The painted sky's dome over its ground (see HDR_RANGE, 2): day, and winter over snow. */
-const SKY_GAIN = { day: 8, winter: 4 };
-interface HdrSun {
-  /** Unit direction, in the sky's own frame. */
-  dir: [number, number, number];
-  /** Angular radius, radians. */
-  radius: number;
-  /** Its irradiance as a share of the sky's mean irradiance (π × mean radiance). */
-  share: number;
-  /** Linear, luminance 1. */
-  color: [number, number, number];
-}
-
-/** sRGB 8-bit → linear, once. */
-let srgbLut: Float32Array | null = null;
-function srgbToLinearLut() {
-  if (srgbLut) return srgbLut;
-  srgbLut = new Float32Array(256);
-  for (let i = 0; i < 256; i++) {
-    const v = i / 255;
-    srgbLut[i] = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  }
-  return srgbLut;
-}
-
-const RANGED_FRAGMENT = /* glsl */ `
-uniform sampler2D picture;
-uniform float mean;
-uniform float lift;
-uniform float most;
-uniform float hold;
-uniform float sky;
-uniform vec3 sunDir;
-uniform vec2 sunCos;
-uniform vec3 sunRadiance;
-varying vec2 vUv;
-void main() {
-  vec3 c = texture2D(picture, vUv).rgb;
-  float Y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  if (lift > 0.0 && Y > mean) c *= min(most * mean / Y, pow(Y / mean, lift));
-  // three's equirect: u = atan(z, x) / 2π + 0.5, v = asin(y) / π + 0.5.
-  float phi = (vUv.x - 0.5) * 6.283185307;
-  float lat = (vUv.y - 0.5) * 3.141592654;
-  vec3 d = vec3(cos(lat) * cos(phi), sin(lat), cos(lat) * sin(phi));
-  c *= mix(1.0, sky, smoothstep(-0.02, 0.02, d.y));
-  float t = clamp((dot(d, sunDir) - sunCos.y) / (sunCos.x - sunCos.y), 0.0, 1.0);
-  c += sunRadiance * (t * t * (3.0 - 2.0 * t));
-  gl_FragColor = vec4(c * hold, 1.0);
-}`;
-
-/**
- * The picture with highlight range, as a half-float equirect target (see
- * HDR_RANGE). `picture` is the 8-bit picture as a texture, `rgba` its pixels;
- * `range` stretches it (1), `sky` and `sun` are the painted sky's (2).
- */
-function rangedEquirect(
-  THREE: ThreeBundle["THREE"],
-  renderer: import("three").WebGLRenderer,
-  picture: import("three").Texture,
-  rgba: Uint8ClampedArray,
-  w: number,
-  h: number,
-  { range = 0, sky = 1, sun }: { range?: number; sky?: number; sun?: HdrSun },
-): import("three").WebGLRenderTarget {
-  // Mean and 99th percentile of linear luminance, weighted by solid angle
-  // (cos latitude); a 1024-bin histogram — the input is 8-bit, nothing is over
-  // 1. Every other pixel each way: the pictures are smooth (a gradient, a
-  // blurred photograph), and it is the loop's whole cost.
-  // `split` is the same histogram weighted by the horizon split as well, for
-  // the stretched mean.
-  const lut = srgbToLinearLut();
-  const bins = new Float64Array(1024);
-  const split = new Float64Array(1024);
-  let sumW = 0;
-  let sumY = 0;
-  for (let y = 0; y < h; y += 2) {
-    const lat = (0.5 - (y + 1) / h) * Math.PI;
-    const wt = Math.cos(lat);
-    const e = Math.min(1, Math.max(0, (Math.sin(lat) + 0.02) / 0.04));
-    const ws = wt * (1 + (sky - 1) * e * e * (3 - 2 * e));
-    for (let i = y * w * 4, end = i + w * 4; i < end; i += 8) {
-      const Y = 0.2126 * lut[rgba[i]] + 0.7152 * lut[rgba[i + 1]] + 0.0722 * lut[rgba[i + 2]];
-      const b = Math.min(1023, (Y * 1024) | 0);
-      bins[b] += wt;
-      split[b] += ws;
-      sumY += wt * Y;
-      sumW += wt;
-    }
-  }
-  const mean = Math.max(1e-4, sumY / sumW);
-  let p99 = 1;
-  for (let b = 1023, acc = 0; b >= 0; b--) {
-    acc += bins[b];
-    if (acc >= sumW * 0.01) {
-      p99 = (b + 0.5) / 1024;
-      break;
-    }
-  }
-  const lift = range > 1 && p99 > mean * 1.05 ? Math.min(MAX_LIFT, Math.max(0, Math.log(range) / Math.log(p99 / mean) - 1)) : 0;
-  const most = range * 1.5;
-  // The stretched mean, off the histogram; the sun adds share × mean / 4 to a
-  // mean over the sphere (its irradiance, share × π × mean, over 4π).
-  let stretched = 0;
-  for (let b = 0; b < 1024; b++) {
-    if (!split[b]) continue;
-    const Y = (b + 0.5) / 1024;
-    stretched += split[b] * Y * (lift > 0 && Y > mean ? Math.min((most * mean) / Y, (Y / mean) ** lift) : 1);
-  }
-  stretched = stretched / sumW + (sun ? (sun.share * mean) / 4 : 0);
-  const hold = mean / stretched;
-  // The disk: full radiance inside 0.6 of the radius, a smoothstep in cos to
-  // nothing at 1.4 — soft enough that the sharpest prefiltered level does not
-  // alias it. ∫ profile dΩ = 2π((1 − cosIn) + (cosIn − cosOut) / 2).
-  const cosIn = Math.cos((sun?.radius ?? 0) * 0.6);
-  const cosOut = Math.cos((sun?.radius ?? 0) * 1.4);
-  const disk = 2 * Math.PI * (1 - cosIn + (cosIn - cosOut) / 2);
-  const L = sun ? (sun.share * Math.PI * mean) / disk : 0;
-  const target = new THREE.WebGLRenderTarget(w, h, {
-    type: THREE.HalfFloatType,
-    format: THREE.RGBAFormat,
-    minFilter: THREE.LinearFilter,
-    magFilter: THREE.LinearFilter,
-    generateMipmaps: false,
-    depthBuffer: false,
-    colorSpace: THREE.LinearSRGBColorSpace,
-  });
-  const mat = new THREE.ShaderMaterial({
-    uniforms: {
-      picture: { value: picture },
-      mean: { value: mean },
-      lift: { value: lift },
-      most: { value: most },
-      hold: { value: hold },
-      sky: { value: sky },
-      sunDir: { value: new THREE.Vector3(...(sun?.dir ?? [0, 1, 0])) },
-      sunCos: { value: new THREE.Vector2(sun ? cosIn : 2, sun ? cosOut : 1) },
-      sunRadiance: { value: new THREE.Vector3(...(sun?.color ?? [0, 0, 0])).multiplyScalar(L) },
-    },
-    vertexShader: "varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy * 2.0, 0.0, 1.0); }",
-    fragmentShader: RANGED_FRAGMENT,
-    depthTest: false,
-    depthWrite: false,
-    blending: THREE.NoBlending,
-  });
-  drawQuad(THREE, renderer, mat, target);
-  mat.dispose();
-  target.texture.mapping = THREE.EquirectangularReflectionMapping;
-  return target;
-}
-
-/** One full-target draw of `mat` (its vertex shader puts the unit plane over clip space). */
-function drawQuad(
-  THREE: ThreeBundle["THREE"],
-  renderer: import("three").WebGLRenderer,
-  mat: import("three").Material,
-  target: import("three").WebGLRenderTarget,
-) {
-  const quad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
-  quad.frustumCulled = false;
-  const prevTarget = renderer.getRenderTarget();
-  const prevAutoClear = renderer.autoClear;
-  renderer.autoClear = false;
-  renderer.setRenderTarget(target);
-  renderer.render(quad, new THREE.OrthographicCamera());
-  renderer.setRenderTarget(prevTarget);
-  renderer.autoClear = prevAutoClear;
-  quad.geometry.dispose();
-}
-
-/**
- * THE DIFFUSE LIGHT STAYS THE 8-BIT PICTURE'S — exactly.
- *
- * Holding the average (HDR_RANGE, 3) is not holding the diffuse light: a
- * rough surface lights by a cosine lobe, and a sky made brighter lights every
- * surface that faces it more, whatever the average does. Holding the
- * irradiance from every direction in the picture itself was tried (order-2
- * spherical harmonics, the irradiance basis, solved to 0.1%) and it undoes
- * the work: a photograph's sky is as wide as the lobe, so the hold dimmed it
- * back to within a few percent of the 8-bit sky and lit the ground up to 4×
- * to make up for it — the reflections came out no livelier than before.
- *
- * So the two are taken apart where three already keeps them apart. A PMREM is
- * a stack of prefiltered levels; a material's roughness picks the level its
- * reflection is read from, and the DIFFUSE light is read from the roughest
- * one (getIBLIrradiance samples roughness 1, mip -2), the next one up serving
- * roughness 0.8. Both pictures are prefiltered, and those two roughest levels
- * are copied from the 8-bit picture's into the HDR one's. A matte surface —
- * cloth, leather, an agent, the white print on a painted gun — and the sheen
- * on it read exactly the light the presets were tuned under (measured: the
- * roughest level's mean over the sphere identical to four digits); from 0.8 up
- * the reflection is the 8-bit picture's too; below it the HDR levels take
- * over, smoothly — the shader blends the two levels either side of a
- * roughness, and the two pictures share their average. Metal at 0.25 sees
- * the sun and the sky.
- *
- * Where those levels are is three's cubeUV layout (cube_uv_reflection_fragment,
- * bilinearCubeUV): every level smaller than 16 texels is a 16-texel tile,
- * 48 × 32, along one row at y = 4 × (cube − 16); mip m sits at x = 48 × (4 − m),
- * so -1 and -2 are x 240-335.
- */
-function prefilterRanged(
-  THREE: ThreeBundle["THREE"],
-  renderer: import("three").WebGLRenderer,
-  ldr: import("three").Texture,
-  hdr: import("three").Texture,
-): import("three").Texture {
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const into = pmrem.fromEquirectangular(hdr);
-  const from = pmrem.fromEquirectangular(ldr);
-  pmrem.dispose();
-  const x = 48 * 5;
-  const y = 4 * (from.height / 4 - 16);
-  const mat = new THREE.ShaderMaterial({
-    uniforms: { src: { value: from.texture }, size: { value: new THREE.Vector2(from.width, from.height) } },
-    vertexShader: "void main() { gl_Position = vec4(position.xy * 2.0, 0.0, 1.0); }",
-    fragmentShader: "uniform sampler2D src; uniform vec2 size; void main() { gl_FragColor = texture2D(src, gl_FragCoord.xy / size); }",
-    depthTest: false,
-    depthWrite: false,
-    blending: THREE.NoBlending,
-  });
-  into.viewport.set(x, y, 96, 32);
-  into.scissor.set(x, y, 96, 32);
-  into.scissorTest = true;
-  drawQuad(THREE, renderer, mat, into);
-  // As PMREMGenerator leaves its target.
-  into.viewport.set(0, 0, into.width, into.height);
-  into.scissor.set(0, 0, into.width, into.height);
-  into.scissorTest = false;
-  mat.dispose();
-  from.dispose();
-  return into.texture;
-}
-
-/**
- * The painted sky's sun: on the CS2 key lamp's direction (2, 3, 4) — inside
- * the glow, 17° from its centre — in the key's colour (0xfff5ec, linear, at
- * luminance 1), 5° across. Winter's is behind thicker cloud: wider, half as
- * strong, white.
- */
-const KEY_DIR: [number, number, number] = [2 / Math.sqrt(29), 3 / Math.sqrt(29), 4 / Math.sqrt(29)];
-const daylightSun = (winter: boolean): HdrSun =>
-  winter
-    ? { dir: KEY_DIR, radius: (4 * Math.PI) / 180, share: 0.2, color: [1, 1, 1] }
-    : { dir: KEY_DIR, radius: (2.5 * Math.PI) / 180, share: 0.4, color: [1 / 0.9265, 0.9131 / 0.9265, 0.8388 / 0.9265] };
-
-/**
- * Whether a mount's reflections get highlight range: a live viewer's do. A
- * card bake keeps the 8-bit pictures, so a card store baked under the daylight
- * rig — a server's BAKE_ENVIRONMENT may name it, and the dev deployment's does
- * — never changes under its cache. `?envhdr=0` turns it off, to compare.
- */
-const envRangeFor = (opts?: ViewerOpts): EnvRange => (opts?.still || !debugNumber("envhdr", 1) ? "ldr" : "hdr");
 
 /**
  * The DAYLIGHT rig's sky (to light by) and haze (to stand behind), generated.
@@ -806,22 +486,14 @@ const envRangeFor = (opts?: ViewerOpts): EnvRange => (opts?.still || !debugNumbe
  * is a flat box with nothing for metal to mirror), and the game's own vanity
  * panoramas are not on every mount, so both are painted here: a vertical
  * gradient with a soft bright patch where an overcast sun would be, prefiltered
- * once per context like the HDRI. A live viewer's sky also gets a sun in that
- * patch and the range to show it (HDR_RANGE).
+ * once per context like the HDRI.
  */
 type DaylightTone = "day" | "winter";
 const daylightTone = (d: ViewerEnvironment["daylight"]): DaylightTone => (d === "winter" ? "winter" : "day");
-function getDaylight(
-  THREE: ThreeBundle["THREE"],
-  renderer: import("three").WebGLRenderer,
-  tone: DaylightTone = "day",
-  range: EnvRange = "ldr",
-): { env: import("three").Texture; plate: import("three").Texture } {
+function getDaylight(THREE: ThreeBundle["THREE"], renderer: import("three").WebGLRenderer, tone: DaylightTone = "day") {
   const gl = sharedGL;
-  const own = !!gl && gl.renderer === renderer;
-  const set = own ? gl!.daylight?.[tone] : undefined;
-  const have = set?.env[range];
-  if (set && have) return { env: have, plate: set.plate };
+  const have = gl && gl.renderer === renderer ? gl.daylight?.[tone] : undefined;
+  if (have) return have;
   const paint = (w: number, h: number, stops: [number, string][], glow?: { x: number; y: number; r: number; a: number }) => {
     const c = document.createElement("canvas");
     c.width = w;
@@ -838,9 +510,6 @@ function getDaylight(
       ctx.fillStyle = rg;
       ctx.fillRect(0, 0, w, h);
     }
-    return c;
-  };
-  const canvasTexture = (c: HTMLCanvasElement) => {
     const t = new THREE.CanvasTexture(c);
     t.colorSpace = THREE.SRGBColorSpace;
     return t;
@@ -853,7 +522,7 @@ function getDaylight(
   // patch behind thicker cloud. The haze behind it is the same shape in cool
   // greys. Authored the same ~12% under, for the same 1.25 exposure.
   const winter = tone === "winter";
-  const skyCanvas = paint(
+  const sky = paint(
     512,
     256,
     winter
@@ -873,57 +542,36 @@ function getDaylight(
         ],
     winter ? { x: 0.62, y: 0.32, r: 0.2, a: 0.5 } : { x: 0.62, y: 0.3, r: 0.16, a: 0.85 },
   );
-  const sky = canvasTexture(skyCanvas);
   sky.mapping = THREE.EquirectangularReflectionMapping;
-  let ranged: import("three").WebGLRenderTarget | null = null;
-  if (range === "hdr") {
-    try {
-      const px = skyCanvas.getContext("2d")!.getImageData(0, 0, 512, 256).data;
-      ranged = rangedEquirect(THREE, renderer, sky, px, 512, 256, { sky: SKY_GAIN[tone], sun: daylightSun(winter) });
-    } catch {
-      ranged = null; // the 8-bit sky, as before
-    }
-  }
-  let env: import("three").Texture;
-  if (ranged) env = prefilterRanged(THREE, renderer, sky, ranged.texture);
-  else {
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    env = pmrem.fromEquirectangular(sky).texture;
-    pmrem.dispose();
-  }
-  ranged?.dispose();
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const env = pmrem.fromEquirectangular(sky).texture;
+  pmrem.dispose();
   sky.dispose();
   // The haze behind the item: what the menu scene reads as once it is out of
   // focus — sky at the top, the bright horizon a little above centre, warm
   // ground below.
   // Authored ~12% under the target: it is drawn through the daylight rig's
   // 1.25 exposure, and measured on screen it then lands on the game's haze.
-  const plate =
-    set?.plate ??
-    canvasTexture(
-      paint(
-        1024,
-        576,
-        winter
-          ? [
-              [0, "#6c7883"],
-              [0.42, "#97a2ab"],
-              [0.6, "#9ba2a8"],
-              [1, "#737a81"],
-            ]
-          : [
-              [0, "#70797f"],
-              [0.42, "#959ca0"],
-              [0.6, "#929390"],
-              [1, "#6f6b64"],
-            ],
-      ),
-    );
-  if (own) {
-    const into = ((gl!.daylight ??= {})[tone] ??= { plate, env: {} });
-    into.env[range] = env;
-  }
-  return { env, plate };
+  const plate = paint(
+    1024,
+    576,
+    winter
+      ? [
+          [0, "#6c7883"],
+          [0.42, "#97a2ab"],
+          [0.6, "#9ba2a8"],
+          [1, "#737a81"],
+        ]
+      : [
+          [0, "#70797f"],
+          [0.42, "#959ca0"],
+          [0.6, "#929390"],
+          [1, "#6f6b64"],
+        ],
+  );
+  const daylight = { env, plate };
+  if (gl && gl.renderer === renderer) (gl.daylight ??= {})[tone] = daylight;
+  return daylight;
 }
 
 /**
@@ -935,19 +583,16 @@ function getDaylight(
  * seam meets itself. Prefiltered, that reads as "this place": its colour, its
  * bright side, its dark ground. Glossy metal mirrors a smeared copy of the
  * scene rather than the true room behind the camera — which nothing short of a
- * real panorama could give, and a blurred backdrop never contradicts. A live
- * viewer's copy gets the highlight range the screenshot's 8 bits lost (HDR_RANGE).
+ * real panorama could give, and a blurred backdrop never contradicts.
  */
 function getBackdropEnv(
   THREE: ThreeBundle["THREE"],
   renderer: import("three").WebGLRenderer,
   url: string,
   plate: import("three").Texture,
-  range: EnvRange = "ldr",
 ): import("three").Texture {
   const gl = sharedGL;
-  const key = `${range} ${url}`;
-  const cached = gl?.renderer === renderer ? gl.backdropEnvs?.get(key) : undefined;
+  const cached = gl?.renderer === renderer ? gl.backdropEnvs?.get(url) : undefined;
   if (cached) return cached;
   const img = plate.image as CanvasImageSource;
   const c = document.createElement("canvas");
@@ -963,26 +608,11 @@ function getBackdropEnv(
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.mapping = THREE.EquirectangularReflectionMapping;
-  let ranged: import("three").WebGLRenderTarget | null = null;
-  if (range === "hdr") {
-    try {
-      ranged = rangedEquirect(THREE, renderer, tex, ctx.getImageData(0, 0, 1024, 512).data, 1024, 512, { range: HDR_RANGE });
-    } catch {
-      // A tainted canvas — a photograph served without CORS: the 8-bit
-      // reflections then, as before.
-      ranged = null;
-    }
-  }
-  let env: import("three").Texture;
-  if (ranged) env = prefilterRanged(THREE, renderer, tex, ranged.texture);
-  else {
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    env = pmrem.fromEquirectangular(tex).texture;
-    pmrem.dispose();
-  }
-  ranged?.dispose();
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const env = pmrem.fromEquirectangular(tex).texture;
+  pmrem.dispose();
   tex.dispose();
-  if (gl && gl.renderer === renderer) (gl.backdropEnvs ??= new Map()).set(key, env);
+  if (gl && gl.renderer === renderer) (gl.backdropEnvs ??= new Map()).set(url, env);
   return env;
 }
 function loadSceneEnvironment(
@@ -6033,16 +5663,13 @@ async function buildViewer(
   // The daylight rig lights by its own painted sky (getDaylight), and sets its
   // own exposure — read by drawFrame, since the renderer is shared and every
   // other viewer on the page has a say in it too.
-  // A live viewer reflects the painted sky and the photographs with highlight
-  // range; a card bake the 8-bit originals (envRangeFor).
-  const envRange = envRangeFor(opts);
-  if (rig.daylight) scene.environment = getDaylight(THREE, renderer, daylightTone(rig.daylight), envRange).env;
+  if (rig.daylight) scene.environment = getDaylight(THREE, renderer, daylightTone(rig.daylight)).env;
   // A photographed scene is AWAITED here, before anything draws: otherwise the
   // first frames reflect the studio sunset and swap to the scene a beat later,
   // and a card baked under such a rig could catch the wrong one. One small image
   // shipped with the bundle, cached after the first viewer.
   const mountPhoto = rig.backdrop ? await loadPlate(THREE, rig.backdrop.image) : null;
-  if (mountPhoto && rig.backdrop) scene.environment = getBackdropEnv(THREE, renderer, rig.backdrop.image, mountPhoto, envRange);
+  if (mountPhoto && rig.backdrop) scene.environment = getBackdropEnv(THREE, renderer, rig.backdrop.image, mountPhoto);
   // The studio HDRI is awaited the same way, for the same reason: a studio rig
   // (every card bake) or a scene whose photograph did not load lights by it.
   // Its download started at the top of this build — see loadStudioHdr.
@@ -16975,7 +16602,7 @@ async function buildViewer(
   // 2026-12-08): no photograph or haze in front of it first. They still light
   // the item until the scene's own reflections arrive; they are only not drawn.
   const standInHidden = (r: ViewerEnvironment) => !!r.vanity && !opts?.noBackdrop;
-  if (rig.daylight && !opts?.still && !standInHidden(rig)) setBackdrop(getDaylight(THREE, renderer, daylightTone(rig.daylight), envRange).plate, true);
+  if (rig.daylight && !opts?.still && !standInHidden(rig)) setBackdrop(getDaylight(THREE, renderer, daylightTone(rig.daylight)).plate, true);
   /**
    * A PHOTOGRAPHED scene: fetched (it ships with the bundle, so it is one cached
    * request), then made both the reflections and — live only — the backdrop.
@@ -16989,7 +16616,7 @@ async function buildViewer(
       // A 3D scene already up (a cached one is up at once) outranks its
       // stand-in photograph.
       if (disposed || rigKey !== r.key || !plate || vanityNow) return;
-      scene.environment = getBackdropEnv(THREE, renderer, b.image, plate, envRange);
+      scene.environment = getBackdropEnv(THREE, renderer, b.image, plate);
       if (!opts?.still && !standInHidden(r)) setBackdrop(plate, true, b.blur);
     });
   }
@@ -17385,7 +17012,7 @@ async function buildViewer(
       void loadPlate(THREE, b.image).then((plate) => {
         if (plate && !disposed && rigKey === r.key && !vanityNow) setBackdrop(plate, true, b.blur);
       });
-    } else if (r.daylight) setBackdrop(getDaylight(THREE, renderer, daylightTone(r.daylight), envRange).plate, true);
+    } else if (r.daylight) setBackdrop(getDaylight(THREE, renderer, daylightTone(r.daylight)).plate, true);
   }
   const previewFor = (r: ViewerEnvironment, live: () => boolean, map: string, pick?: VanityPick) =>
     void previewVanity(map, pick).then((p) => {
@@ -17644,7 +17271,7 @@ async function buildViewer(
       setBackdrop(null, false);
       applyPhotoBackdrop(next);
     } else if (next.daylight) {
-      const day = getDaylight(THREE, renderer, daylightTone(next.daylight), envRange);
+      const day = getDaylight(THREE, renderer, daylightTone(next.daylight));
       scene.environment = day.env;
       setBackdrop(standInHidden(next) ? null : day.plate, true);
     } else {
