@@ -197,6 +197,25 @@ function stop() {
 }
 onBeforeUnmount(stop);
 
+/**
+ * A card the pointer rests on: its 3D scene starts building (viewer3d
+ * prewarmScene, kept a while after), so the pick that follows finds it built
+ * or partway — a build is ~1.7 s of work in WebKit even from the HTTP cache,
+ * and the pick used to start it. Not on a phone (a scene is 100-280 MB) and
+ * not for the scenery already on.
+ */
+let warmTimer: ReturnType<typeof setTimeout> | undefined;
+function warmScenery(e: ViewerEnvironment) {
+  clearTimeout(warmTimer);
+  if (e.key === current.value || (!e.vanity && e.scenery !== "3d") || matchMedia("(pointer: coarse)").matches) return;
+  warmTimer = setTimeout(() => {
+    void import("../viewer3dLazy")
+      .then((m) => m.viewer3d())
+      .then((v) => v.prewarmScene(e.key))
+      .catch(() => {});
+  }, 120);
+}
+onBeforeUnmount(() => clearTimeout(warmTimer));
 function pick(e: ViewerEnvironment) {
   setChoice("env", e.key);
   // A 3D scene's camera pad belongs to the scene it was opened on.
@@ -225,6 +244,7 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
       :title="`Scenery — ${currentEnv.label}`"
       aria-haspopup="dialog"
       :aria-expanded="open"
+      data-role="scenery-toggle"
       @click="open = !open"
     >
       <ImageIcon class="h-3.5 w-3.5 flex-none" />
@@ -277,7 +297,10 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
                 }"
                 :title="e.hint"
                 :aria-pressed="e.key === current"
+                :data-scenery="e.key"
                 @click="pick(e)"
+                @pointerenter="warmScenery(e)"
+                @focus="warmScenery(e)"
               >
                 <!-- Bottom shade for the name; lifts a little on hover. -->
                 <span

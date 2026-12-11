@@ -1801,6 +1801,18 @@ export const REVEAL_MS = 2200;
 const WIPE_MS = 1100;
 /** How long a hand-over's still takes to fade under what follows it. */
 const STILL_FADE_MS = 1200;
+/**
+ * A SCENE THAT CAME QUICKLY IS NOT HELD TO THE WIREFRAME'S PACE (load-time
+ * budget, 2026-12-11). Arriving within QUICK_AFTER_MS of its wireframe's
+ * start (built ahead: the session's pinned scenery, a Scenery card the
+ * pointer rested on), it rises in over QUICK_WIPE_MS on its own and the last
+ * scenery's still fades as fast: the slow pace is for a scene that is still
+ * loading, where the wireframe has something to show for the wait. Measured
+ * before: a switch to a scene ready at 0.2 s was fully in at 2.6 s.
+ */
+const QUICK_AFTER_MS = 800;
+const QUICK_WIPE_MS = 200;
+const QUICK_STILL_MS = 200;
 /** A frame this late (ms) counts as a hitch the rise waits out (update). */
 const HITCH_MS = 50;
 /** The sky's height map (skyMat): its size, and the steps down the screen
@@ -1881,6 +1893,10 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
     const lo = from - WIPE_SOFT;
     // Over the top by more than the soft edge and the rounding take off.
     const hi = to + WIPE_SOFT + 0.4;
+    if (quickWipe) {
+      const t = (now - wipeStart) / QUICK_WIPE_MS;
+      return { front: lo + (hi - lo) * easeInOut(t), done: t >= 1 };
+    }
     const own = lo + (hi - lo) * easeInOut((now - wipeStart) / WIPE_MS);
     const end = revealStart + REVEAL_MS;
     const close = easeInOut((now - (end - WIPE_CLOSE[0])) / (WIPE_CLOSE[0] + WIPE_CLOSE[1]));
@@ -2154,6 +2170,11 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
    */
   let rtStill: ThreeNS.WebGLRenderTarget | null = null;
   let stillStart = 0;
+  /** How long the still up now takes to fade (QUICK_STILL_MS when what
+   *  follows it came quickly). */
+  let stillMs = STILL_FADE_MS;
+  /** The rise under way is a quick one (QUICK_AFTER_MS). */
+  let quickWipe = false;
   /** The frame drawn last is up as a still (freeze), not yet handed on. */
   let frozen = false;
   const dropStill = () => {
@@ -2234,6 +2255,8 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
           quadMat.uniforms.uStill.value = 1;
           quadMat.uniforms.uStillMix.value = isPreview(next) ? 0 : 1;
           stillStart = performance.now();
+          // Straight to a scene that is ready: no wait to fade through.
+          stillMs = isPreview(next) ? STILL_FADE_MS : QUICK_STILL_MS;
         }
       }
       if (next !== v) {
@@ -2242,6 +2265,13 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
         const fromPreview = isPreview(v) && !!next && !isPreview(next) && v.map === next.map;
         wipeFrom = fromPreview ? (v as VanityPreview) : null;
         wipeStart = performance.now();
+        quickWipe = fromPreview && wipeStart - revealStart < QUICK_AFTER_MS;
+        // A still from the last scenery goes with the quick rise, not after it.
+        if (quickWipe && rtStill) {
+          const left = Math.max(0, stillMs - (wipeStart - stillStart));
+          stillStart = wipeStart - (QUICK_STILL_MS - Math.min(left, QUICK_STILL_MS));
+          stillMs = QUICK_STILL_MS;
+        }
         lastTick = 0;
         if (!wipeFrom) endWipe();
         // A new wireframe starts rising.
@@ -2355,7 +2385,7 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
       const revealT = isPreview(v) ? Math.min(1, (now - revealStart) / REVEAL_MS) : 1;
       // The still's fade is the quad's alone: no new frame of the stage.
       if (rtStill) {
-        const left = 1 - easeInOut((now - stillStart) / STILL_FADE_MS);
+        const left = 1 - easeInOut((now - stillStart) / stillMs);
         if (left > 0) quadMat.uniforms.uStill.value = left;
         else dropStill();
       }
