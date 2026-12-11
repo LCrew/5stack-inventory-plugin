@@ -1825,8 +1825,17 @@ app.get<{ Querystring: { image?: string } }>("/api/catalog/charm-model", async (
   return { charm, shading: charm ? await getCharmShading() : {} };
 });
 
-app.get<{ Params: { model: string } }>("/api/catalog/sticker-bounds/:model", async (request) => {
+// Cacheable for good when the client stamps the extraction version it holds
+// (`?v=`, withAssetVersion in src/api.ts) and that is this mount's version:
+// everything below is read from what that extraction wrote, so a new one
+// changes the URL. The viewer waits on this answer before it builds a weapon,
+// and unstamped it was an origin round trip on every session's first open.
+// Any other `v` (a tab from before the last extraction) or none: as before,
+// no Cache-Control.
+app.get<{ Params: { model: string }; Querystring: { v?: string } }>("/api/catalog/sticker-bounds/:model", async (request, reply) => {
   const model = request.params.model;
+  const v = request.query?.v;
+  if (typeof v === "string" && v && v === (await assetVersion())) reply.header("Cache-Control", IMMUTABLE);
   const [bounds, slots, charmQuads, masks] = await Promise.all([
     Promise.resolve(getStickerBounds(model)),
     getStickerMarkup(model),

@@ -795,7 +795,11 @@ const stickerGeomCache = new Map<string, Promise<StickerGeometry>>();
 export function fetchStickerGeometry(model: string): Promise<StickerGeometry> {
   let cached = stickerGeomCache.get(model);
   if (!cached) {
-    cached = request<StickerGeometry>(`/catalog/sticker-bounds/${encodeURIComponent(model)}`)
+    // Stamped with the extraction version like an asset: the backend answers a
+    // stamp that matches its mount as cacheable for good, so a later session
+    // has this from its own cache instead of waiting on the origin before the
+    // viewer can build the weapon. Unstamped (catalog not in yet): as before.
+    cached = request<StickerGeometry>(withAssetVersion(`/catalog/sticker-bounds/${encodeURIComponent(model)}`))
       .then((r) => ({
         bounds: r.bounds ?? null,
         slots: r.slots ?? [],
