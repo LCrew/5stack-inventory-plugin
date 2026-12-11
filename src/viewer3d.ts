@@ -5699,6 +5699,11 @@ async function buildViewer(
           legacy: !!opts?.legacyPaint,
           painted: !!weaponPaint,
           bare: !!opts?.outline,
+          // An AGENT's are (LCrew fork, 2026-12-11): 22 lossless pictures,
+          // its gloves' and arms' among them, and no composite whose inputs
+          // they would queue beside; decoded on the main thread they were
+          // ~0.57 s of a WebKit open from the HTTP cache.
+          ...(kind === "agent" ? { pixels: true } : {}),
           // NOT decoded in the workers (GltfVariant.pixels), though nothing
           // draws a weapon's images into a canvas: tried 2026-12-10, the
           // weapon's two maps then queued in the workers beside the paint
