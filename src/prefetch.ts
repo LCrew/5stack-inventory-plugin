@@ -82,6 +82,9 @@ export interface PrefetchSubject {
   wear?: number | null;
   seed?: number | null;
   charm?: { image?: string | null } | null;
+  /** An agent's: any at all keeps its colour maps the originals
+   *  (GltfVariant.keepColour), which is a different set of files to warm. */
+  patches?: unknown[] | null;
 }
 
 const LANE: Record<WarmReason, Lane> = { open: URGENT, edit: URGENT, hover: HOVER, idle: IDLE };
@@ -268,7 +271,22 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, buil
   // variant is what decides which GLB textures are worth fetching at all.
   const weaponPaint = target.kind === "weapon" ? item.paintMaterial ?? null : null;
   const legacy = !!item.legacyPaint;
-  const jobs: Promise<unknown>[] = [warmModel(target.model, { legacy, painted: !!weaponPaint }, lane, intent)];
+  // As buildViewer asks for it: a painted glove's GLB for its shape alone (its
+  // item view draws none of its pictures), a patched agent's colour maps as
+  // extracted.
+  const jobs: Promise<unknown>[] = [
+    warmModel(
+      target.model,
+      {
+        legacy,
+        painted: !!weaponPaint,
+        ...(target.kind === "glove" && item.paintMaterial ? { bare: true } : {}),
+        ...(target.kind === "agent" && s.patches?.some(Boolean) ? { keepColour: true } : {}),
+      },
+      lane,
+      intent,
+    ),
+  ];
   if (target.kind === "weapon") {
     // Awaited by every weapon mount before the viewer even starts.
     jobs.push(warmCall(`stickers:${target.model}`, lane, intent, () => fetchStickerGeometry(target.model)));
@@ -433,7 +451,7 @@ async function warmGlovePaint(material: string, lane: Lane, intent: Intent) {
   await warmCall(`glovepaint:${material}`, lane, intent, () => v.loadGlovePaintDef(material));
   const legacy = await v.loadGlovePaintDef(material);
   let urls: string[] = [];
-  if (legacy) urls = v.gloveTextureUrls(legacy);
+  if (legacy) urls = await v.gloveTextureUrls(legacy);
   else {
     await warmCall(`glovemodern:${material}`, lane, intent, () => v.loadGloveModernDef(material));
     const modern = await v.loadGloveModernDef(material);

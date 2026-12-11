@@ -1030,6 +1030,16 @@ export interface GltfVariant {
    * and every caller of a model that may ask for it can take either.
    */
   pixels?: boolean;
+  /**
+   * Every BASE COLOUR (and emissive) map as extracted, never a copy; the
+   * rest from their copies as usual. An agent mounted with patches: those are
+   * drawn into its base colour, in a target the size of the map they come
+   * from (agentPatches.ts), and a target made from a copy would stay the
+   * copy's however far the zoom went — the originals of its normal and ORM
+   * maps still come in on a zoom, its patched colour could not. Part of the
+   * cache key.
+   */
+  keepColour?: boolean;
 }
 
 /** The agent mesh first person takes (see GltfVariant.sleeve). Same test as
@@ -1174,13 +1184,13 @@ function gltfTextureUrl(url: string, drop: Set<string>, full: boolean): string {
 /** The texture URLs a parse of this GLB will request, spelled exactly as the
  *  URL modifier spells them. Only the relative URIs the extraction writes;
  *  anything else is left to the loader. */
-function keptTextureUrls(json: Record<string, unknown>, drop: Set<string>, full: boolean): string[] {
+function keptTextureUrls(json: Record<string, unknown>, drop: Set<string>, full: boolean, keep?: Set<string>): string[] {
   const base = `${getAssetOrigin()}/models/`;
   const out: string[] = [];
   for (const img of (json as { images?: { uri?: string }[] }).images ?? []) {
     const uri = img.uri;
     if (!uri || /^([a-z][a-z0-9+.-]*:|\/)/i.test(uri)) continue;
-    const url = gltfTextureUrl(base + uri, drop, full);
+    const url = gltfTextureUrl(base + uri, drop, full || !!keep?.has(gltfTextureFile(base + uri)));
     if (url !== BLANK_PNG) out.push(url);
   }
   return out;
@@ -1195,10 +1205,29 @@ function keptTextureUrls(json: Record<string, unknown>, drop: Set<string>, full:
  */
 export async function gltfTextureUrls(buf: ArrayBuffer, variant: GltfVariant): Promise<string[]> {
   const json = glbJson(buf);
-  if (!json) return [];
+  if (!json || variant.bare) return [];
   // The 2048 copies are what a mount fetches: know which exist before naming them.
   if (!variant.full) await loadSidecars("models");
-  return keptTextureUrls(json, discardableImages(json, variant), !!variant.full);
+  return keptTextureUrls(json, discardableImages(json, variant), !!variant.full, keptOriginals(json, variant));
+}
+
+/** The image files a parse of `variant` loads as extracted whatever copies
+ *  there are (GltfVariant.keepColour): every base colour and emissive map. */
+function keptOriginals(json: Record<string, unknown>, variant: GltfVariant): Set<string> {
+  const out = new Set<string>();
+  if (!variant.keepColour) return out;
+  const j = json as { images?: { uri?: string }[]; textures?: { source?: number }[]; materials?: Record<string, unknown>[] };
+  const file = (t: unknown) => {
+    const idx = (t as { index?: number } | undefined)?.index;
+    const src = idx == null ? null : j.textures?.[idx]?.source;
+    const uri = src == null ? null : j.images?.[src]?.uri;
+    if (uri) out.add(gltfTextureFile(uri));
+  };
+  for (const m of j.materials ?? []) {
+    file((m.pbrMetallicRoughness as { baseColorTexture?: unknown } | undefined)?.baseColorTexture);
+    file(m.emissiveTexture);
+  }
+  return out;
 }
 
 /**
@@ -1445,7 +1474,7 @@ const gltfCache = new ParseCache<Gltf>(GLTF_CACHE_MAX, GLTF_CACHE_BYTES);
 const variantHasCopies = new Map<string, boolean>();
 /** The parse for `model`, leased to `hold` — release that when done with it. */
 function leaseGltf(model: string, variant: GltfVariant, hold: ParseHold): Promise<Gltf> {
-  const copiesKey = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.sleeve ? "|sleeve" : ""}`;
+  const copiesKey = `${model}|${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.sleeve ? "|sleeve" : ""}${variant.keepColour ? "|kc" : ""}`;
   // THE OTHER HALF OF THIS VARIANT IS PARSING, and has not yet said whether
   // `full` loads anything different (variantHasCopies, set as its GLB is
   // read): wait for it rather than start a second parse beside it — on a
@@ -1511,12 +1540,20 @@ function leaseGltfNow(model: string, variant: GltfVariant, hold: ParseHold, copi
     // Whether `full` changes anything for this variant: only a KEPT texture
     // with a copy loads differently. keptTextureUrls(…, true) names the
     // originals, version stamp included, which is how sidecarUrl wants them.
-    if (json && !variant.bare) variantHasCopies.set(copiesKey, keptTextureUrls(json, drop, true).some((u) => !!sidecarUrl(u)));
+    // A texture kept as extracted (GltfVariant.keepColour) loads the same
+    // either way, so it does not count.
+    const originals = json ? keptOriginals(json, variant) : new Set<string>();
+    if (json && !variant.bare) {
+      variantHasCopies.set(
+        copiesKey,
+        keptTextureUrls(json, drop, true).some((u) => !originals.has(gltfTextureFile(u)) && !!sidecarUrl(u)),
+      );
+    }
     // Textures a warm is still downloading are waited for rather than asked
     // for a second time — the modifier below can only hand over what is
     // already held. Free when nothing was warmed.
     const parse = async (): Promise<Gltf> => {
-      if (json) await settlePrefetched(keptTextureUrls(json, drop, !!variant.full));
+      if (json) await settlePrefetched(keptTextureUrls(json, drop, !!variant.full, originals));
       /** Filename -> original URL, for every texture loaded from its 2048 copy. */
       const copies = new Map<string, string>();
       /** What the loader was handed for a copy -> that filename. */
@@ -1530,7 +1567,7 @@ function leaseGltfNow(model: string, variant: GltfVariant, hold: ParseHold, copi
       manager.setURLModifier((url) => {
         const original = gltfTextureUrl(url, drop, true);
         if (original === BLANK_PNG || /^(data|blob):/.test(original)) return original;
-        const out = variant.full ? original : gltfTextureUrl(url, drop, false);
+        const out = variant.full || originals.has(gltfTextureFile(url)) ? original : gltfTextureUrl(url, drop, false);
         // A warmed texture loads from its held bytes, through the same loader.
         const src = prefetchedUrlSync(out) ?? out;
         if (out !== original) {
@@ -5525,13 +5562,15 @@ async function buildViewer(
   // or by mountViewer's undo when the build dies first. See leaseGltf.
   const gltfHold = parseHold();
   mounted.undo.push(gltfHold.release);
-  // Three kinds of mount read every texture as extracted, never a 2048 copy
+  // Two kinds of mount read every texture as extracted, never a copy
   // (GltfVariant.full): a `still` one, which is a card bake and must be the
-  // picture it always was; a first-person one, which holds the weapon and the
-  // gloves a hand's width from the eye, where the copies would show; and an
-  // agent mounted with patches, whose maps are redrawn into a target the size
-  // of the texture they come from (agentPatches.ts) and then replace it — a
-  // target made from a copy would stay 2048 however far the zoom went.
+  // picture it always was; and a first-person one, which holds the weapon and
+  // the gloves a hand's width from the eye, where the copies would show. An
+  // agent mounted with patches reads its BASE COLOUR maps as extracted
+  // (GltfVariant.keepColour), the rest from copies: its patches are redrawn
+  // into a target the size of the colour map they come from (agentPatches.ts)
+  // and then replace it — a target made from a copy would stay the copy's size
+  // however far the zoom went.
   //
   // NOT A CARD BAKE ON A PHONE. There the bake reads the 2048 copies like
   // every viewer, and so shares their parse: the originals are 85 MB a map on
@@ -5545,7 +5584,7 @@ async function buildViewer(
   // NOR FIRST PERSON ON A PHONE, for the same memory: an unpainted weapon's
   // originals there were a second parse beside the item view's copies, with
   // the arms, the sleeve and a finish's normal map read as originals too.
-  const fullTextures = !!(((opts?.still || opts?.firstPerson) && !COARSE_POINTER) || opts?.patches?.some(Boolean));
+  const fullTextures = !!((opts?.still || opts?.firstPerson) && !COARSE_POINTER);
   /**
    * THE WEAPON IN FIRST PERSON STARTS FROM THE ITEM VIEW'S COPIES. Its
    * originals are an UNPAINTED weapon's 4096 maps (a painted parse never
@@ -5698,12 +5737,21 @@ async function buildViewer(
         {
           legacy: !!opts?.legacyPaint,
           painted: !!weaponPaint,
-          bare: !!opts?.outline,
+          // Shape only for a painted GLOVE in its item view as well: not one
+          // of its GLB's pictures is drawn. The finish replaces every map on
+          // the glove's own materials (map, roughness/metalness/AO, normal —
+          // see the glove compositor below) and the forearms it is modelled
+          // on are culled (ViewerOpts.gloveArms); a glove that cannot
+          // composite refuses the mount rather than show them. They were
+          // ~6 MB of every glove's first open (Hand Wraps: the arm's colour,
+          // normal and ORM maps and the glove's own normal and ORMs),
+          // downloaded, decoded and uploaded to draw nothing.
+          bare: !!opts?.outline || (kind === "glove" && !!opts?.paintMaterial && !opts?.gloveArms),
           // An AGENT's are (LCrew fork, 2026-12-11): 22 lossless pictures,
           // its gloves' and arms' among them, and no composite whose inputs
           // they would queue beside; decoded on the main thread they were
           // ~0.57 s of a WebKit open from the HTTP cache.
-          ...(kind === "agent" ? { pixels: true } : {}),
+          ...(kind === "agent" ? { pixels: true, keepColour: !!opts?.patches?.some(Boolean) } : {}),
           // NOT decoded in the workers (GltfVariant.pixels), though nothing
           // draws a weapon's images into a canvas: tried 2026-12-10, the
           // weapon's two maps then queued in the workers beside the paint

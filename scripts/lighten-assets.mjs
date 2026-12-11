@@ -48,6 +48,8 @@
 //   texture-sidecars  <root>/lod2k/<path> — a 2048 copy of every model texture,
 //                and every paint normal map, that is larger — listed in
 //                <root>/lod2k/manifest.json. See "texture-sidecars" below.
+//                Also models/lite/<path>: lighter copies of agents' and
+//                gloves' textures (2026-12-11, "LITE COPIES" below).
 //
 // A fourth, LCrew fork (no version bump: it only adds files and a meta.json
 // field older clients ignore):
@@ -723,6 +725,32 @@ async function cmdInputsWebp() {
 // (g_tNormal). The rest of a paint's textures are compositor inputs, which
 // must stay the originals: the composite is stored and shared, and card bakes
 // are made from it. `--paints-scope all` copies every paint texture anyway.
+// ONE EXCEPTION, LCrew fork (2026-12-11): a glove finish's g_tSurface, the
+// glove model's own curvature/AO map — 4096² on eleven gloves, 8.6-16.3 MB
+// each. The glove compositor samples it 1:1 into a target of at most 2048
+// with mips, so it reads exactly this mip and no other texel of the original;
+// its copy is encoded LOSSLESS AND EXACT ("exact" below), not near-lossless,
+// and the composite it makes is the original's (src/gloveComposite.ts,
+// FROM_COPY).
+//
+// LITE COPIES (LCrew fork, 2026-12-11): `models/lite/<same path>`, listed in
+// `models/lite/manifest.json` — for every texture an AGENT's GLB (agents/) or
+// a GLOVE's (*gloves.glb, *handwraps.glb) names that lod2k does not copy (it
+// is 2048 or smaller) and that is at least LITE_MIN px. Agents' maps are all
+// 2048 and smaller, lossless, ~30 MB an agent, and lod2k never touched them.
+//   colour  at its own size, lossy q95 as above (alpha exact).
+//   data    halved to LITE_DATA_MAX (a 2048 normal or ORM map becomes 1024),
+//           near-lossless 60 — or exact under alpha; one already that size is
+//           re-encoded near-lossless at its own size.
+// MEASURED on the Professional (agent, Chromium, 1728x1000 at 2x, Motion off,
+// against the originals): these copies 57.6 dB, 0.5% of the pane more than 2
+// levels off; every map at full size 59.4 dB / 0.4%; colour halved too 51.3
+// dB / 1.2% (the fine prints soften) — hence colour at full size. Its download
+// went 33.1 -> 12.9 MB. The manifest's `scale` gives each halved copy's
+// factor (the client swaps the original in by the ORIGINAL's texel size), and
+// `skip` the textures whose copy came out under LITE_WORTH smaller, so they
+// are not tried again until their source changes. A copy is never listed
+// that is not on disk; older clients never look in lite/.
 //
 // CHEAP ON A SHARED BOX. Decoding and encoding are dwebp/cwebp, niced to 19,
 // at most SIDECAR_JOBS at once (default 3, each ~350MB at its peak), fewer
@@ -738,6 +766,12 @@ const LOD_MAX = 2048;
 const LOD_REV = 1;
 const LOD_NEAR_LOSSLESS = 60;
 const LOD_COLOUR_Q = 95;
+// The lite copies (see "LITE COPIES" above).
+const LITE_DIR = "lite";
+const LITE_REV = 1;
+const LITE_MIN = 512;
+const LITE_DATA_MAX = 1024;
+const LITE_WORTH = 0.85;
 
 const execFileP = promisify(execFile);
 
@@ -914,6 +948,56 @@ function toPnm(img) {
   return { opaque, body };
 }
 
+/**
+ * The image files an AGENT's or a GLOVE's GLB names (relative to the models
+ * root, where the extraction flat-copies every texture): what the lite pass
+ * copies. Agents are every GLB under agents/; gloves every *gloves.glb and
+ * *handwraps.glb, the names the extraction gives them.
+ */
+function liteImages(models, files) {
+  const out = new Set();
+  for (const rel of files) {
+    if (!rel.endsWith(".glb") || !(rel.startsWith("agents/") || /(^|\/)[^/]*(gloves|handwraps)\.glb$/.test(rel))) continue;
+    const j = glbJsonOf(path.join(models, rel));
+    for (const img of j?.images ?? []) {
+      const uri = img?.uri;
+      if (!uri || /^([a-z][a-z0-9+.-]*:|\/)/i.test(uri)) continue;
+      try {
+        out.add(decodeURIComponent(uri));
+      } catch {
+        out.add(uri);
+      }
+    }
+  }
+  return out;
+}
+
+/** Every glove finish's g_tSurface (paths relative to the paints root): the
+ *  glove model's own curvature/AO map, which the glove compositor samples
+ *  1:1 into a target of at most 2048 (src/gloveComposite.ts, FROM_COPY). */
+function gloveSurfaces(paints) {
+  const out = new Set();
+  let names = [];
+  try {
+    names = fs.readdirSync(path.join(paints, "materials"));
+  } catch {
+    return out;
+  }
+  for (const n of names) {
+    if (!n.endsWith(".json")) continue;
+    try {
+      const text = fs.readFileSync(path.join(paints, "materials", n), "utf8");
+      if (!/"m_shaderName"\s*:\s*"[^"]*customglove/.test(text)) continue;
+      for (const p of JSON.parse(text).m_textureParams ?? []) {
+        if (p?.m_name === "g_tSurface" && typeof p.m_pValue === "string" && p.m_pValue) out.add(p.m_pValue.replace(/^\/+/, ""));
+      }
+    } catch {
+      /* unreadable: its surface simply gets no copy */
+    }
+  }
+  return out;
+}
+
 async function cmdTextureSidecars() {
   const PAINTS = path.resolve(arg("paints", path.join(MODELS, "..", "paints")));
   const scope = arg("paints-scope", process.env.SIDECAR_PAINTS ?? "normals");
@@ -932,34 +1016,76 @@ async function cmdTextureSidecars() {
   const run = (tool, args, opts) => (nice ? execFileP("nice", ["-n", "19", tool, ...args], opts) : execFileP(tool, args, opts));
 
   const jobsWanted = Math.max(1, Math.min(8, parseInt(process.env.SIDECAR_JOBS ?? "", 10) || Math.min(3, poolSize())));
-  const tally = { made: 0, kept: 0, failed: 0, odd: 0, full: 0, small: 0, dropped: 0 };
+  const newTally = () => ({ made: 0, kept: 0, failed: 0, odd: 0, full: 0, small: 0, dropped: 0, skipped: 0 });
+  const tally = newTally();
+  const liteTally = newTally();
   const t0 = Date.now();
 
   // ---- what to copy, per root ----------------------------------------------
+  // `plan(rel, size)`: the largest edge the copy may have and how it is
+  // encoded — "colour" (lossy q95), "data" (near-lossless, or exact under
+  // alpha), "exact" (lossless, every byte: a compositor input) — or null for
+  // no copy.
   const roots = [];
   {
-    const files = walk(MODELS).filter((f) => !f.startsWith(`${LOD_DIR}/`));
+    const files = walk(MODELS).filter((f) => !f.startsWith(`${LOD_DIR}/`) && !f.startsWith(`${LITE_DIR}/`));
     const colour = colourImages(MODELS, files);
-    roots.push({ name: "models", dir: MODELS, files: files.filter((f) => /\.webp$/i.test(f)), isColour: (f) => colour.has(f) });
+    const webps = files.filter((f) => /\.webp$/i.test(f));
+    roots.push({
+      name: "models",
+      dir: MODELS,
+      out: path.join(MODELS, LOD_DIR),
+      files: webps,
+      plan: (rel, size) => (size.w > LOD_MAX || size.h > LOD_MAX ? { max: LOD_MAX, mode: colour.has(rel) ? "colour" : "data" } : null),
+    });
+    const lite = liteImages(MODELS, files);
+    roots.push({
+      name: "models lite",
+      lite: true,
+      dir: MODELS,
+      out: path.join(MODELS, LITE_DIR),
+      files: webps.filter((f) => lite.has(f)),
+      // Over 2048 it has a lod2k copy, which is what a client loads; under 512
+      // it is not worth a second URL.
+      plan: (rel, size) =>
+        size.w > LOD_MAX || size.h > LOD_MAX || Math.max(size.w, size.h) < LITE_MIN
+          ? null
+          : colour.has(rel)
+            ? { max: Infinity, mode: "colour" }
+            : { max: LITE_DATA_MAX, mode: "data" },
+    });
   }
   if (fs.existsSync(path.join(PAINTS, "textures"))) {
     const all = walk(PAINTS).filter((f) => !f.startsWith(`${LOD_DIR}/`) && /\.webp$/i.test(f));
     const normals = scope === "all" ? null : paintNormals(PAINTS);
-    roots.push({ name: "paints", dir: PAINTS, files: normals ? all.filter((f) => normals.has(f)) : all, isColour: () => false });
+    const surfaces = gloveSurfaces(PAINTS);
+    roots.push({
+      name: "paints",
+      dir: PAINTS,
+      out: path.join(PAINTS, LOD_DIR),
+      files: normals ? all.filter((f) => normals.has(f) || surfaces.has(f)) : all,
+      plan: (rel, size) => (size.w > LOD_MAX || size.h > LOD_MAX ? { max: LOD_MAX, mode: surfaces.has(rel) ? "exact" : "data" } : null),
+    });
   }
 
   // On the copy's URL, so a copy rebuilt from a changed source is a new URL and
   // an immutable cache entry for the old one cannot be served in its place.
-  const tokenOf = (st) => `${LOD_REV}${Math.floor(st.mtimeMs / 1000).toString(36)}${st.size.toString(36)}`;
+  const tokenOf = (root, st) => `${root.lite ? LITE_REV : LOD_REV}${Math.floor(st.mtimeMs / 1000).toString(36)}${st.size.toString(36)}`;
   const jobs = [];
   for (const root of roots) {
-    root.out = path.join(root.dir, LOD_DIR);
     root.listed = {};
+    root.scale = {};
+    root.skip = {};
     try {
       const prev = JSON.parse(fs.readFileSync(path.join(root.out, "manifest.json"), "utf8"));
-      root.prev = prev?.version === 1 && prev.files && typeof prev.files === "object" ? prev.files : {};
+      const ok = prev?.version === 1 && prev.files && typeof prev.files === "object";
+      root.prev = ok ? prev.files : {};
+      root.prevScale = ok && prev.scale && typeof prev.scale === "object" ? prev.scale : {};
+      root.prevSkip = ok && prev.skip && typeof prev.skip === "object" ? prev.skip : {};
     } catch {
       root.prev = {};
+      root.prevScale = {};
+      root.prevSkip = {};
     }
     for (const rel of root.files) {
       const src = path.join(root.dir, rel);
@@ -972,20 +1098,31 @@ async function cmdTextureSidecars() {
       } catch {
         continue;
       }
-      if (!size || (size.w <= LOD_MAX && size.h <= LOD_MAX)) continue;
-      jobs.push({ root, rel, src, st, size });
+      const plan = size && root.plan(rel, size);
+      if (!plan) continue;
+      jobs.push({ root, rel, src, st, size, plan });
     }
   }
 
   const writeManifest = (root, listed) => {
     const file = path.join(root.out, "manifest.json");
     const names = Object.keys(listed).sort();
-    if (!names.length) {
+    const skipped = root.lite ? Object.keys(root.skip).sort() : [];
+    if (!names.length && !skipped.length) {
       fs.rmSync(file, { force: true });
       fs.rmSync(`${file}.gz`, { force: true });
       return;
     }
-    const body = JSON.stringify({ version: 1, size: LOD_MAX, files: Object.fromEntries(names.map((n) => [n, listed[n]])) });
+    const doc = root.lite
+      ? {
+          version: 1,
+          files: Object.fromEntries(names.map((n) => [n, listed[n]])),
+          scale: Object.fromEntries(names.filter((n) => (root.scale[n] ?? 1) > 1).map((n) => [n, root.scale[n]])),
+          // Encoded once and no smaller: not tried again until the source changes.
+          skip: Object.fromEntries(skipped.map((n) => [n, root.skip[n]])),
+        }
+      : { version: 1, size: LOD_MAX, files: Object.fromEntries(names.map((n) => [n, listed[n]])) };
+    const body = JSON.stringify(doc);
     try {
       if (fs.readFileSync(file, "utf8") === body) return;
     } catch {
@@ -999,25 +1136,32 @@ async function cmdTextureSidecars() {
 
   let stdinOk = true;
   const one = async (j) => {
-    const { root, rel, src, st, size } = j;
-    const token = tokenOf(st);
+    const { root, rel, src, st, size, plan } = j;
+    const t = root.lite ? liteTally : tally;
+    const token = tokenOf(root, st);
     const out = path.join(root.out, rel);
+    if (root.lite && root.prevSkip[rel] === token) {
+      root.skip[rel] = token;
+      t.skipped++;
+      return;
+    }
     try {
       const ost = fs.statSync(out);
       if (root.prev[rel] === token && ost.mtimeMs >= st.mtimeMs && ost.size > 0) {
         root.listed[rel] = token;
-        tally.kept++;
-        tally.full += st.size;
-        tally.small += ost.size;
+        if (root.prevScale[rel] > 1) root.scale[rel] = root.prevScale[rel];
+        t.kept++;
+        t.full += st.size;
+        t.small += ost.size;
         return;
       }
     } catch {
       /* no copy yet */
     }
     // Halved until it fits, so every step needs even edges (see lowResCopy).
-    for (let w = size.w, h = size.h; w > LOD_MAX || h > LOD_MAX; w /= 2, h /= 2) {
+    for (let w = size.w, h = size.h; w > plan.max || h > plan.max; w /= 2, h /= 2) {
       if (w % 2 || h % 2) {
-        tally.odd++;
+        t.odd++;
         return;
       }
     }
@@ -1027,13 +1171,21 @@ async function cmdTextureSidecars() {
     const { stdout } = await run("dwebp", [src, "-pam", "-o", "-"], { encoding: "buffer", maxBuffer: 1 << 30 });
     let img = parsePam(stdout);
     if (!img) throw new Error("dwebp gave no RGBA image");
-    const colour = root.isColour(rel);
-    while (img.width > LOD_MAX || img.height > LOD_MAX) img = halve(img, colour);
+    const colour = plan.mode === "colour";
+    while (img.width > plan.max || img.height > plan.max) img = halve(img, colour);
+    const scale = size.w / img.width;
     const { opaque, body } = toPnm(img);
     img = null;
+    // A lite copy at full size of a texture with data under alpha would be
+    // exact lossless again: the same bytes, give or take, under a second URL.
+    if (root.lite && scale === 1 && !colour && !opaque) {
+      root.skip[rel] = token;
+      t.skipped++;
+      return;
+    }
     const args = colour
       ? ["-q", String(LOD_COLOUR_Q), "-m", "4", "-sharp_yuv", "-alpha_q", "100", "-exact"]
-      : opaque
+      : opaque && plan.mode !== "exact"
         ? ["-near_lossless", String(LOD_NEAR_LOSSLESS), "-m", "4"]
         : ["-lossless", "-exact", "-m", "4"];
     fs.mkdirSync(path.dirname(out), { recursive: true });
@@ -1059,15 +1211,23 @@ async function cmdTextureSidecars() {
       }
       // Rewritten while this one was made: the next run redoes it.
       if (fs.statSync(src).mtimeMs !== st.mtimeMs) throw new Error("source changed during the copy");
+      // A lite copy has to earn its URL: one that saves too little is not
+      // listed, and not made again until its source changes.
+      if (root.lite && fs.statSync(tmp).size > LITE_WORTH * st.size) {
+        root.skip[rel] = token;
+        t.skipped++;
+        return;
+      }
       fs.renameSync(tmp, out);
     } finally {
       fs.rmSync(pnm, { force: true });
       fs.rmSync(tmp, { force: true });
     }
     root.listed[rel] = token;
-    tally.made++;
-    tally.full += st.size;
-    tally.small += fs.statSync(out).size;
+    if (scale > 1) root.scale[rel] = scale;
+    t.made++;
+    t.full += st.size;
+    t.small += fs.statSync(out).size;
   };
 
   let next = 0, done = 0, active = 0, sinceManifest = 0;
@@ -1086,20 +1246,21 @@ async function cmdTextureSidecars() {
       } catch (e) {
         // Never fatal: the texture is not listed, so it loads at full size.
         console.log(`!!   ${j.root.name}/${j.rel}: ${String(e.message).split("\n")[0]} — no copy`);
-        tally.failed++;
+        (j.root.lite ? liteTally : tally).failed++;
       }
       active--;
       progress(++done, jobs.length);
       if (done % 50 === 0) console.log(`---   texture copies ${done}/${jobs.length}`);
       // Publish as it goes: clients use what is ready, and a killed run keeps it.
-      if (tally.made && ++sinceManifest >= 100) {
+      if ((tally.made || liteTally.made) && ++sinceManifest >= 100) {
         sinceManifest = 0;
         for (const r of roots) {
           // Not reached yet this run but current from the last one: still listed.
           const listed = { ...r.listed };
           for (const q of jobs.slice(next)) {
-            if (q.root === r && r.prev[q.rel] === tokenOf(q.st) && fs.existsSync(path.join(r.out, q.rel))) {
+            if (q.root === r && r.prev[q.rel] === tokenOf(r, q.st) && fs.existsSync(path.join(r.out, q.rel))) {
               listed[q.rel] = r.prev[q.rel];
+              if (r.prevScale[q.rel] > 1) r.scale[q.rel] = r.prevScale[q.rel];
             }
           }
           writeManifest(r, listed);
@@ -1115,17 +1276,25 @@ async function cmdTextureSidecars() {
     for (const rel of walk(root.out)) {
       if (rel === "manifest.json" || rel === "manifest.json.gz" || rel in root.listed) continue;
       fs.rmSync(path.join(root.out, rel), { force: true });
-      if (!rel.includes(TMP_SUFFIX)) tally.dropped++;
+      if (!rel.includes(TMP_SUFFIX)) (root.lite ? liteTally : tally).dropped++;
     }
     writeManifest(root, root.listed);
   }
   progress(jobs.length, jobs.length, true);
+  const secs = Math.round((Date.now() - t0) / 1000);
   const pct = tally.full ? Math.round((100 * tally.small) / tally.full) : 0;
   console.log(
     `--- texture sidecars: ${tally.made} made, ${tally.kept} already current` +
       `${tally.failed ? `, ${tally.failed} failed` : ""}${tally.odd ? `, ${tally.odd} with odd sizes left alone` : ""}` +
       `${tally.dropped ? `, ${tally.dropped} stale removed` : ""} — ${mb(tally.full)} of >${LOD_MAX}px textures` +
-      ` have ${mb(tally.small)} of ${LOD_MAX}px copies (${pct}%), ${Math.round((Date.now() - t0) / 1000)}s, ${jobsWanted} at a time`,
+      ` have ${mb(tally.small)} of ${LOD_MAX}px copies (${pct}%), ${secs}s, ${jobsWanted} at a time`,
+  );
+  const litePct = liteTally.full ? Math.round((100 * liteTally.small) / liteTally.full) : 0;
+  console.log(
+    `--- lite copies (agents, gloves): ${liteTally.made} made, ${liteTally.kept} already current` +
+      `${liteTally.skipped ? `, ${liteTally.skipped} not worth one` : ""}${liteTally.failed ? `, ${liteTally.failed} failed` : ""}` +
+      `${liteTally.odd ? `, ${liteTally.odd} with odd sizes left alone` : ""}${liteTally.dropped ? `, ${liteTally.dropped} stale removed` : ""}` +
+      ` — ${mb(liteTally.full)} of textures have ${mb(liteTally.small)} of copies (${litePct}%)`,
   );
 }
 

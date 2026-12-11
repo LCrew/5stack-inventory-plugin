@@ -47,6 +47,23 @@ const answers: Record<string, () => Response> = {
     new Response(JSON.stringify({ version: 1, size: 2048, files: { "gun_normal_1a2b.webp": "1abc", "pets/cat one.webp": "1def" } }), {
       headers: { "content-type": "application/json" },
     }),
+  // The lite copies (agents' and gloves' maps): one listed in lod2k too must
+  // load its lod2k copy; a halved one carries its scale.
+  "https://a.test/models/lite/manifest.json": () =>
+    new Response(
+      JSON.stringify({
+        version: 1,
+        files: { "agent_normal_9a9a.webp": "1lit", "agent_color_8b8b.webp": "1col", "gun_normal_1a2b.webp": "1zzz" },
+        scale: { "agent_normal_9a9a.webp": 2, "gun_normal_1a2b.webp": 2, "agent_color_8b8b.webp": "x" },
+      }),
+      { headers: { "content-type": "application/json" } },
+    ),
+  // A lite manifest with no lod2k one beside it still lists its copies.
+  "https://lite.test/models/lod2k/manifest.json": () => new Response("", { status: 404 }),
+  "https://lite.test/models/lite/manifest.json": () =>
+    new Response(JSON.stringify({ version: 1, files: { "agent_normal_9a9a.webp": "1lit" }, scale: { "agent_normal_9a9a.webp": 2 } }), {
+      headers: { "content-type": "application/json" },
+    }),
   // No paints manifest: an extraction rebuilt that tree and the directory went with it.
   "https://a.test/paints/lod2k/manifest.json": () => new Response('{"error":"not found"}', { status: 404 }),
   // A host page whose SPA fallback answers a missing file with its index.
@@ -70,7 +87,11 @@ const normal = "https://a.test/models/gun_normal_1a2b.webp?v=41-1-2";
 check("before the manifest is read, a texture has no copy", sidecarUrl(normal), null);
 check("...and whether the mount has any is not known", sidecarsListed("models"), undefined);
 await Promise.all([loadSidecars("models"), loadSidecars("models"), loadSidecars("paints")]);
-check("the manifest is fetched once, unversioned", requests.filter((r) => r.includes("/models/")), ["https://a.test/models/lod2k/manifest.json"]);
+check(
+  "the manifests are fetched once each, unversioned",
+  requests.filter((r) => r.includes("/models/")),
+  ["https://a.test/models/lod2k/manifest.json", "https://a.test/models/lite/manifest.json"],
+);
 check("a listed texture loads from its copy, stamp kept, token added", sidecarUrl(normal), "https://a.test/models/lod2k/gun_normal_1a2b.webp?v=41-1-2&s=1abc");
 check("...with no stamp too", sidecarUrl("https://a.test/models/gun_normal_1a2b.webp"), "https://a.test/models/lod2k/gun_normal_1a2b.webp?s=1abc");
 check(
@@ -83,6 +104,17 @@ check("a property of Object is not a listing", sidecarUrl("https://a.test/models
 check("another host's file has none", sidecarUrl("https://cdn.test/models/gun_normal_1a2b.webp"), null);
 check("a file outside models/ and paints/ has none", sidecarUrl("https://a.test/images/gun_normal_1a2b.webp"), null);
 check("models has copies", sidecarsListed("models"), true);
+check(
+  "an agent's map with a lite copy loads it",
+  sidecarUrl("https://a.test/models/agent_normal_9a9a.webp?v=41-1-2"),
+  "https://a.test/models/lite/agent_normal_9a9a.webp?v=41-1-2&s=1lit",
+);
+check(
+  "...and one in both loads the lod2k copy",
+  sidecarUrl("https://a.test/models/gun_normal_1a2b.webp?v=41-1-2"),
+  "https://a.test/models/lod2k/gun_normal_1a2b.webp?v=41-1-2&s=1abc",
+);
+check("paints never have lite copies", sidecarUrl("https://a.test/paints/agent_normal_9a9a.webp?v=1"), null);
 check("a root whose manifest is a 404 has none", [sidecarsListed("paints"), sidecarUrl("https://a.test/paints/textures/x.webp?v=1")], [false, null]);
 sidecarFailed(normal);
 check("a copy that failed to load is not offered again", sidecarUrl(normal), null);
@@ -96,6 +128,13 @@ check("an unknown manifest version is no manifest", sidecarsListed("models"), fa
 origin = "https://down.test";
 await loadSidecars("models");
 check("a manifest that cannot be fetched is no manifest", sidecarsListed("models"), false);
+origin = "https://lite.test";
+await loadSidecars("models");
+check(
+  "a mount with lite copies and no lod2k ones has copies",
+  [sidecarsListed("models"), sidecarUrl("https://lite.test/models/agent_normal_9a9a.webp")],
+  [true, "https://lite.test/models/lite/agent_normal_9a9a.webp?s=1lit"],
+);
 origin = "https://a.test";
 
 // ---- 2. Detail on demand ---------------------------------------------------
@@ -225,6 +264,55 @@ release4!();
 await sleep(120);
 check("an original for a freed parse is closed, not attached", [tex4.source === low4, high4data.closed], [true, true]);
 f.dispose();
+
+// A lite copy is judged by its ORIGINAL's texel: a 1024 copy of a 2048 map
+// (scale 2) swaps where a 2048 texel reaches FULL_AT, as a full-size lite
+// copy beside it does. A bad scale in the manifest is ignored (1).
+const liteNormal = new FakeTexture(source(1024));
+const liteColour = new FakeTexture(source(2048));
+let liteLoads = 0;
+const liteFull = () => {
+  liteLoads++;
+  return Promise.resolve(source(2048) as never);
+};
+registerLod(asTextures(liteNormal), "https://a.test/models/agent_normal_9a9a.webp?v=41-1-2", liteFull);
+registerLod(asTextures(liteColour), "https://a.test/models/agent_color_8b8b.webp?v=41-1-2", liteFull);
+const g = watchLod(null, [mesh(1, { normalMap: liteNormal })] as unknown as Meshes)!;
+check("a halved lite copy counts its original's texels", g.state().texelsPerWorld, 2048);
+g.check(2048 * FULL_AT * 0.99);
+check("...so it is not swapped while a 1024 texel is two pixels wide", liteLoads, 0);
+g.check(2048 * FULL_AT * 1.01);
+await sleep(120);
+check("...and is past that", liteLoads, 1);
+g.dispose();
+const h = watchLod(null, [mesh(1, { normalMap: liteNormal, map: liteColour })] as unknown as Meshes)!;
+check("a full-size lite copy beside it is judged the same", h.state().texelsPerWorld, 2048);
+h.dispose();
+
+// A SKINNED mesh is measured where its bones put it: here they scale it down
+// 40x (an agent's are stored in Source units), and its raw vertices would
+// have made its texels 40x too small on screen.
+{
+  class V3 {
+    x = 0;
+    y = 0;
+    z = 0;
+  }
+  const raw = [[0, 0, 0], [40, 0, 0], [0, 40, 0]];
+  const skinned = {
+    ...mesh(1, { normalMap: liteNormal }),
+    isSkinnedMesh: true,
+    position: new V3(),
+    getVertexPosition(i: number, out: V3) {
+      out.x = raw[i][0] / 40;
+      out.y = raw[i][1] / 40;
+      out.z = 0;
+      return out;
+    },
+  };
+  skinned.geometry.attributes.position = { count: 3, getX: (i: number) => raw[i][0], getY: (i: number) => raw[i][1], getZ: () => 0 } as never;
+  check("a skinned mesh's UV per world unit is read off its posed vertices", uvPerWorld([skinned] as unknown as Meshes), 1);
+}
 
 if (failures) {
   console.error(`\n${failures} check(s) failed`);

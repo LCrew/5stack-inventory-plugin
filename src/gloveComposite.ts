@@ -80,6 +80,7 @@ import { paintFetch, paintTextureUrl, texXform } from "./paintComposite";
 import { inputBudget, TextureLru } from "./textureBudget";
 import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
 import { prefetchedUrl } from "./prefetchStore";
+import { loadSidecars, sidecarFailed, sidecarUrl } from "./textureLod";
 import { GLOVE_COMPOSITE_MAX, gloveRolled, gloveRolls, passMaterial, type GloveRoll } from "./gloveCompositeModern";
 
 type Three = typeof ThreeNS;
@@ -172,9 +173,34 @@ const GLOVE_TEX_NAMES = [
   "g_tLayerMask", "g_tSurface", "g_tNormal", "g_tNoise", "g_tPattern",
   ...[1, 2, 3, 4].flatMap((i) => [`g_tDetail${i}`, `g_tGrunge${i}`, `g_tDetailNormal${i}`, `g_tDamageNormal${i}`]),
 ];
+/**
+ * THE SURFACE MAP FROM ITS 2048 COPY (LCrew fork, 2026-12-11).
+ *
+ * `g_tSurface` is the glove MODEL's own curvature/AO map, one per model, and
+ * on eleven of them it is 4096² lossless: 8.6-16.3 MB of every first open of
+ * every finish on that glove — the Hand Wraps' was 8.6 of its 22 MB. The
+ * composite never reads it at that size. The shading pass samples it at its
+ * own [0,1] (`src = vUv`, nothing scaled or rolled) into a target of at most
+ * GLOVE_COMPOSITE_MAX = 2048, with mips, so each texel of the target lands on
+ * exactly one texel of the map's 2048 mip — the GPU reads mip 1 and nothing
+ * else (mip 2 for a phone's 1024). The copy IS that mip: the 2x2 box filter
+ * per channel, stored LOSSLESS AND EXACT (scripts/lighten-assets.mjs,
+ * texture-sidecars: `paints/lod2k/`, written for a glove's g_tSurface only).
+ * So the composite is the same picture, a card bake's included, and nothing
+ * else of a finish is read from a copy: every other input is either at most
+ * 2048 or sampled through a scale or a roll.
+ */
+const FROM_COPY = new Set(["g_tSurface"]);
+/** The URL compositeGlove loads `name` from: the original, or its copy. Read
+ *  the paints manifest first (loadSidecars), or it names the original. */
+function inputUrl(name: string, path: string): string {
+  const url = paintTextureUrl(path);
+  return (FROM_COPY.has(name) && sidecarUrl(url)) || url;
+}
 /** The URLs compositeGlove will fetch for this finish — for a warm ahead of the open. */
-export function gloveTextureUrls(def: GlovePaintDef): string[] {
-  return [...new Set(GLOVE_TEX_NAMES.flatMap((n) => (def.tex[n] ? [paintTextureUrl(def.tex[n])] : [])))];
+export async function gloveTextureUrls(def: GlovePaintDef): Promise<string[]> {
+  await loadSidecars("paints");
+  return [...new Set(GLOVE_TEX_NAMES.flatMap((n) => (def.tex[n] ? [inputUrl(n, def.tex[n])] : [])))];
 }
 
 export async function loadGlovePaintDef(material: string): Promise<GlovePaintDef | null> {
@@ -790,16 +816,25 @@ const texCache = new TextureLru(inputBudget(128));
  */
 const SRGB_READ = new Set(["g_tGrunge1", "g_tGrunge2", "g_tGrunge3", "g_tGrunge4", "g_tNoise"]);
 
-function loadTex(THREE: Three, path: string, srgb = false): Promise<ThreeNS.Texture | null> {
-  const key = `${path}|${srgb ? "s" : "l"}`;
+function loadTex(THREE: Three, name: string, path: string, srgb = false): Promise<ThreeNS.Texture | null> {
+  const url = inputUrl(name, path);
+  const key = `${url}|${srgb ? "s" : "l"}`;
   let hit = texCache.get(key);
   if (!hit) {
     // Decoded off the main thread where that gives the same pixels
     // (bitmapTexture.ts); TextureLoader where it does not.
     // prefetchedUrl: the bytes src/prefetch.ts warmed (warmGlovePaint), or
     // the warm still in flight, rather than a second download beside it.
-    hit = prefetchedUrl(paintTextureUrl(path))
+    const original = paintTextureUrl(path);
+    hit = prefetchedUrl(url)
       .then((src) => loadTextureOffThread(THREE, src, { flipY: false }))
+      // A copy the manifest lists but the server did not have (a pod a run
+      // behind): the original, and for the rest of the session.
+      .catch((e) => {
+        if (url === original) throw e;
+        sidecarFailed(original);
+        return prefetchedUrl(original).then((src) => loadTextureOffThread(THREE, src, { flipY: false }));
+      })
       .then((t) => {
         t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         t.wrapS = t.wrapT = THREE.RepeatWrapping;
@@ -842,9 +877,12 @@ async function compositeGloveNow(
 
   const names = GLOVE_TEX_NAMES;
   const loaded = new Map<string, ThreeNS.Texture | null>();
+  // Which inputs have copies (FROM_COPY): read once a page, and the viewer
+  // has usually asked for it already, beside the glove's GLB.
+  await loadSidecars("paints");
   await Promise.all(
     names.map(async (n) => {
-      if (def.tex[n]) loaded.set(n, await loadTex(THREE, def.tex[n], SRGB_READ.has(n)));
+      if (def.tex[n]) loaded.set(n, await loadTex(THREE, n, def.tex[n], SRGB_READ.has(n)));
     }),
   );
   // On the GPU before the passes, a frame's worth at a time, rather than all

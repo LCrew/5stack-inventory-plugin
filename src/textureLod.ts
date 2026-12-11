@@ -32,6 +32,22 @@
 // happens: the only thing the original can add there is the first trace of
 // its top mip.
 //
+// LITE COPIES: AGENTS AND GLOVES (LCrew fork, 2026-12-11). Their maps are 2048
+// and smaller, so lod2k never had a copy of one, and an agent's first open
+// downloaded ~30 MB of lossless pictures (the Professional: 33 MB with its
+// GLB). The same step writes `models/lite/<same path>`, listed in
+// `models/lite/manifest.json`, for every texture an agent's or a glove's GLB
+// names: its colour maps at full size, lossy at q95; its normal and ORM maps
+// at HALF size (`scale: 2` in the manifest), near-lossless. A lite copy is
+// asked for only where lod2k has none. Unlike a lod2k copy, a half-size lite
+// copy is NOT the picture at the size an agent opens at: measured (Chromium,
+// 1728x1000 at 2x, the Professional, Motion off), the originals and the lite
+// copies differ by more than 2 levels on 0.5% of the pane (57.6 dB), where
+// full-size copies of everything differ on 0.4% (59.4 dB) and half-size
+// colour maps on 1.2% (51.3 dB) — so colour stays full size. The original's
+// swap point is that of its OWN texel (registerLod's `scale`), as for a
+// full-size copy: a half-size map's texel is then two pixels wide.
+//
 // No imports, three's included: the asset origin is handed in (setSidecarOrigin,
 // by viewer3d.ts) and three's namespace is passed where it is needed, so
 // tools/texture-lod-check.ts can run this file as it is.
@@ -86,13 +102,37 @@ const llog = (...a: unknown[]) => {
 /** Relative path -> the token its copy's URL carries. */
 type Listing = Record<string, string>;
 const listings = new Map<string, Listing | null>();
+/** models/lite: the copies, and how many times smaller each one's edge is
+ *  than its original's (absent: the same size). */
+const LITE_DIR = "lite";
+interface LiteListing {
+  files: Listing;
+  scale: Record<string, number>;
+}
+const lites = new Map<string, LiteListing | null>();
 const pending = new Map<string, Promise<void>>();
 /** Copies that failed to load this session: their originals are used instead. */
 const broken = new Set<string>();
 
+const own = <T>(o: Record<string, T> | null | undefined, k: string): T | null =>
+  o && Object.prototype.hasOwnProperty.call(o, k) ? o[k] : null;
+
+/** A version-1 manifest's parsed body, or null — a 404, a host page's SPA
+ *  fallback (its index, as HTML), a network error, another version. */
+async function readManifest(url: string): Promise<{ files: Listing; scale?: unknown } | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok || (res.headers.get("content-type") ?? "").includes("text/html")) return null;
+    const doc = (await res.json()) as { version?: number; files?: Listing; scale?: unknown };
+    return doc?.version === 1 && doc.files && typeof doc.files === "object" ? { files: doc.files, scale: doc.scale } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Read `root`'s manifest, once per page. Resolves either way; a mount without
- * one simply lists nothing.
+ * Read `root`'s manifest, once per page (and for models, the lite copies'
+ * beside it). Resolves either way; a mount without one simply lists nothing.
  *
  * NOT version-stamped, so it revalidates instead of being cached for a year:
  * the step that writes it can run on its own, without the extraction stamp
@@ -105,16 +145,22 @@ export function loadSidecars(root: SidecarRoot): Promise<void> {
   let p = pending.get(key);
   if (!p) {
     p = (async () => {
-      if (FULL_TEXTURES || typeof fetch === "undefined") return void listings.set(key, null);
-      try {
-        const res = await fetch(`${key}/${LOD_DIR}/manifest.json`);
-        // A host page's SPA fallback answers a missing file with its index.
-        if (!res.ok || (res.headers.get("content-type") ?? "").includes("text/html")) return void listings.set(key, null);
-        const doc = (await res.json()) as { version?: number; files?: Listing };
-        listings.set(key, doc?.version === 1 && doc.files && typeof doc.files === "object" ? doc.files : null);
-      } catch {
-        listings.set(key, null);
+      if (FULL_TEXTURES || typeof fetch === "undefined") {
+        lites.set(key, null);
+        return void listings.set(key, null);
       }
+      const [doc, lite] = await Promise.all([
+        readManifest(`${key}/${LOD_DIR}/manifest.json`),
+        root === "models" ? readManifest(`${key}/${LITE_DIR}/manifest.json`) : null,
+      ]);
+      const scale: Record<string, number> = {};
+      if (lite?.scale && typeof lite.scale === "object") {
+        for (const [rel, n] of Object.entries(lite.scale as Record<string, unknown>)) {
+          if (typeof n === "number" && n >= 1 && n <= 16) scale[rel] = n;
+        }
+      }
+      lites.set(key, lite ? { files: lite.files, scale } : null);
+      listings.set(key, doc?.files ?? null);
     })();
     pending.set(key, p);
   }
@@ -123,28 +169,25 @@ export function loadSidecars(root: SidecarRoot): Promise<void> {
 
 /** Whether `root` has any copies: undefined until its manifest has been read. */
 export function sidecarsListed(root: SidecarRoot): boolean | undefined {
-  const listing = listings.get(`${getAssetOrigin()}/${root}`);
-  return listing === undefined ? undefined : !!listing;
+  const key = `${getAssetOrigin()}/${root}`;
+  const listing = listings.get(key);
+  return listing === undefined ? undefined : !!listing || !!lites.get(key);
 }
 
 /** Both manifests. Cheap to call again; started early so neither is waited for
  *  in front of a texture. */
 export const loadAllSidecars = (): Promise<void> => Promise.all([loadSidecars("models"), loadSidecars("paints")]).then(() => {});
 
-/**
- * The URL of `url`'s 2048 copy, or null when it has none (or its manifest has
- * not been read: await loadSidecars first). `url` is a full asset URL as the
- * loaders spell it, version stamp included.
- */
-export function sidecarUrl(url: string): string | null {
+/** Which copy `url` loads from, if any: its lod2k copy where there is one,
+ *  otherwise (models only) its lite copy. */
+function copyOf(url: string): { url: string; scale: number } | null {
   const origin = getAssetOrigin();
   if (!url.startsWith(`${origin}/`) || broken.has(url)) return null;
   const rest = url.slice(origin.length + 1);
   const slash = rest.indexOf("/");
   const root = rest.slice(0, slash);
   if (root !== "models" && root !== "paints") return null;
-  const listing = listings.get(`${origin}/${root}`);
-  if (!listing) return null;
+  const key = `${origin}/${root}`;
   const [path, query = ""] = rest.slice(slash + 1).split("?");
   let rel = path;
   try {
@@ -152,9 +195,22 @@ export function sidecarUrl(url: string): string | null {
   } catch {
     /* as spelled */
   }
-  const token = Object.prototype.hasOwnProperty.call(listing, rel) ? listing[rel] : null;
-  if (typeof token !== "string") return null;
-  return `${origin}/${root}/${LOD_DIR}/${path}?${query ? `${query}&` : ""}s=${encodeURIComponent(token)}`;
+  const at = (dir: string, token: string) => `${origin}/${root}/${dir}/${path}?${query ? `${query}&` : ""}s=${encodeURIComponent(token)}`;
+  const token = own(listings.get(key), rel);
+  if (typeof token === "string") return { url: at(LOD_DIR, token), scale: 1 };
+  const lite = lites.get(key);
+  const liteToken = own(lite?.files, rel);
+  if (typeof liteToken === "string") return { url: at(LITE_DIR, liteToken), scale: own(lite?.scale, rel) ?? 1 };
+  return null;
+}
+
+/**
+ * The URL of `url`'s copy (2048, or lite), or null when it has none (or its
+ * manifest has not been read: await loadSidecars first). `url` is a full
+ * asset URL as the loaders spell it, version stamp included.
+ */
+export function sidecarUrl(url: string): string | null {
+  return copyOf(url)?.url ?? null;
 }
 
 /** A copy that would not load: use its original for the rest of the session. */
@@ -166,6 +222,10 @@ export function sidecarFailed(originalUrl: string): void {
 
 interface Lod {
   fullUrl: string;
+  /** How many times larger the original's edge is than the copy's, where
+   *  the swap is judged by the ORIGINAL's texel (a lite copy's `scale`); 1
+   *  for a lod2k copy, judged by its own. See watchLod. */
+  scale: number;
   /** Every texture that shares the copy's Source (GLTFLoader clones a texture
    *  per sampler; they share one image and one GPU copy). */
   textures: Set<Texture>;
@@ -194,6 +254,7 @@ export function registerLod(textures: Texture[], fullUrl: string, loadFull: () =
   if (!textures.length) return;
   const lod: Lod = {
     fullUrl,
+    scale: copyOf(fullUrl)?.scale ?? 1,
     textures: new Set(textures),
     low: textures[0].source,
     high: null,
@@ -473,15 +534,39 @@ export function uvPerWorld(meshes: import("three").Mesh[], at = DENSITY_AT): num
     const e = mesh.matrixWorld.elements;
     const scale = Math.cbrt(Math.abs(e[0] * (e[5] * e[10] - e[6] * e[9]) - e[4] * (e[1] * e[10] - e[2] * e[9]) + e[8] * (e[1] * e[6] - e[2] * e[5])));
     if (!(scale > 0)) continue;
+    // A SKINNED mesh is drawn where its bones put it, not where its vertices
+    // sit: an agent's are stored at the size the bones scale down (Source
+    // units), and read raw they made its texels ~37x smaller on screen than
+    // they are — every original asked for on the first frame. Posed through
+    // three's own getVertexPosition (the skinning the shader does, in the
+    // mesh's space), on fewer triangles: it is four matrix products a vertex.
+    const skin = mesh as unknown as {
+      isSkinnedMesh?: boolean;
+      position?: { constructor: new () => unknown };
+      getVertexPosition?: (i: number, out: unknown) => { x: number; y: number; z: number };
+    };
+    const posed = skin.isSkinnedMesh && typeof skin.getVertexPosition === "function" && skin.position ? skin : null;
+    // three's Vector3, without importing three: the mesh's own position is one.
+    const va = posed ? (new posed.position!.constructor() as { x: number; y: number; z: number }) : null;
+    const vb = posed ? (new posed.position!.constructor() as { x: number; y: number; z: number }) : null;
+    const vc = posed ? (new posed.position!.constructor() as { x: number; y: number; z: number }) : null;
     // A few thousand triangles say as much as all of them.
-    const step = Math.max(1, Math.floor(tris / 4000));
+    const step = Math.max(1, Math.floor(tris / (posed ? 600 : 4000)));
     for (let t = 0; t < tris; t += step) {
       const a = idx ? idx.getX(t * 3) : t * 3;
       const b = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
       const c = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
-      const ax = pos.getX(a), ay = pos.getY(a), az = pos.getZ(a);
-      const ux = pos.getX(b) - ax, uy = pos.getY(b) - ay, uz = pos.getZ(b) - az;
-      const vx = pos.getX(c) - ax, vy = pos.getY(c) - ay, vz = pos.getZ(c) - az;
+      let ax: number, ay: number, az: number, ux: number, uy: number, uz: number, vx: number, vy: number, vz: number;
+      if (posed) {
+        const pa = posed.getVertexPosition!(a, va), pb = posed.getVertexPosition!(b, vb), pc = posed.getVertexPosition!(c, vc);
+        ax = pa.x; ay = pa.y; az = pa.z;
+        ux = pb.x - ax; uy = pb.y - ay; uz = pb.z - az;
+        vx = pc.x - ax; vy = pc.y - ay; vz = pc.z - az;
+      } else {
+        ax = pos.getX(a); ay = pos.getY(a); az = pos.getZ(a);
+        ux = pos.getX(b) - ax; uy = pos.getY(b) - ay; uz = pos.getZ(b) - az;
+        vx = pos.getX(c) - ax; vy = pos.getY(c) - ay; vz = pos.getZ(c) - az;
+      }
       const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
       const world = 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz) * scale * scale;
       const au = uv.getX(a), av = uv.getY(a);
@@ -503,9 +588,14 @@ export function uvPerWorld(meshes: import("three").Mesh[], at = DENSITY_AT): num
 }
 
 /**
- * Watch the textures on `meshes` that were loaded from 2048 copies. Null when
+ * Watch the textures on `meshes` that were loaded from copies. Null when
  * there are none — every mount on a mount without copies — so the caller's
  * per-frame check costs nothing.
+ *
+ * Judged by the finest texel among them: a lod2k copy's own, a lite copy's
+ * ORIGINAL's (its width times its `scale`). An agent's lite maps are 2048
+ * colour and 1024 normal/ORM copies of 2048 originals: all of them swap where
+ * a 2048 texel reaches FULL_AT pixels.
  */
 export function watchLod(renderer: Renderer | null, meshes: import("three").Mesh[]): LodWatch | null {
   const found = new Set<Lod>();
@@ -519,7 +609,7 @@ export function watchLod(renderer: Renderer | null, meshes: import("three").Mesh
         if (!lod) continue;
         found.add(lod);
         const img = lod.low.data as { width?: number } | null;
-        width = Math.max(width, img?.width ?? 0);
+        width = Math.max(width, (img?.width ?? 0) * lod.scale);
       }
     }
   }

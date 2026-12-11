@@ -171,8 +171,8 @@ const lastUse = new Map<string, { at: number; nth: number }>();
 
 /** The use key loadGltf notes for one parse of a GLB: per variant, because
  *  each variant keeps a different set of the model's textures. */
-export const gltfUseKey = (glbUrl: string, variant: { legacy: boolean; painted: boolean }) =>
-  `${glbUrl}#${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}`;
+export const gltfUseKey = (glbUrl: string, variant: { legacy: boolean; painted: boolean; bare?: boolean; keepColour?: boolean }) =>
+  `${glbUrl}#${variant.legacy ? "legacy" : "hd"}|${variant.painted ? "p" : "u"}${variant.bare ? "|bare" : ""}${variant.keepColour ? "|kc" : ""}`;
 
 /** Record that a loader asked for `url`. The hooks below do this themselves;
  *  call it directly only from a cache hit that never reaches them. */
