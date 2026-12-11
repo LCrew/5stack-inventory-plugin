@@ -84,8 +84,9 @@ const swapKey = computed(() => {
 });
 // A wave, but one that is over within ~0.3 s of the grid arriving — it runs
 // on the first paint of the loadout too (`appear`), where it was the last
-// 0.4 s of the page loading (load-time budget, 2026-12-11).
-const swapDelay = computed(() => (props.wave ? `${Math.min(props.index * 7, 100)}ms` : "0ms"));
+// 0.4 s of the page loading (load-time budget, 2026-12-11): 4 ms a cell, at
+// most 60 ms, under a 160 ms swap-in.
+const swapDelay = computed(() => (props.wave ? `${Math.min(props.index * 4, 60)}ms` : "0ms"));
 function pinLeaving(el: Element) {
   if (!props.swap) return;
   const e = el as HTMLElement;

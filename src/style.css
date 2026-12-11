@@ -188,8 +188,8 @@
      2026-12-11: a page is done when its last tile has landed, and the old
      260 ms + up to 220 ms cascade made every sheet read as still loading). */
   [data-cs2-inventory] .animate-sheet-in {
-    animation: cs2SheetIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
-    animation-delay: min(calc(var(--i, 0) * 6ms), 90ms);
+    animation: cs2SheetIn 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation-delay: min(calc(var(--i, 0) * 5ms), 60ms);
   }
   /* Once a container has settled (its opening cascade has played), children
      that mount later — e.g. the craft modal's view↔edit branch swap — appear
@@ -226,10 +226,10 @@
   /* Loadout cell art: replays when the occupant changes (team switch, weapon
      replace) — a wave across the grid instead of 15 images teleporting. */
   /* Still a wave, but one that is over within 0.3 s of the grid arriving
-     (it ran to 740 ms: 320 ms + up to 420 ms of cascade). */
+     (it ran to 740 ms: 320 ms + up to 420 ms of cascade; now 160 + up to 60). */
   [data-cs2-inventory] .animate-cell-in {
-    animation: cs2CellIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
-    animation-delay: min(calc(var(--i, 0) * 8ms), 100ms);
+    animation: cs2CellIn 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation-delay: min(calc(var(--i, 0) * 5ms), 60ms);
   }
   /* A card the inventory grid mounted below the fold: no entrance to play
      (see settleArrivals in InventoryScreen.vue). */
@@ -769,7 +769,7 @@
    is pinned in place (LoadoutCell pinLeaving) so the two overlap instead of
    blinking through an empty well. --d staggers it only on a team/preset flip. */
 [data-cs2-inventory] .animate-cell-swap-in {
-  animation: dockCellSwapIn 200ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  animation: dockCellSwapIn 160ms cubic-bezier(0.23, 1, 0.32, 1) both;
   animation-delay: var(--d, 0ms);
 }
 [data-cs2-inventory] .animate-cell-swap-out {
@@ -841,7 +841,7 @@
 :is([data-dock] [data-role="picker-sheet"], [data-inv-art]) img[data-art-in="slow"] {
   /* 650 ms with a blur made every picture off the network land well after
      it had arrived; it still settles in, just within the 0.5 s budget. */
-  animation: dockArtInSlow 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation: dockArtInSlow 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 @keyframes dockArtWait {
   0%, 100% { opacity: 0.4; }
