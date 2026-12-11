@@ -44,10 +44,27 @@ written last, so a versioned URL never names a half-written mount.
 | the same without `?v=` (or with an empty one) | `no-cache` (revalidate every time) |
 | `/images` (cs2-lib hashes the picture itself), `/composites` (the folder carries the version) | `public, max-age=31536000, immutable` |
 | `/renders`, `/tests` | `public, max-age=86400` (nginx) |
+| `/api/renders/<key>` (the card the client asks for), with or without `?w=` | `public, max-age=3600` (backend) |
 | a miss (404) from the backend | `no-store` |
 
 Every 200 carries an `ETag` and `Last-Modified`, so revalidating a file that
 has not changed is a `304` with no body.
+
+**Cards at the size they are drawn.** A stored card is as wide as its 3D crop
+(1000-1800px, ~86KB on average) and a grid draws it 60-330 CSS pixels wide, so
+`ItemArt` asks for `/api/renders/<key>?w=N` with N the narrowest of 256, 384,
+512 and 768 that covers its box at the screen's pixel ratio (the card itself
+when none does). The backend snaps any `w` up onto that list, makes the copy
+from the stored card with cwebp on first request (quality 82, alpha kept) and
+keeps it on the mount beside the card (`renders/.w384/<stem>.webp`), so a card
+has at most four copies whatever is asked. A card no wider than the copy, or a
+copy that cannot be made, is answered with the card itself; a card re-baked
+under the same key is newer than its copies, which are then made again. Clear
+renders removes the copies with the cards, and the sweep after an extraction
+drops the old version's. The `.png` extension is on Cloudflare's default list,
+and the query is part of its cache key, so each width is cached at the edge
+like the card. Code: `readCardAt` in `backend/src/cardStore.ts`,
+`src/cardSize.ts`; `npm run check:card-size`.
 
 **What the client stamps.** Every mount file the viewer loads goes through
 `withAssetVersion` (or `assetUrl`, `paintTextureUrl`, `modelUrlFor`,

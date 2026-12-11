@@ -37,7 +37,7 @@
 // live.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -251,25 +251,30 @@ export const CARD_WEBP_QUALITY = 90;
 const CWEBP_ARGS = ["-quiet", "-metadata", "none", "-q", String(CARD_WEBP_QUALITY), "-sharp_yuv"];
 const CWEBP_TIMEOUT_MS = 20_000;
 
+/** At most `limit` of what it runs at once; the rest wait for a slot in order. */
+function slots(limit: number) {
+  let running = 0;
+  const waiting: (() => void)[] = [];
+  return async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (running < limit) running++;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      // Hand the slot straight to the next in line, so nothing can take it in
+      // between and push the count over.
+      const next = waiting.shift();
+      if (next) next();
+      else running--;
+    }
+  };
+}
+
 // At most this many cwebp processes at once; the rest wait for a slot. A card
 // encodes in ~25ms, so the queue costs nothing, where a burst of uploads each
 // decoding a 4096px square at once would take the pod's memory with it.
 const CWEBP_CONCURRENCY = 2;
-let cwebpRunning = 0;
-const cwebpWaiting: (() => void)[] = [];
-async function withCwebpSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (cwebpRunning < CWEBP_CONCURRENCY) cwebpRunning++;
-  else await new Promise<void>((resolve) => cwebpWaiting.push(resolve));
-  try {
-    return await fn();
-  } finally {
-    // Hand the slot straight to the next in line, so nothing can take it in
-    // between and push the count over.
-    const next = cwebpWaiting.shift();
-    if (next) next();
-    else cwebpRunning--;
-  }
-}
+const withCwebpSlot = slots(CWEBP_CONCURRENCY);
 
 /**
  * Whether cwebp runs here. The backend image installs it (`webp`, for the
@@ -321,4 +326,152 @@ export async function pngCardToWebp(png: Buffer): Promise<Buffer | null> {
     await fs.rm(`${base}.png`, { force: true }).catch(() => {});
     await fs.rm(`${base}.webp`, { force: true }).catch(() => {});
   }
+}
+
+// ---- Cards at the size they are drawn (GET /api/renders/<key>?w=N) ----------
+//
+// A stored card is as wide as the 3D crop it came from, 1000-1800px, and a grid
+// draws it 60-330 CSS pixels wide: at 2x that is 5-10 times the pixels shown,
+// and a screen of 54 cards came to ~4.5MB. So the same card is also served at a
+// few fixed widths, made from the stored card on first request and kept on disk
+// beside it, one folder per width (`<dir>/.w384/<stem>.webp`). The fixed set is
+// what keeps `w` from creating files: whatever is asked, a card has at most
+// CARD_WIDTHS.length copies, under names derived from its key.
+//
+// A copy is never the reason a card is missing or wrong:
+//  - no card under the key: a miss, exactly like the card itself;
+//  - a card no wider than the copy asked for, one outside a card's bounds, no
+//    cwebp, a failed resize: the stored card itself is the answer;
+//  - a card re-baked under the same key (after "Clear renders" or a re-upload)
+//    is newer than its copies, which are then made again.
+// The copies sit inside the card folder, so "Clear renders" removes them with
+// the cards, and pruneCardCopies drops a superseded version's copies with the
+// cards they were made from.
+
+/** The widths a card is also served at, narrowest first. The client picks from
+ *  the same list (CARD_WIDTHS in src/cardSize.ts; tools/card-size-check.ts
+ *  holds the two together). */
+export const CARD_WIDTHS: readonly number[] = [256, 384, 512, 768];
+
+/**
+ * The copy a `?w=` asks for: the narrowest of CARD_WIDTHS at least that wide,
+ * so an answer is never narrower than asked unless the card itself is. Null for
+ * the stored card itself: no `w`, anything but a positive whole number, or wider
+ * than the widest copy.
+ */
+export function cardCopyWidth(w: unknown): number | null {
+  if (typeof w !== "string" || !/^\d{1,6}$/.test(w)) return null;
+  const n = Number(w);
+  if (!n) return null;
+  return CARD_WIDTHS.find((width) => width >= n) ?? null;
+}
+
+/** The folder the copies `width` wide live in. Dot-named, so nothing that walks
+ *  the card folder for cards (CARD_FILE_RE) mistakes it for one. */
+export const cardCopyDir = (dir: string, width: number) => path.join(dir, `.w${width}`);
+
+/** A copy's quality. Lower than CARD_WEBP_QUALITY because a copy is only ever
+ *  drawn at about its own size, where the stored card's 1:1 detail is not
+ *  there to keep: a 1271px card is 233KB, its 384px copy 26KB at 82 and 34KB
+ *  at 90. */
+const COPY_WEBP_QUALITY = 82;
+const COPY_ARGS = ["-quiet", "-metadata", "none", "-q", String(COPY_WEBP_QUALITY), "-sharp_yuv"];
+// A screen of cards nobody has looked at yet asks for all its copies at once,
+// ~30-70ms of cwebp each. Its own slots, so those never queue an upload's
+// transcode behind them; a few, because each one holds a whole decoded card.
+const withCopySlot = slots(
+  Math.min(4, Math.max(2, typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length)),
+);
+/** Copies being made, so a card asked for twice at once is resized once. */
+const copying = new Map<string, Promise<Buffer | null>>();
+
+/**
+ * The card under `key` at copy width `width`, or the stored card itself when
+ * `width` is null or no copy can be had (see above). Null only when there is no
+ * card under the key.
+ */
+export async function readCardAt(
+  dir: string,
+  key: string,
+  width: number | null,
+): Promise<{ body: Buffer; type: string } | null> {
+  if (width != null) {
+    const card = await findCard(dir, key);
+    if (!card) return null;
+    const body = await cardCopy(dir, card.file, width).catch(() => null);
+    if (body) return { body, type: CARD_CONTENT_TYPES.webp };
+  }
+  return readCard(dir, key);
+}
+
+/** The copy of the card in `file`, made if it is missing or older than the
+ *  card; null to serve the card itself. */
+async function cardCopy(dir: string, file: string, width: number): Promise<Buffer | null> {
+  const source = await fs.stat(file);
+  const copy = path.join(cardCopyDir(dir, width), `${cardStem(path.basename(file))}.webp`);
+  const kept = await fs.stat(copy).catch(() => null);
+  if (kept && kept.mtimeMs >= source.mtimeMs) return fs.readFile(copy);
+  let making = copying.get(copy);
+  if (!making) {
+    making = makeCardCopy(file, source, copy, width).finally(() => copying.delete(copy));
+    copying.set(copy, making);
+  }
+  return making;
+}
+
+async function makeCardCopy(file: string, source: Stats, copy: string, width: number): Promise<Buffer | null> {
+  // The header first: a card no wider than the copy is its own best copy, and
+  // one outside a card's bounds is not decoded at all (see pngCardToWebp; an
+  // instance upload is only checked for its format).
+  const head = Buffer.alloc(30);
+  const fh = await fs.open(file, "r");
+  try {
+    await fh.read(head, 0, 30, 0);
+  } finally {
+    await fh.close();
+  }
+  const size = cardPixelSize(head);
+  if (!size || size.width <= width || size.width > 4096 || size.height > 4096) return null;
+  if (!(await cwebpAvailable())) return null;
+  const folder = path.dirname(copy);
+  await fs.mkdir(folder, { recursive: true });
+  const tmp = path.join(folder, `.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
+  try {
+    const args = [...COPY_ARGS, "-resize", String(width), "0", file, "-o", tmp];
+    if (!(await withCopySlot(() => run("cwebp", args)))) return null;
+    let body = await fs.readFile(tmp);
+    if (cardFormatOf(body) !== "webp") return null;
+    // A copy is never bigger than the card: a WebP card only just wider than
+    // the copy can be, and is then kept as its own copy.
+    if (body.length >= source.size && sniff(head, false) === "webp") {
+      body = await fs.readFile(file);
+      await fs.writeFile(tmp, body);
+    }
+    // Re-baked while it was being read: this copy is of the card before. The
+    // new one is newer than anything kept now, so the next request makes it.
+    const now = await fs.stat(file).catch(() => null);
+    if (!now || now.ino !== source.ino || now.mtimeMs !== source.mtimeMs || now.size !== source.size) return null;
+    await fs.rename(tmp, copy);
+    return body;
+  } finally {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Delete the copies of cards that are not of the current version: `-v<n>`,
+ * the suffix pruneRenders keeps. Copies of a current card stay, missing card
+ * or not: a card is only ever replaced under its own key, which re-makes them.
+ */
+export async function pruneCardCopies(dir: string, suffix: string): Promise<number> {
+  let removed = 0;
+  for (const width of CARD_WIDTHS) {
+    const folder = cardCopyDir(dir, width);
+    for (const name of await fs.readdir(folder).catch(() => [] as string[])) {
+      if (CARD_FILE_RE.test(name) && cardStem(name).endsWith(suffix)) continue;
+      await fs.rm(path.join(folder, name), { force: true }).catch(() => {});
+      removed++;
+    }
+  }
+  return removed;
 }

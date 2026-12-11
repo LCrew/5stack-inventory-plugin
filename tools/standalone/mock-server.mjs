@@ -64,7 +64,7 @@ import { fileURLToPath } from "node:url";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const cat = await import(join(REPO, "backend/src/catalog.ts"));
-const { cardFormatOf, CARD_FORMATS, findCard, readCard, storeCard } = await import(join(REPO, "backend/src/cardStore.ts"));
+const { cardCopyWidth, cardFormatOf, CARD_FORMATS, findCard, readCardAt, storeCard } = await import(join(REPO, "backend/src/cardStore.ts"));
 const store = await import(join(REPO, "backend/src/compositeStore.ts"));
 const shared = await import(join(REPO, "backend/src/sharedStores.ts"));
 const crafts = await import(join(REPO, "backend/src/stickerCrafts.ts"));
@@ -286,8 +286,10 @@ createServer(async (req, res) => {
       console.log(`card ${up[1]}: got ${format} ${body.length} bytes, stored ${stored.type} ${(await stat(stored.file)).size} bytes`);
       return json(res, { ok: true });
     }
+    // `?w=` through the backend's own copies (readCardAt), kept beside the
+    // cards in CARDS_DIR, so a grid here asks for and gets what it would there.
     const card = p.match(/^\/api\/renders\/inst-(\d+)-/);
-    const stored = card && (await readCard(CARDS_DIR, `inst-${card[1]}.png`));
+    const stored = card && (await readCardAt(CARDS_DIR, `inst-${card[1]}.png`, cardCopyWidth(url.searchParams.get("w") ?? undefined)));
     if (stored) {
       res.writeHead(200, { "content-type": stored.type });
       return res.end(stored.body);
@@ -299,7 +301,7 @@ createServer(async (req, res) => {
       let bytes = 0;
       for (const g of COMPOSITES.values()) for (const b of g.values()) (files++, (bytes += b.length));
       const z = { files: 0, bytes: 0 };
-      const cards = (await readdir(CARDS_DIR).catch(() => [])).length;
+      const cards = (await readdir(CARDS_DIR).catch(() => [])).filter((n) => !n.startsWith(".")).length;
       return json(res, { renders: { files: cards, bytes: 0 }, paints: z, images: z, models: z, composites: { files, bytes }, music: z, parts: {} });
     }
     if (p === "/api/admin/extract-models" && req.method === "GET") {

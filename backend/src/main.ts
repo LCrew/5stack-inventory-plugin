@@ -72,12 +72,15 @@ import {
   CARD_FILE_RE,
   CARD_FORMATS,
   CARD_KEY_RE,
+  cardCopyWidth,
   cardFormatOf,
   cardPixelSize,
   cardStem,
   findCard,
   plausibleCard,
+  pruneCardCopies,
   readCard,
+  readCardAt,
   storeCard,
 } from "./cardStore.ts";
 import {
@@ -479,6 +482,9 @@ async function pruneRenders(): Promise<number> {
     await fs.rm(path.join(RENDERS_DIR, name), { force: true }).catch(() => {});
     removed++;
   }
+  // And their right-sized copies (`?w=`), which live in folders of their own.
+  // Not counted: the number reported is cards.
+  await pruneCardCopies(RENDERS_DIR, suffix);
   return removed;
 }
 /**
@@ -745,14 +751,21 @@ serveAssetDir("/anims", ANIMS_DIR);
 //
 // The key names the card, not its format: `<key>.png` answers with the WebP
 // when that is what is stored, as image/webp (readCard in cardStore.ts).
+//
+// `?w=N` asks for the card about N pixels wide, for a grid that draws it far
+// smaller than it was baked: snapped up onto a fixed set of widths, made from
+// the stored card on first request and kept beside it; the stored card itself
+// when it is no wider, or when no copy can be made (readCardAt and
+// CARD_WIDTHS in cardStore.ts). Without `w`, exactly the stored card. Either
+// way the same headers, and a missing card is the same uncached 404.
 for (const route of ["/api/renders/:key", "/renders/:key"]) {
-  app.get<{ Params: { key: string } }>(route, async (request, reply) => {
+  app.get<{ Params: { key: string }; Querystring: { w?: string } }>(route, async (request, reply) => {
   const key = request.params.key;
   if (!CARD_KEY_RE.test(key)) {
     return reply.status(404).send({ error: "not found" });
   }
   try {
-    const card = await readCard(RENDERS_DIR, key);
+    const card = await readCardAt(RENDERS_DIR, key, cardCopyWidth(request.query?.w));
     if (!card) throw new Error("not stored");
     // CORS comes from @fastify/cors (echoed origin + allow-credentials). A
     // manual `*` here overrides that echo, and browsers reject `*` on
