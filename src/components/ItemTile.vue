@@ -220,6 +220,7 @@ const audioSrc = computed(() => (props.musicTrack === "mvp" ? props.inst.item?.m
 <template>
   <button
     data-role="item-tile"
+    :data-inst="inst.id"
     :data-origin="inst.origin ?? 'crafted'"
     class="group relative flex overflow-hidden rounded-lg border border-border bg-card text-left transition-colors hover:border-muted-foreground/40 disabled:opacity-50"
     :class="[

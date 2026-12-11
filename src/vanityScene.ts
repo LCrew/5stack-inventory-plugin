@@ -48,6 +48,7 @@ import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { applySceneLighting, stationaryLights, type ComputedLook, type SceneLight } from "./vanityLight";
 import { decodedSmall, disposeForGood, halfIfOver, imageSize, programsReady, uploadAcrossFrames } from "./bitmapTexture";
 import { PictureLetGo, decodePictureOffThread, isPixels, type Pixels } from "./pixelDecode";
+import { loadMark } from "./loadMarks";
 
 type Three = typeof ThreeNS;
 
@@ -2163,6 +2164,8 @@ export function createVanityBackdrop(THREE: Three): VanityBackdrop {
   };
   /** The scene is all in: draw it alone again. */
   const endWipe = () => {
+    // The scene is all in, whether it rose or came up at once.
+    if (v && !isPreview(v)) loadMark("scene-risen", v.map);
     wipeFrom = null;
     quadMat.uniforms.uWiping.value = 0;
     quadMat.uniforms.tPrev.value = null;

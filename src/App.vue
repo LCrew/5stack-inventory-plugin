@@ -10402,12 +10402,15 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
 
     <!-- Screen swap: Loadout and Inventory cross-slide so switching tabs reads
          as movement between two places, not a hard cut. -->
+    <!-- Short both ways: out-in runs the two back to back, and the next
+         screen is not fully there until both have played (load-time budget,
+         2026-12-11: 150 + 200 ms of the 0.5 s a page switch may take). -->
     <Transition
       v-else
       mode="out-in"
-      enter-active-class="transition duration-200 ease-out"
+      enter-active-class="transition duration-150 ease-out"
       :enter-from-class="viewEnterFrom"
-      leave-active-class="transition duration-150 ease-in"
+      leave-active-class="transition duration-75 ease-in"
       :leave-to-class="viewLeaveTo"
     >
       <!-- ============ ARMORY (catalog browser) ============

@@ -28,6 +28,7 @@ import { ACTION_ICON, ACTION_ICON_BOX, ACTION_ICON_VIEWBOX } from "../weaponActi
 import { glowStyle } from "../itemVisuals";
 import { choiceValue, choicesVersion } from "../devFlags";
 import { viewerEnvironment } from "../viewerEnvironments";
+import { loadMark } from "../loadMarks";
 import { sceneCamAdjusting } from "../sceneCam";
 import SceneCamPad from "./SceneCamPad.vue";
 import type { InspectTransport } from "../viewer3d";
@@ -198,6 +199,29 @@ onBeforeUnmount(() => clearTimeout(freezeTimer));
  */
 const artCover = ref<"off" | "on" | "fading">("off");
 let coverTimer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * The model's first frame, heard from the viewer (cs2-viewer-first-frame on
+ * the host): the art goes the moment there is a model under it. It used to
+ * wait a fixed 140 ms after the mount resolved and then fade for 300 ms, so
+ * a model that was ready at once still looked unfinished for 0.44 s (load-time
+ * budget, 2026-12-11). FIRST_FRAME_WAIT_MS is only the fallback for a viewer
+ * that never says.
+ */
+const FIRST_FRAME_WAIT_MS = 400;
+const ART_FADE_MS = 160;
+let frameSeen = false;
+function onFirstFrame() {
+  frameSeen = true;
+  if (artCover.value === "on" && !props.busy) fadeArt();
+}
+function fadeArt() {
+  clearTimeout(coverTimer);
+  artCover.value = "fading";
+  coverTimer = setTimeout(() => {
+    artCover.value = "off";
+    loadMark("stage-clear");
+  }, ART_FADE_MS + 20);
+}
 watch(
   () => [props.is3d, props.busy, frozen.value] as const,
   ([is3d, busy, held]) => {
@@ -207,14 +231,14 @@ watch(
       return;
     }
     if (busy && !held) {
+      // A new mount: its first frame is still to come.
+      frameSeen = false;
       artCover.value = "on";
       return;
     }
     if (artCover.value !== "on") return;
-    coverTimer = setTimeout(() => {
-      artCover.value = "fading";
-      coverTimer = setTimeout(() => (artCover.value = "off"), 360);
-    }, 140);
+    if (frameSeen) fadeArt();
+    else coverTimer = setTimeout(fadeArt, FIRST_FRAME_WAIT_MS);
   },
   { immediate: true },
 );
@@ -469,14 +493,14 @@ const backdropStyle = computed(() => {
     <div
       v-show="!is3d || artCover !== 'off'"
       class="flex h-full w-full items-center justify-center"
-      :class="is3d ? 'pointer-events-none absolute inset-0 z-[3] transition-opacity duration-300' : 'relative z-[2]'"
+      :class="is3d ? 'pointer-events-none absolute inset-0 z-[3] transition-opacity duration-150' : 'relative z-[2]'"
       :style="is3d && artCover === 'fading' ? { opacity: 0 } : undefined"
     >
       <slot name="flat" />
     </div>
 
     <!-- absolute, not h-full — see the note on min-h above. -->
-    <div v-show="is3d" ref="hostEl" class="absolute inset-0 z-[2]"></div>
+    <div v-show="is3d" ref="hostEl" class="absolute inset-0 z-[2]" @cs2-viewer-first-frame="onFirstFrame"></div>
     <!-- The held frame, over the gap. `object-contain` so a pane that resized
          mid-swap shows the old frame at its own shape rather than stretched. -->
     <Transition enter-active-class="transition-opacity duration-150" leave-active-class="transition-opacity duration-200" leave-to-class="opacity-0">

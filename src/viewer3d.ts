@@ -123,6 +123,7 @@ import {
 } from "./stattrakModule";
 import { createViewerCursor, type CursorMode } from "./viewerCursor";
 import { panAfterZoom, pointerMidpoint, type Vec2 } from "./viewerZoom";
+import { loadMark } from "./loadMarks";
 // Bundled, not fetched from anyone's CDN: CC0 from Poly Haven, see
 // src/assets/README.md. `?url` so Vite emits it as an asset and hands back a
 // base-correct URL instead of trying to parse Radiance HDR as a module.
@@ -16922,6 +16923,9 @@ async function buildViewer(
     vanityPreviewNow = null;
     vanityNow = v;
     vanityBg.setScene(v, vanityOpenDir);
+    // Up with nothing left to rise (a scene shown again): all in now. A
+    // scene that rises in marks it when its rise ends (vanityScene.ts).
+    if (!vanityBg.animating) loadMark("scene-risen", v.map);
     // A viewer mounted without a backdrop keeps the light only.
     vanityBg.mesh.visible = !opts?.noBackdrop;
     setBackdrop(null, false);
@@ -16945,6 +16949,7 @@ async function buildViewer(
     }
     // For a test rig to wait on, and for anyone inspecting the pane.
     container.dataset.vanity = v.map;
+    loadMark("scene-shown", v.map);
     // A scene no bundled card was shot for gets one from this view — once the
     // scene has risen in and settled (src/sceneryCards.ts).
     if (isIndexedSceneKey(r.key) && !hasSceneryCard(r.key) && !opts?.noBackdrop) {
@@ -18556,6 +18561,10 @@ async function buildViewer(
     if (!firstFrameDone) {
       firstFrameDone = true;
       mt.mark("first");
+      loadMark("viewer-first", model);
+      // For the page around it: the model is on screen now (ItemStage lets
+      // its 2D stand-in go on this, not on a guess at when it would be).
+      if (!opts?.still) container.dispatchEvent(new CustomEvent("cs2-viewer-first-frame", { bubbles: true }));
       // An item view readies first person; one in first person fetches its
       // actions' clips and sounds, so the first press plays at once.
       scheduleFpvWarm();
