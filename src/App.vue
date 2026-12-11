@@ -187,6 +187,7 @@ import { loadStickerCrafts } from "./stickerCraftsModel";
 import { useStickerCraftPlacement, type OutlineSpot } from "./composables/useStickerCraftPlacement";
 import { usePersistedBool, usePersistedEnum, usePersistedNumber } from "./composables/usePersistedRef";
 import { accentSoft, ART_FADE_B, attachmentsOf, canInspect, CARD_ART, CARD_CHROME_PX, glowStyle, hasScratch, hasSeed, hasWear, isCustomizable, isReadOnly, isUnboxed, itemName, RARITY_META, rarityName, rarityRank, selRing, STEAM_BLUE, stripName, weaponName, wearGradient, wearTier, wearPositionInTier } from "./itemVisuals";
+import { cardUrlForBoxIn, unsizedCardUrl } from "./cardSize";
 import { stackByDesign, TINT_SUFFIX } from "./decks";
 // The compositors themselves (paintComposite, gloveComposite: ~50 kB gzip with
 // compositeStore) are reached by `import()` where they are used, below. Only
@@ -6074,6 +6075,7 @@ function dockSelectPos(pos: string) {
   selectPos(pos);
   if (dockSmall.value) dockOpen.value = true;
 }
+let dockHoverFullTimer: ReturnType<typeof setTimeout> | undefined;
 function dockCardHover(e: PointerEvent) {
   if (!spotlight.value || dockOpening.value || !dockHoverArmed) return;
   const card = (e.target as Element | null)?.closest?.('[style*="grid-template-columns"] > *');
@@ -6082,11 +6084,25 @@ function dockCardHover(e: PointerEvent) {
     dockHover.value = null;
     return;
   }
-  const src = img.currentSrc || img.src;
-  if (dockHover.value?.src === src) return;
+  // The card's picture is the copy sized for its tile (`?w=`, src/cardSize.ts),
+  // and the stage draws it several times larger. That copy goes up at once,
+  // as before, and the full card replaces it once it has decoded, if the
+  // pointer stays: sweeping across the sheet does not download every card.
+  const shown = img.currentSrc || img.src;
+  const src = unsizedCardUrl(shown);
+  if (dockHover.value?.src === src || dockHover.value?.src === shown) return;
   const name = card.querySelector(".font-medium, .font-semibold")?.textContent?.trim() ?? "";
   const edge = (card as HTMLElement).style.borderBottomColor || card.querySelector<HTMLElement>('[style*="border-bottom"]')?.style.borderBottomColor;
-  dockHover.value = { src, name, rarity: edge || null };
+  dockHover.value = { src: shown, name, rarity: edge || null };
+  clearTimeout(dockHoverFullTimer);
+  if (src !== shown) {
+    dockHoverFullTimer = setTimeout(() => {
+      if (dockHover.value?.src !== shown) return;
+      void dockWarm(src).then((ok) => {
+        if (ok && dockHover.value?.src === shown) dockHover.value = { ...dockHover.value, src };
+      });
+    }, 120);
+  }
 }
 // Spotlight's slot list: three across, each tile as tall as the height allows
 // (up to square) so the whole loadout fits without scrolling.
@@ -6395,11 +6411,16 @@ function dockWarm(url?: string | null): Promise<boolean> {
 }
 // An owned item shows its baked render; one with no render yet shows its
 // catalogue picture instead (onRenderError), so that is the one to have on hand.
-const dockWarmVariant = (v: Skin | InventoryItem) =>
+// The render at the size the sheet's tiles ask for it (`?w=`): the size of the
+// tiles in the sheet now (cardUrlForBoxIn).
+const dockWarmVariant = (v: Skin | InventoryItem, sheet: Element | null) =>
   "item" in v
-    ? dockWarm(renderSrc(v as InventoryItem)).then((ok) => ok || dockWarm((v as InventoryItem).item?.image))
+    ? dockWarm(cardUrlForBoxIn(renderSrc(v as InventoryItem), sheet)).then((ok) => ok || dockWarm((v as InventoryItem).item?.image))
     : dockWarm(catalogArt.value[v.id] ?? (v as Skin).image);
-const dockWarmDeck = (variants: readonly (Skin | InventoryItem)[]) => Promise.all(variants.slice(0, 24).map(dockWarmVariant));
+const dockWarmDeck = (variants: readonly (Skin | InventoryItem)[]) => {
+  const sheet = loadoutEl.value?.querySelector('[data-role="picker-sheet"]') ?? null;
+  return Promise.all(variants.slice(0, 24).map((v) => dockWarmVariant(v, sheet)));
+};
 let dockWarmTimer: ReturnType<typeof setTimeout> | undefined;
 function dockDeckHover(variants: readonly (Skin | InventoryItem)[] | null) {
   clearTimeout(dockWarmTimer);

@@ -54,9 +54,12 @@ const tr = inject<(k: string, f: string, n?: Record<string, unknown>) => string>
         <Palette class="h-2.5 w-2.5" /> {{ count }}
       </span>
       <div :class="CARD_ART">
+        <!-- data-card-art: the deck's pictures open in tiles this size; see
+             cardBoxWidthIn in src/cardSize.ts. -->
         <img
           :src="face.item?.image ?? undefined"
           alt=""
+          data-card-art
           loading="lazy" decoding="async"
           class="max-h-full max-w-full object-contain transition-transform duration-200 ease-out group-hover:scale-105"
         />

@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-vue-next";
 import { formatPrice, type InventoryItem } from "../api";
+import { cardUrlForBoxIn } from "../cardSize";
 import { TINT_SUFFIX } from "../decks";
 import { accentSoft, CARD_CHROME_PX, itemName, selRing } from "../itemVisuals";
 import { ORIGIN_FILTERS, type OriginFilter } from "../loadoutModel";
@@ -149,10 +150,15 @@ function warmArt(url?: string | null): Promise<boolean> {
   return p;
 }
 // The baked render first; an item that has none yet shows its catalogue picture
-// (ItemArt's fallback), so that is the one to have on hand.
-const warmItem = (v: InventoryItem) =>
-  warmArt(itemArt ? itemArt.renderSrc(v) : null).then((ok) => ok || warmArt(v.item?.image));
-const warmDeck = (vs: readonly InventoryItem[]) => Promise.all(vs.slice(0, 24).map(warmItem));
+// (ItemArt's fallback), so that is the one to have on hand. The render at the
+// size the deck's tiles will ask for it (`?w=`), which is the size of the
+// tiles in this grid now: see cardUrlForBoxIn.
+const warmItem = (v: InventoryItem, grid: HTMLElement | null) =>
+  warmArt(itemArt ? cardUrlForBoxIn(itemArt.renderSrc(v), grid) : null).then((ok) => ok || warmArt(v.item?.image));
+const warmDeck = (vs: readonly InventoryItem[]) => {
+  const grid = gridEl();
+  return Promise.all(vs.slice(0, 24).map((v) => warmItem(v, grid)));
+};
 let warmTimer: ReturnType<typeof setTimeout> | undefined;
 function deckHover(vs: readonly InventoryItem[] | null) {
   clearTimeout(warmTimer);
