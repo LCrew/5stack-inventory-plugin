@@ -940,6 +940,9 @@ export interface WeaponWeather {
   sync(): void;
   /** The timer, per frame. `rate` is the timer speed knob (0 freezes it). */
   tick(dtSeconds: number, rate: number): void;
+  /** The twins made so far (their programs are kept past dispose: viewer3d
+   *  keepPrograms). */
+  twinMaterials(): Mat[];
   dispose(): void;
 }
 
@@ -1036,6 +1039,9 @@ export function createWeaponWeather(THREE: Three, meshes: () => ThreeNS.Mesh[]):
       // for a day would step visibly. 1000 s is a whole number of every cycle
       // the shader runs at speed 1 (10 s, 5 s).
       uniforms.uRainTimer.value = (uniforms.uRainTimer.value + dt * rate) % 1000;
+    },
+    twinMaterials() {
+      return [...twins.values()];
     },
     dispose() {
       if (active) remap(originalOf);

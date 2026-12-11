@@ -191,15 +191,26 @@ export function prefetchScenery() {
     /* no storage: the choice's own answer */
   }
   const env = isIndexedSceneKey(raw) ? raw! : choiceValue("env");
-  if (!isIndexedSceneKey(env) && !viewerEnvironment(env).vanity) return plog("skip", "scenery", `${env} is not a 3D scene`);
+  if (!isIndexedSceneKey(env) && !viewerEnvironment(env).vanity) {
+    // A scenery that is not a 3D scene: the one pinned before it goes back.
+    void viewer3d()
+      .then((v) => v.pinScenery(env))
+      .catch(() => {});
+    return plog("skip", "scenery", `${env} is not a 3D scene`);
+  }
   const go = () => {
     plog("scenery", env);
+    // Pinned, not only warmed: kept built for the session (pinScenery), so a
+    // 3D open an hour later is as quick as the first.
     void viewer3d()
-      .then((v) => v.prewarmScene(env))
+      .then((v) => v.pinScenery(env))
       .catch(() => {});
   };
-  if (typeof requestIdleCallback === "function") requestIdleCallback(go, { timeout: 4000 });
-  else setTimeout(go, 1500);
+  // Soon after the grid is up rather than whenever the page next idles: the
+  // build is ~1.7 s of work even from the HTTP cache (WebKit), and every
+  // 3D open before it is done waits for the rest.
+  if (typeof requestIdleCallback === "function") requestIdleCallback(go, { timeout: 600 });
+  else setTimeout(go, 300);
 }
 
 export function prefetchEquipped(rows: LoadoutEntry[], inventory: InventoryItem[], team?: string) {
@@ -218,11 +229,17 @@ export function prefetchEquipped(rows: LoadoutEntry[], inventory: InventoryItem[
   if (!subjects.length) return;
   plog("idle: equipped", subjects.map((s) => s.item?.name));
   const idleIntent = new Intent();
+  // The first painted weapon is also BUILT (prebuildView), not only fetched:
+  // its programs for the user's lighting — a 3D scenery's above all, whose
+  // reflections are part of every program, ~0.3-0.5 s to compile in WebKit —
+  // are what every weapon opened after it shares, so the first open of the
+  // session does not pay for them.
+  const first = subjects.find((s) => s.item?.type === "weapon" && s.item?.paintMaterial);
   void (async () => {
     for (const s of subjects) {
       await whenIdle();
       if (blocked()) return;
-      await plan(s, "idle", idleIntent).catch((e) => plog("plan failed", e));
+      await plan(s, "idle", idleIntent, s === first).catch((e) => plog("plan failed", e));
     }
   })();
 }
@@ -236,7 +253,7 @@ function whenIdle(): Promise<void> {
 
 // ---- The plan ---------------------------------------------------------------
 
-async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent) {
+async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, build = reason === "hover") {
   const item = s.item!;
   const lane = LANE[reason];
   const sync = resolveViewerModelSync(item);
@@ -267,8 +284,9 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent) {
   // A pointer still resting on it: build the view itself, not only its bytes
   // (viewer3d.ts prebuildView), so the click opens it like a reopen. With the
   // options the item's own view mounts with (craftVisualOpts in App.vue) —
-  // what the build caches is keyed on them. Desktop only, never on idle.
-  if (reason === "hover" && !intent.cancelled && !COARSE) {
+  // what the build caches is keyed on them. Desktop only; on idle only for
+  // the one item prefetchEquipped names.
+  if (build && !intent.cancelled && !COARSE) {
     const v = await viewer3d();
     plog("prebuild", target.model);
     void v.prebuildView(target.model, {

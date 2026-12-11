@@ -97,7 +97,7 @@ import {
 // /admin and the render-test sweep it owns are ~170kB of component that a
 // player never reaches. Async so they arrive with the route.
 const AdminConsole = defineAsyncComponent(() => import("./components/AdminConsole.vue"));
-import { flagValue, flagsVersion } from "./devFlags";
+import { choiceValue, choicesVersion, flagValue, flagsVersion } from "./devFlags";
 // The catalog browser (its own screen) and the sticker/charm picker (an
 // overlay) are never on screen at load either: async, ~39kB off the boot chunk.
 const Armory = defineAsyncComponent(() => import("./components/Armory.vue"));
@@ -810,6 +810,12 @@ function clearSheetFacets() {
   sheetTint.value = "";
   sheetDesign.value = null;
 }
+// LCrew fork: the 3D scenery kept built for the session follows the Scenery
+// choice — the new one is built, the old one let go (prefetch.ts).
+watch(
+  () => (void choicesVersion.value, choiceValue("env")),
+  () => prefetchScenery(),
+);
 watch(sheetKey, (key) => {
   sheetSearch.value = "";
   clearSheetFacets();
@@ -9201,6 +9207,8 @@ async function load() {
       // Idle-time warm of the equipped items' 3D views — see src/prefetch.ts.
       prefetchEquipped(current, inv, team.value);
       // ...and the 3D scene, if the scenery is one: the slow half of an open.
+      // Kept built for the session, and the next choice instead when it
+      // changes (the watch below).
       prefetchScenery();
       // ...and what any first 3D open pays once (three, the renderer, the
       // preset's lighting), on a desktop — see viewer3dLazy.

@@ -832,6 +832,80 @@ export async function prewarmScene(envKey: string, spot: VanitySpot = "weapon", 
   if (v) releaseVanity(vanityKey(map, pick), linger);
 }
 
+/** Programs kept past the viewers that compiled them (keepPrograms). */
+const keptPrograms = new WeakSet<object>();
+/**
+ * THE PROGRAMS OUTLIVE THE VIEWER (LCrew fork, 2026-12-11). A viewer's
+ * dispose frees its own materials — the weather twins, the sticker and
+ * charm materials, the turntable ring — and three destroys a program when
+ * the last material using it goes, so the next open of the same item
+ * compiled, linked and (in WebKit) built GPU pipelines for all of them
+ * again: ~0.3 s of every reopen on a rainy 3D scenery. One extra reference
+ * each keeps them in three's program cache for the session; that is a few
+ * dozen programs, the same handful of looks every item is drawn in.
+ */
+function keepPrograms(
+  renderer: import("three").WebGLRenderer,
+  root: import("three").Object3D,
+  extra?: readonly import("three").Material[],
+): void {
+  const keep = (m: import("three").Material | null | undefined) => {
+    if (!m) return;
+    const p = (renderer.properties.get(m) as { currentProgram?: { usedTimes?: number } }).currentProgram;
+    if (!p || keptPrograms.has(p) || typeof p.usedTimes !== "number") return;
+    p.usedTimes++;
+    keptPrograms.add(p);
+  };
+  try {
+    root.traverse((o) => {
+      const m = (o as import("three").Mesh).material;
+      for (const mat of Array.isArray(m) ? m : [m]) keep(mat);
+    });
+    for (const m of extra ?? []) keep(m);
+  } catch {
+    /* nothing kept: the next open compiles, as it always did */
+  }
+}
+/** Item programs whose GPU pipelines are built for a kind of target (see
+ *  warmItemPrograms): program -> the target kinds it has been drawn into. */
+const warmedItemPrograms = new WeakMap<object, Set<string>>();
+/** The scenery kept built for the session (pinScenery): its key and the
+ *  scene's cache key, for letting it go when the choice changes. */
+let pinnedScene: { env: string; key: string } | null = null;
+/**
+ * THE CHOSEN 3D SCENERY, KEPT BUILT FOR THE SESSION on a desktop (LCrew fork,
+ * 2026-12-11). prewarmScene built it ahead of the first open and let it go
+ * after SCENE_LINGER_MS (10 min): an inventory left open that long rebuilt it
+ * on the next 3D open — 1.7 s of CPU and GPU in WebKit with every file
+ * cached, 4-12 s from the network. Pinned, every open shows it at once
+ * (~40-110 ms). A new choice lets the old one go (with the usual linger, so
+ * flipping back is still quick) and pins the new one. Not on a phone, whose
+ * memory a scene (100-280 MB) is what the case openings were reloaded over.
+ */
+export async function pinScenery(envKey: string): Promise<void> {
+  if (COARSE_POINTER) return;
+  if (pinnedScene?.env === envKey) return;
+  const old = pinnedScene;
+  pinnedScene = null;
+  if (old) releaseVanity(old.key, SCENE_LINGER_MS);
+  if (isIndexedSceneKey(envKey)) await loadIndexedScenes();
+  const rig = viewerEnvironment(envKey);
+  if (!rig.vanity) return;
+  const map = await resolveSceneMap(rig.vanity.map);
+  if (!map) return;
+  const mine = (pinnedScene = { env: envKey, key: vanityKey(map) });
+  const { THREE, GLTFLoader } = await loadThree();
+  const v = await acquireVanity({ THREE, GLTFLoader }, getSharedGL(THREE).renderer, map);
+  // Superseded while it loaded (another choice pinned since): this reference
+  // goes back at once, with the linger an unpinned scene gets.
+  if (pinnedScene !== mine) {
+    if (v) releaseVanity(mine.key, SCENE_LINGER_MS);
+    return;
+  }
+  // A failed load holds nothing; the next pin tries again.
+  if (!v) pinnedScene = null;
+}
+
 /** Names a view by what its build puts in the caches (the GLB variant, the
  *  composite), for queueBuild's same-view rule. */
 function prebuildKey(model: string, opts: ViewerOpts | undefined): string {
@@ -17249,6 +17323,7 @@ async function buildViewer(
       }
     }
     if (!variants.length) return;
+    const warmT0 = performance.now();
     for (const v of variants) warmedFor.add(v.key);
     const standIn = variants.some((v) => v.standIn) ? cubeUvStandIn(THREE, renderer) : null;
     const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: COMPOSER_MSAA });
@@ -17272,20 +17347,61 @@ async function buildViewer(
         renderer.setRenderTarget(target);
       }
     };
-    for (const v of variants) as(v, () => renderer.compile(scene, camera));
+    // The programs each look draws the item with, read straight after its
+    // compile (three's own record of the material's program).
+    const progsOf = new Map<(typeof variants)[number], object[]>();
+    const itemPrograms = () => {
+      const out: object[] = [];
+      scene.traverse((o) => {
+        const m = (o as import("three").Mesh).material;
+        for (const mat of Array.isArray(m) ? m : m ? [m] : []) {
+          const p = (renderer.properties.get(mat) as { currentProgram?: object }).currentProgram;
+          if (p) out.push(p);
+        }
+      });
+      return out;
+    };
+    for (const v of variants)
+      as(v, () => {
+        renderer.compile(scene, camera);
+        progsOf.set(v, itemPrograms());
+      });
+    // SHARED ACROSS VIEWERS (2026-12-11): a program another viewer has
+    // already drawn into this kind of target has its GPU pipeline built, so
+    // drawing it again here, and waiting on the fence after, buys nothing.
+    // `warmedFor` is this viewer's own; every reopen of an item on a 3D
+    // scenery paid ~320 ms (WebKit) of draws and fence for pipelines that
+    // existed already.
+    const fmt = `half|${COMPOSER_MSAA}`;
+    const todo = variants.filter((v) => (progsOf.get(v) ?? []).some((p) => !warmedItemPrograms.get(p)?.has(fmt)));
+    if (PERF) console.info(`[viewer3d perf] warmItemPrograms: ${variants.length} looks, ${todo.length} to draw, compiled by ${(performance.now() - warmT0).toFixed(0)} ms`);
+    if (!todo.length) {
+      rt.dispose();
+      standIn?.dispose();
+      return;
+    }
     await programsReady(renderer, programsBefore, 3000);
-    if (!disposed) for (const v of variants) as(v, () => renderer.render(scene, camera));
+    if (!disposed) for (const v of todo) as(v, () => renderer.render(scene, camera));
     // Opening: wait here, behind the spinner, until the GPU has built them —
     // one texel read back on a fence, so the page is not blocked meanwhile —
     // so the first frames shown are not queued behind that work (any link in
     // them waited ~400 ms, 2026-12-09).
+    if (PERF) console.info(`[viewer3d perf] warmItemPrograms: drawn by ${(performance.now() - warmT0).toFixed(0)} ms`);
     if (opening && !disposed) {
       try {
         await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1, new Uint16Array(4));
+        if (PERF) console.info(`[viewer3d perf] warmItemPrograms: fenced by ${(performance.now() - warmT0).toFixed(0)} ms`);
       } catch {
         /* a target that cannot be read back: the frames wait instead */
       }
     }
+    if (!disposed)
+      for (const v of todo)
+        for (const p of progsOf.get(v) ?? []) {
+          const fmts = warmedItemPrograms.get(p) ?? new Set<string>();
+          fmts.add(fmt);
+          warmedItemPrograms.set(p, fmts);
+        }
     rt.dispose();
     standIn?.dispose();
   }
@@ -19522,6 +19638,9 @@ async function buildViewer(
       return await new Promise<Blob | null>((resolve) => view.toBlob(resolve, "image/png"));
     },
     dispose() {
+      // Before anything below disposes a material: its program stays compiled
+      // for the next viewer (keepPrograms).
+      keepPrograms(renderer, scene, weather?.twinMaterials());
       disposed = true;
       release();
       cancelAnimationFrame(raf);
@@ -19730,6 +19849,7 @@ async function buildViewer(
       }
       if (PERF && texLog.length) console.log(`[viewer3d perf] texture uploads at mount:\n  ${texLog.join("\n  ")}`);
     }
+    mt.mark("upload");
     // A viewer opening on a 3D scenery: the item's pipelines for it now,
     // behind the spinner, not in the frame that shows the scene.
     // THE COMPOSER, BUILT AND RUN ONCE OFF SCREEN NOW: it is otherwise built
@@ -19759,6 +19879,7 @@ async function buildViewer(
         // The first frame builds it, as it always did.
       }
     }
+    mt.mark("composer");
     // Not for a superseded build: the warm-up waits on the GPU (links and a
     // read-back fence), with the build queue held behind it. (The checks are
     // the call sites'; warmItemPrograms itself is unchanged.)
