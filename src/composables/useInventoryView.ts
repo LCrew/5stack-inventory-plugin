@@ -44,6 +44,28 @@ export interface InventoryViewOptions {
   sort: (list: InventoryItem[], mode: SortMode, dir: SortDir) => InventoryItem[];
 }
 
+/**
+ * How many tiles fill the window the grid opens in, at the stored card size
+ * (read straight from storage: the card-size ref is made further down, and a
+ * getter here would run before it exists). The first window mounts that many
+ * instead of WINDOW_FIRST: the page is not done until the cards you can see
+ * are there, and topping a 24-card window up over the next frames made the
+ * last visible row land ~0.3 s after the first (load-time budget, 2026-12-11).
+ * Capped, so a huge screen still mounts in one bounded task.
+ */
+function viewportTiles(): number {
+  if (typeof window === "undefined") return WINDOW_FIRST;
+  let card = 164;
+  try {
+    card = Number(JSON.parse(localStorage.getItem("cs2inv.cardSize") ?? "164")) || 164;
+  } catch {
+    /* the default size */
+  }
+  const cols = Math.max(1, Math.floor(window.innerWidth / (card + 12)));
+  const rows = Math.ceil(window.innerHeight / (card + CARD_CHROME_PX)) + 1;
+  return Math.min(96, Math.max(WINDOW_FIRST, cols * rows));
+}
+
 export function useInventoryView(opts: InventoryViewOptions) {
   const { inventory, weapons, tintColors } = opts;
 
@@ -262,7 +284,7 @@ export function useInventoryView(opts: InventoryViewOptions) {
   );
   // The small step: this grid is the one people scroll end to end. See
   // WINDOW_STEP_SMOOTH for the frame times that chose it.
-  const inventoryWindow = useRenderWindow(inventoryStacks, () => invFilterSig.value, WINDOW_STEP_SMOOTH);
+  const inventoryWindow = useRenderWindow(inventoryStacks, () => invFilterSig.value, WINDOW_STEP_SMOOTH, viewportTiles());
   // Down HERE, not up beside invFade where it reads more naturally, because `watch`
   // runs its source getters once at creation to seed the old value — it does that
   // with or without `immediate`. Sitting above these two consts, both getters threw

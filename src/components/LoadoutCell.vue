@@ -82,7 +82,10 @@ const swapKey = computed(() => {
   const what = props.inst ? `i:${props.inst.id}` : props.item ? `c:${props.item.id}` : `img:${props.image ?? ""}`;
   return `${what}|${props.dim ? 1 : 0}`;
 });
-const swapDelay = computed(() => (props.wave ? `${Math.min(props.index * 16, 220)}ms` : "0ms"));
+// A wave, but one that is over within ~0.3 s of the grid arriving — it runs
+// on the first paint of the loadout too (`appear`), where it was the last
+// 0.4 s of the page loading (load-time budget, 2026-12-11).
+const swapDelay = computed(() => (props.wave ? `${Math.min(props.index * 7, 100)}ms` : "0ms"));
 function pinLeaving(el: Element) {
   if (!props.swap) return;
   const e = el as HTMLElement;
