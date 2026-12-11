@@ -696,6 +696,31 @@ function spotOf(THREE: Three, ents: Entity[], pick?: VanityPick) {
 }
 
 /**
+ * A CUT PACKED WITH MESHOPTIMIZER (scripts/scene-pack.mjs, LCrew fork
+ * 2026-12-11): its geometry compressed (KHR_meshopt_compression), ~30-40%
+ * fewer bytes over the wire and decoded at GB/s as it parses. A loader for a
+ * cut gets three's decoder only when the cut says it needs one, so a cut made
+ * before (and every other GLB) loads exactly as it always did and the decoder
+ * (~25 kB) is not fetched for it.
+ */
+function glbNeedsMeshopt(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 20) return false;
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x46546c67 || dv.getUint32(16, true) !== 0x4e4f534a) return false;
+  const len = Math.min(dv.getUint32(12, true), buf.byteLength - 20);
+  // The JSON chunk's extension lists, read as text: no parse needed.
+  return /meshopt_compression/.test(new TextDecoder().decode(new Uint8Array(buf, 20, len)));
+}
+async function cutLoader(GLTFLoader: typeof GLTFLoaderT, buf: ArrayBuffer, manager?: ThreeNS.LoadingManager) {
+  const loader = new GLTFLoader(manager);
+  if (glbNeedsMeshopt(buf)) {
+    const { MeshoptDecoder } = await import("three/examples/jsm/libs/meshopt_decoder.module.js");
+    loader.setMeshoptDecoder(MeshoptDecoder);
+  }
+  return loader;
+}
+
+/**
  * The cut as geometry only: the same GLB with its images, textures, samplers
  * and materials taken out, so GLTFLoader parses it without waiting on a single
  * texture. The binary chunk is the original's, untouched. Null for a buffer
@@ -856,7 +881,7 @@ async function buildPreview(
 ): Promise<VanityPreview | null> {
   const stripped = stripGlb(buf);
   if (!stripped) return null;
-  const gltf = await new GLTFLoader().parseAsync(stripped, base);
+  const gltf = await (await cutLoader(GLTFLoader, stripped)).parseAsync(stripped, base);
   const root = gltf.scene;
   const ents = ((root.userData?.vanity as { entities?: Entity[] } | undefined)?.entities ?? []) as Entity[];
   const spot = spotOf(THREE, ents, pick);
@@ -1162,7 +1187,7 @@ async function loadVanity(
   // The pictures decoded off the main thread, an opaque one as pixels, and a
   // phone's at the size it draws them (smallBitmapLoader).
   manager.addHandler(/\.(webp|png)([?#]|$)/i, smallBitmapLoader(THREE, manager, SCENE_TEX_MAX, stopped));
-  const gltf = await new GLTFLoader(manager).parseAsync(buf, base);
+  const gltf = await (await cutLoader(GLTFLoader, buf, manager)).parseAsync(buf, base);
   mark("parsed (textures decoded)");
   const root = gltf.scene;
   // Given back if the load stops from here on: its geometry, materials and

@@ -1040,10 +1040,25 @@ if (!out.textures.length) delete out.textures;
 if (!out.images.length) delete out.images;
 if (!out.samplers.length) delete out.samplers;
 fs.mkdirSync(path.dirname(outGlb), { recursive: true });
-fs.writeFileSync(outGlb, writeGlb(out, binAll));
+// The geometry meshopt-compressed (scene-pack.mjs): the viewer decodes it as it
+// parses. SCENE_MESHOPT=0 writes it as before; an install without the
+// meshoptimizer package does too, and says so.
+let glbBytes = writeGlb(out, binAll);
+let packed = null;
+if (process.env.SCENE_MESHOPT !== "0") {
+  const { packSceneGlb } = await import("./scene-pack.mjs");
+  const bits = (v) => (Number(v) >= 8 && Number(v) <= 24 ? Number(v) : undefined);
+  const r = await packSceneGlb(glbBytes, { posBits: bits(process.env.SCENE_MESHOPT_POS_BITS), uvBits: bits(process.env.SCENE_MESHOPT_UV_BITS) });
+  if (r) {
+    packed = { before: r.before, after: r.after };
+    glbBytes = r.buf;
+  } else console.error("scene-lite: meshoptimizer is not installed — the cut is written unpacked");
+}
+fs.writeFileSync(outGlb, glbBytes);
 const summary = {
   path: outGlb,
   bytes: fs.statSync(outGlb).size,
+  ...(packed ? { meshopt: packed } : {}),
   nodes: out.nodes.length,
   dropped,
   culled,
