@@ -65,6 +65,27 @@ export function prefetchViewer3d(): void {
   else setTimeout(warm, 1500);
 }
 
+/**
+ * LCrew fork: the first 3D open of a session, paid at idle on a DESKTOP — the
+ * viewer chunk and three, the renderer, the preset's lighting (viewer3d's
+ * prewarmRuntime). The browse-only visitor this file's header protects is a
+ * phone or a slow link far more often than a desktop on this plugin, and
+ * there it is skipped (coarse pointer, Save-Data, a 2g estimate). The 0.5 s
+ * budget for a 3D open (2026-12-11) cannot carry a ~1 MB module parse and a
+ * renderer's first setup.
+ */
+export function prewarmViewerRuntime(): void {
+  if (typeof window === "undefined" || window.matchMedia?.("(pointer: coarse)").matches) return;
+  const conn = (navigator as { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  if (conn?.saveData || (conn?.effectiveType ?? "").includes("2g")) return;
+  const warm = () =>
+    void viewer3d()
+      .then((m) => m.prewarmRuntime())
+      .catch(() => {});
+  if (typeof requestIdleCallback === "function") requestIdleCallback(warm, { timeout: 2000 });
+  else setTimeout(warm, 800);
+}
+
 export const mountViewer: typeof Viewer3d.mountViewer = (...args) => viewer3d().then((m) => m.mountViewer(...args));
 
 export const snapshotModel: typeof Viewer3d.snapshotModel = (...args) => viewer3d().then((m) => m.snapshotModel(...args));

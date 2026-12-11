@@ -20,7 +20,7 @@
 // node, and two canvases in one host is the "gun renders below the pane" bug.
 import { nextTick, ref } from "vue";
 import { mdebug } from "../mdebug";
-import { mountViewer } from "../viewer3dLazy";
+import { mountViewer, viewer3d } from "../viewer3dLazy";
 import type { ViewerHandle, ViewerOpts } from "../viewer3d";
 
 export interface ViewerMountSpec {
@@ -89,6 +89,10 @@ export function useViewerMount(spec: ViewerMountSpec) {
     const mine = ++generation;
     const mineStill = () => mine === generation;
     mountStarted = true;
+    // The viewer's code now, not once `build` has answered: some callers
+    // await a round trip in there (the sticker markup), and the chunk and
+    // three used to wait behind it (~130 ms on a first open, 2026-12-11).
+    void viewer3d().catch(() => {});
 
     busy.value = true;
     const host = spec.waitForHost ? await spec.waitForHost() : (await nextTick(), spec.host());

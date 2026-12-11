@@ -264,6 +264,22 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent) {
   if (target.kind === "glove" && item.paintMaterial) jobs.push(warmGlovePaint(item.paintMaterial, lane, intent));
   await Promise.all(jobs);
   plog("plan done", reason, target.model, `${(performance.now() - t0).toFixed(0)}ms`, prefetchStats());
+  // A pointer still resting on it: build the view itself, not only its bytes
+  // (viewer3d.ts prebuildView), so the click opens it like a reopen. With the
+  // options the item's own view mounts with (craftVisualOpts in App.vue) —
+  // what the build caches is keyed on them. Desktop only, never on idle.
+  if (reason === "hover" && !intent.cancelled && !COARSE) {
+    const v = await viewer3d();
+    plog("prebuild", target.model);
+    void v.prebuildView(target.model, {
+      kind: target.kind,
+      charmSpec: target.charm ?? null,
+      paintMaterial: item.paintMaterial ?? null,
+      legacyPaint: !!item.legacyPaint,
+      wear: Number(s.wear ?? 0),
+      seed: Number(s.seed ?? 0),
+    });
+  }
 }
 
 /** Warm `url` unless a loader asked for it after `mark` (it went to the network

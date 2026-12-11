@@ -217,10 +217,11 @@ function onFirstFrame() {
 function fadeArt() {
   clearTimeout(coverTimer);
   artCover.value = "fading";
-  coverTimer = setTimeout(() => {
-    artCover.value = "off";
-    loadMark("stage-clear");
-  }, ART_FADE_MS + 20);
+  coverTimer = setTimeout(() => (artCover.value = "off"), ART_FADE_MS + 20);
+}
+/** The art's fade has ended: the model is all there is (a test rig waits on it). */
+function onArtFaded(e: TransitionEvent) {
+  if (e.propertyName === "opacity" && artCover.value !== "on") loadMark("stage-clear");
 }
 watch(
   () => [props.is3d, props.busy, frozen.value] as const,
@@ -495,6 +496,7 @@ const backdropStyle = computed(() => {
       class="flex h-full w-full items-center justify-center"
       :class="is3d ? 'pointer-events-none absolute inset-0 z-[3] transition-opacity duration-150' : 'relative z-[2]'"
       :style="is3d && artCover === 'fading' ? { opacity: 0 } : undefined"
+      @transitionend.self="onArtFaded"
     >
       <slot name="flat" />
     </div>

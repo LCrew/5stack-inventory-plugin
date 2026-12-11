@@ -204,12 +204,16 @@ export type BuildPriority = "interactive" | "background";
  */
 type BuildTask = {
   priority: BuildPriority;
+  /** What the build makes (prebuildKey): an interactive open of the SAME
+   *  view does not preempt a background prebuild of it — it waits the rest of
+   *  it out and opens from what that put in the caches. */
+  key?: string;
   signal?: AbortSignal;
   run: (signal: AbortSignal) => Promise<unknown>;
   resolve: (v: never) => void;
   reject: (e: unknown) => void;
 };
-let activeBuild: { priority: BuildPriority; preempt: AbortController } | null = null;
+let activeBuild: { priority: BuildPriority; key?: string; preempt: AbortController } | null = null;
 const pendingBuilds: BuildTask[] = [];
 let buildsInFlight = 0;
 
@@ -217,12 +221,14 @@ function queueBuild<T>(
   priority: BuildPriority,
   signal: AbortSignal | undefined,
   run: (signal: AbortSignal) => Promise<T>,
+  key?: string,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    pendingBuilds.push({ priority, signal, run, resolve: resolve as never, reject });
+    pendingBuilds.push({ priority, key, signal, run, resolve: resolve as never, reject });
     // Don't make a human wait behind card art. The bake dies at its next
-    // checkpoint and is retried later.
-    if (priority === "interactive" && activeBuild?.priority === "background") {
+    // checkpoint and is retried later. A prebuild of the very view being
+    // opened is the exception: it is the open's own work, done early.
+    if (priority === "interactive" && activeBuild?.priority === "background" && !(key && activeBuild.key === key)) {
       activeBuild.preempt.abort();
     }
     pumpBuilds();
@@ -246,7 +252,7 @@ function pumpBuilds(): void {
   // no feature detection; the `once` listener dies with the task.
   const preempt = new AbortController();
   task.signal?.addEventListener("abort", () => preempt.abort(), { once: true });
-  activeBuild = { priority: task.priority, preempt };
+  activeBuild = { priority: task.priority, key: task.key, preempt };
   buildsInFlight++;
   task
     .run(preempt.signal)
@@ -824,6 +830,78 @@ export async function prewarmScene(envKey: string, spot: VanitySpot = "weapon", 
   // A failed load left the cache with the reference it was given: a release
   // now could only take one from a fresh load another viewer started since.
   if (v) releaseVanity(vanityKey(map, pick), linger);
+}
+
+/** Names a view by what its build puts in the caches (the GLB variant, the
+ *  composite), for queueBuild's same-view rule. */
+function prebuildKey(model: string, opts: ViewerOpts | undefined): string {
+  return [model, opts?.kind ?? "weapon", opts?.paintMaterial ?? "", opts?.legacyPaint ? 1 : 0, Number(opts?.wear ?? 0).toFixed(4), opts?.seed ?? 0].join("|");
+}
+/** The one prebuild in flight (prebuildView): a newer one replaces it. */
+let prebuilding: { key: string; ac: AbortController } | null = null;
+/**
+ * A VIEW BUILT BEFORE IT IS OPENED (LCrew fork, 2026-12-11). A pointer
+ * resting on an item (prefetch.ts, after its bytes are warm) builds that
+ * item's view in a host no one sees, on the background lane, and lets it go
+ * the moment it is built: the parse and its textures on the GPU, the paint
+ * composite, the posed geometry and the programs stay in the session's caches
+ * (gltfCache, the composite LRU, three's program cache), so the click that
+ * follows opens the way a reopen does — measured ~60-90 ms to the first
+ * frame against 0.35-1.2 s from the HTTP cache alone (WebKit and Chromium).
+ *
+ * At most one at a time: a newer prebuild aborts the older one, an open of
+ * anything else preempts it (queueBuild), and an open of the SAME view waits
+ * for it rather than throwing its work away. Nothing here holds GPU memory
+ * past its own build: what it leaves behind is held by the caches, which
+ * evict by their own budgets.
+ */
+export async function prebuildView(model: string, opts: ViewerOpts): Promise<void> {
+  if (COARSE_POINTER || typeof document === "undefined") return;
+  // Not under a live viewer: its frames would pay for this one's build, and
+  // a 3D view on screen already shows (or swaps to) what the pointer is on.
+  if (liveViewers > 0) return;
+  const key = prebuildKey(model, opts);
+  if (prebuilding?.key === key) return;
+  prebuilding?.ac.abort();
+  const ac = new AbortController();
+  const mine = (prebuilding = { key, ac });
+  // The size of the item stage it stands in for: the composer and the framing
+  // are sized from it, nothing cached is.
+  const host = document.createElement("div");
+  host.setAttribute("aria-hidden", "true");
+  host.style.cssText = `position:fixed;left:-20000px;top:0;width:${Math.max(320, innerWidth)}px;height:${Math.max(240, innerHeight - 140)}px;pointer-events:none;contain:strict`;
+  document.body.appendChild(host);
+  try {
+    const h = await mountViewer(host, model, { ...opts, still: false, interactive: false, priority: "background", signal: ac.signal });
+    h.dispose();
+  } catch {
+    /* aborted, preempted or failed: what it got as far as stays cached */
+  } finally {
+    host.remove();
+    if (prebuilding === mine) prebuilding = null;
+  }
+}
+
+/**
+ * WHAT EVERY FIRST OPEN OF A SESSION PAYS, PAID BEFORE IT: three's modules
+ * evaluated, the shared WebGL context and renderer made, and the lighting the
+ * user's preset needs (its photograph and the environment built from it, or
+ * the studio HDRI prefiltered). Each is cached for the session by the code
+ * that makes it, so a mount after this finds them ready; nothing here holds
+ * anything a mount would not hold anyway. Measured 2026-12-11: the first 3D
+ * open of a session took ~470 ms longer than the second (Chromium, files
+ * cached), and this was most of the difference. Called at idle on a desktop
+ * (viewer3dLazy.prewarmViewerRuntime).
+ */
+export async function prewarmRuntime(): Promise<void> {
+  const rig = mountRig(undefined);
+  if (rigUsesStudioEnv(rig)) void loadStudioHdr();
+  const { THREE, RoomEnvironment } = await loadThree();
+  const gl = getSharedGL(THREE);
+  if (rig.daylight) getDaylight(THREE, gl.renderer, daylightTone(rig.daylight));
+  const photo = rig.backdrop ? await loadPlate(THREE, rig.backdrop.image) : null;
+  if (photo && rig.backdrop) getBackdropEnv(THREE, gl.renderer, rig.backdrop.image, photo);
+  if (rigUsesStudioEnv(rig) || (rig.backdrop && !photo)) await getStudioEnv(THREE, RoomEnvironment, gl);
 }
 
 /**
@@ -5341,8 +5419,11 @@ export async function mountViewer(
   // after the canvas went in.
   const mounted: { view?: HTMLCanvasElement; undo: Array<() => void> } = { undo: [] };
   try {
-    return await queueBuild(opts?.priority ?? "interactive", opts?.signal, (signal) =>
-      buildViewer(container, model, opts, signal, mounted),
+    return await queueBuild(
+      opts?.priority ?? "interactive",
+      opts?.signal,
+      (signal) => buildViewer(container, model, opts, signal, mounted),
+      opts?.still ? undefined : prebuildKey(model, opts),
     );
   } catch (e) {
     for (const undo of mounted.undo.reverse()) {

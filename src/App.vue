@@ -202,7 +202,7 @@ import { slotsText } from "./craftPlanText";
 import { scrollFade, scrollPanelToTop } from "./dom";
 import { hasModel, hasModelSync } from "./modelAvailability";
 import { INCOMPLETE } from "./viewerSentinel";
-import { snapshotModel, viewersIdle, viewerStats } from "./viewer3dLazy";
+import { prewarmViewerRuntime, snapshotModel, viewersIdle, viewerStats } from "./viewer3dLazy";
 import { prefetchEquipped, prefetchScenery, prefetchView } from "./prefetch";
 import { loadIndexedScenes } from "./indexedScenes";
 import type { AgentMotion, CameraState, ViewerHandle, ViewerKind, StickerPlacement, CharmPlacement } from "./viewer3d";
@@ -9202,6 +9202,9 @@ async function load() {
       prefetchEquipped(current, inv, team.value);
       // ...and the 3D scene, if the scenery is one: the slow half of an open.
       prefetchScenery();
+      // ...and what any first 3D open pays once (three, the renderer, the
+      // preset's lighting), on a desktop — see viewer3dLazy.
+      prewarmViewerRuntime();
       // The 3D scenes this mount has that no preset names (Anubis, Train, …):
       // listed now, so the Scenery deck and the settings panel have every one
       // of them the first time they open, not a moment later.
