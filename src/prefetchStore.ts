@@ -34,10 +34,21 @@
 // POLITENESS
 // Background warms run at most two at a time with fetch priority "low", pause
 // while the tab is hidden, and do not START while an interactive viewer is
-// building (whoever installs the busy probe decides what that means). A hover
-// warm that has not started yet is dropped when the pointer leaves. A press
-// (Edit, View in 3D) is URGENT: it is the viewer's own download moved earlier,
-// so it is not throttled.
+// building (whoever installs the busy probe decides what that means) or while
+// anything holds the line for the screen (holdBackground). A hover warm that
+// has not started yet is dropped when the pointer leaves. A press (Edit, View
+// in 3D) is URGENT: it is the viewer's own download moved earlier, so it is
+// not throttled.
+//
+// STANDING DOWN (LCrew fork, 2026-12-13). "Do not start" was not enough: an
+// idle warm already downloading kept going. MEASURED (WebKit, the user's line,
+// a glove opened ~2 s after the app came up): the equipped P2000's two default
+// maps, 17.5 MB, started 1 s after the click — the open was waiting on its own
+// hover prebuild, a BACKGROUND build, so the probe said "not busy" — and the
+// glove took 7.6 s where it takes 2.6-2.9 s alone. So the first hold aborts
+// every idle warm in flight that no loader is waiting on, and queues it again
+// at the front of its lane: it starts over (no range resume) once the last
+// hold is released. A hover warm whose every intent was cancelled is dropped.
 
 export type Lane = 0 | 1 | 2;
 /** A press: the viewer is about to ask for this. Not throttled. */
@@ -76,6 +87,14 @@ interface Entry {
   at: number;
   done: Promise<WarmResult>;
   resolve: (r: WarmResult) => void;
+  /** In flight on a background lane: what standDown aborts. */
+  abort: AbortController | null;
+  /** Started on a background lane (not URGENT, not promoted by a loader). */
+  background: boolean;
+  /** A loader is waiting on it (settled): never stood down. */
+  asked: boolean;
+  /** Aborted by standDown: what the abort's settle does with it. */
+  stoodDown: "requeue" | "drop" | null;
 }
 
 // ---- Tuning -----------------------------------------------------------------
@@ -140,12 +159,47 @@ let activeBackground = 0;
 let activeUrgent = 0;
 let busy: () => boolean = () => false;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
-const counters = { warmed: 0, warmedBytes: 0, taken: 0, takenBytes: 0, fellThrough: 0, evicted: 0, dropped: 0, peakBackground: 0 };
+const counters = { warmed: 0, warmedBytes: 0, taken: 0, takenBytes: 0, fellThrough: 0, evicted: 0, dropped: 0, peakBackground: 0, stoodDown: 0 };
+/** Foreground loads holding the line (holdBackground). */
+let holds = 0;
 
 /** Installed by the planner: true while an interactive viewer is building.
  *  Background warms do not start while it is. */
 export function setBusyProbe(probe: () => boolean) {
   busy = probe;
+}
+
+/**
+ * Hold the line for something the user is waiting to SEE — an item view
+ * building, a scenery coming in behind the one on screen, a case room — and
+ * give it back with the function this returns (idempotent). While any hold
+ * is out, no background warm starts; the first hold also stands down the idle
+ * warms already downloading (see STANDING DOWN). Holds nest.
+ */
+export function holdBackground(): () => void {
+  holds++;
+  if (holds === 1) standDown();
+  let given = false;
+  return () => {
+    if (given) return;
+    given = true;
+    holds--;
+    if (!holds) pump();
+  };
+}
+
+/** Abort the background warms in flight that nothing on screen is waiting
+ *  for: idle ones go back to the front of the queue, hover ones nobody wants
+ *  any more are dropped. */
+function standDown() {
+  for (const e of entries.values()) {
+    if (e.state !== "loading" || !e.background || e.asked || !e.abort || e.stoodDown) continue;
+    const unwanted = [...e.owners].every((o) => o.cancelled);
+    if (e.lane !== IDLE && !unwanted) continue;
+    e.stoodDown = e.lane === IDLE && !unwanted ? "requeue" : "drop";
+    plog("stand down", short(e.key), e.stoodDown);
+    e.abort.abort();
+  }
 }
 
 if (typeof document !== "undefined") {
@@ -250,6 +304,10 @@ function enqueue(key: string, lane: Lane, intent: Intent, call: (() => Promise<u
     at: now,
     done,
     resolve,
+    abort: null,
+    background: false,
+    asked: false,
+    stoodDown: null,
   };
   entries.set(key, e);
   queue.push(e);
@@ -300,6 +358,7 @@ function pickNext(): Entry | null {
   }
   if (activeBackground >= MAX_BACKGROUND || !queue.length) return null;
   if (typeof document !== "undefined" && document.hidden) return null; // visibilitychange re-pumps
+  if (holds > 0) return null; // the last release re-pumps
   if (busy()) {
     // No event says "the viewer finished building", so look again shortly.
     retryTimer = setTimeout(pump, 300);
@@ -331,6 +390,8 @@ function start(e: Entry, promoted = false) {
   else activeBackground++;
   counters.peakBackground = Math.max(counters.peakBackground, activeBackground);
   e.state = "loading";
+  e.background = !urgent;
+  e.abort = !e.call && !urgent && typeof AbortController !== "undefined" ? new AbortController() : null;
   if (!e.call) plog("start", short(e.key), promoted ? "promoted by a loader" : ["urgent", "hover", "idle"][e.lane]);
   const t0 = performance.now();
   const call = e.call;
@@ -339,10 +400,38 @@ function start(e: Entry, promoted = false) {
         () => ({ state: "ready" as const, blob: null }),
         () => ({ state: "failed" as const, blob: null }),
       )
-    : fetchBlob(e.key, urgent);
+    : fetchBlob(e.key, urgent, e.abort?.signal);
   void work.then(({ state, blob }) => {
     if (urgent) activeUrgent--;
     else activeBackground--;
+    e.abort = null;
+    e.background = false;
+    const stood = e.stoodDown;
+    e.stoodDown = null;
+    // Stood down (and not finished first): back in line, or gone. Whoever
+    // awaits `done` keeps waiting for the run that follows.
+    if (stood && state !== "ready") {
+      counters.stoodDown++;
+      if (stood === "requeue" && entries.get(e.key) === e && e.asked) {
+        // A loader came for it between the abort and now: it is the
+        // screen's after all, so it starts again at once, ahead of the hold.
+        e.lane = URGENT;
+        start(e, true);
+        return;
+      }
+      if (stood === "requeue" && entries.get(e.key) === e) {
+        e.state = "queued";
+        const at = queue.findIndex((q) => q.lane >= e.lane);
+        queue.splice(at < 0 ? queue.length : at, 0, e);
+      } else {
+        if (entries.get(e.key) === e) entries.delete(e.key);
+        e.state = "dropped";
+        counters.dropped++;
+        e.resolve("dropped");
+      }
+      pump();
+      return;
+    }
     e.at = performance.now();
     if (e.call || state !== "ready") {
       // A call holds nothing, and a failure must not stand between the loader
@@ -370,11 +459,11 @@ function start(e: Entry, promoted = false) {
   });
 }
 
-async function fetchBlob(url: string, urgent: boolean): Promise<{ state: WarmResult; blob: Blob | null }> {
+async function fetchBlob(url: string, urgent: boolean, signal?: AbortSignal): Promise<{ state: WarmResult; blob: Blob | null }> {
   try {
     // "low" only for the background lanes: a press is the viewer's own
     // request moved earlier, and should not lose to anything.
-    const res = await fetch(url, urgent ? undefined : { priority: "low" });
+    const res = await fetch(url, urgent ? undefined : { priority: "low", signal });
     if (res.status === 404 || res.status === 410) return { state: "missing", blob: null };
     // A dev server answering an unknown path with the app shell is a miss to
     // every loader (see hasModel), but not one this store may vouch for:
@@ -437,6 +526,8 @@ async function settled(url: string): Promise<Entry | undefined> {
     start(e, true);
   }
   if (e?.state === "loading") {
+    // Not to be stood down from here on: this loader is the screen's.
+    e.asked = true;
     plog("loader waits for", short(url));
     await e.done;
     e = entries.get(url);
@@ -556,6 +647,7 @@ export function prefetchStats() {
     budget: mb(BUDGET_BYTES),
     activeBackground,
     viewerBusy: busy(),
+    holds,
     activeUrgent,
     queued: queue.length,
     entries: by,

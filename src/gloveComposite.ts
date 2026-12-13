@@ -81,6 +81,7 @@ import { inputBudget, TextureLru } from "./textureBudget";
 import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
 import { prefetchedUrl } from "./prefetchStore";
 import { loadSidecars, sidecarFailed, sidecarUrl } from "./textureLod";
+import { registerGloveCompositor } from "./compositeStore";
 import { GLOVE_COMPOSITE_MAX, gloveRolled, gloveRolls, passMaterial, type GloveRoll } from "./gloveCompositeModern";
 
 type Three = typeof ThreeNS;
@@ -799,6 +800,9 @@ export interface GloveComposite {
    *  — the same flag a weapon composite carries, and what stops a card bake
    *  storing it. */
   incomplete: boolean;
+  /** The three output targets, for the composite store (storeGloveComposite
+   *  reads them back). Freed by `dispose` like the textures they hold. */
+  targets: { albedo: ThreeNS.WebGLRenderTarget; rm: ThreeNS.WebGLRenderTarget; normal: ThreeNS.WebGLRenderTarget };
   dispose: () => void;
 }
 
@@ -1011,8 +1015,10 @@ async function compositeGloveNow(
     if (Math.abs(det) < 1e-8) return new THREE.Vector4(0, 0, 0, 0);
     return new THREE.Vector4(g1.y / det, -g0.y / det, -g1.x / det, g0.x / det);
   })();
+  const outTargets: ThreeNS.WebGLRenderTarget[] = [];
   const shade = (mode: number, srgb: boolean) => {
     const rt = makeRT(srgb);
+    outTargets.push(rt);
     const mat = passMaterial(THREE, VERT, SHADE_FRAG, {
       uMask: { value: mask },
       uSurface: { value: surface },
@@ -1093,9 +1099,15 @@ async function compositeGloveNow(
     normal,
     debug: opts.keepDebug ? { detail, grunge, detailNormal, damageNormal } : undefined,
     incomplete,
+    targets: { albedo: outTargets[0], rm: outTargets[1], normal: outTargets[2] },
     dispose: () => {
       kept.forEach((t) => t.dispose());
       blank.dispose();
     },
   };
 }
+
+// The glove store's generation (compositeStore.ts, "Gloves") follows these
+// shaders. A change to what feeds them — how a finish's values, rolls or
+// transforms reach the uniforms here — bumps GLOVE_STORE_FORMAT_VERSION there.
+registerGloveCompositor("legacy", VERT, RESOLVE_FRAG, SHADE_FRAG);

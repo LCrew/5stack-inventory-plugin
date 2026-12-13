@@ -296,7 +296,7 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, buil
   // A glove's finish composites from its own textures (no store): until this,
   // only its GLB was warmed and the paint chain started a second after the
   // click — measured, 1.16s into a cold Sport Gloves open.
-  if (target.kind === "glove" && item.paintMaterial) jobs.push(warmGlovePaint(item.paintMaterial, lane, intent));
+  if (target.kind === "glove" && item.paintMaterial) jobs.push(warmGlovePaint(target.model, item.paintMaterial, s, lane, intent));
   await Promise.all(jobs);
   plog("plan done", reason, target.model, `${(performance.now() - t0).toFixed(0)}ms`, prefetchStats());
   // A pointer still resting on it: build the view itself, not only its bytes
@@ -444,10 +444,31 @@ async function warmPaint(
  * and every texture its compositor will load. Not on an idle warm: it is
  * ~10-20MB, the size of what a hover spends on a weapon's paint.
  */
-async function warmGlovePaint(material: string, lane: Lane, intent: Intent) {
+async function warmGlovePaint(model: string, material: string, s: PrefetchSubject, lane: Lane, intent: Intent) {
   const mark = useMark();
   const v = await viewer3d();
   if (intent.cancelled || lane === LANE.idle) return;
+  // The STORED set first (compositeStore.ts, "Gloves"): on a hit it is all
+  // the open reads — its lite copies, 6.0 MB for the Hand Wraps | Giraffe
+  // against 9.5 MB of inputs — and nothing is composited. Filed under the
+  // identity the mount uses — the item's own wear and pattern.
+  if (typeof s.seed === "number" && Number.isFinite(s.seed)) {
+    const stem = v.compositeKey({ model, legacy: false, material, wear: Number(s.wear ?? 0), seed: s.seed, cap: v.GLOVE_COMPOSITE_MAX });
+    // Each map down the list the mount tries it in (lite copy, then exact):
+    // "ready" ends that map, a clean 404 moves on, anything else stops.
+    const sets = await v.storedGloveUrls(stem);
+    const one = async (kind: "albedo" | "rm" | "normal") => {
+      for (const f of sets) {
+        const r = await warmFresh(f[kind], lane, intent, mark);
+        if (r !== "missing") return r;
+      }
+      return "missing" as const;
+    };
+    const got = sets.length ? await Promise.all([one("albedo"), one("rm"), one("normal")]) : ["missing"];
+    // Stored, or not known to be missing: the inputs are not worth a guess.
+    if (got.some((r) => r !== "missing")) return;
+    if (intent.cancelled) return;
+  }
   await warmCall(`glovepaint:${material}`, lane, intent, () => v.loadGlovePaintDef(material));
   const legacy = await v.loadGlovePaintDef(material);
   let urls: string[] = [];

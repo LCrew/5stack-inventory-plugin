@@ -75,6 +75,7 @@ import { paintFetch, paintTextureUrl, gloveRolled, type GloveRoll } from "./pain
 import { inputBudget, TextureLru } from "./textureBudget";
 import { loadTextureOffThread, uploadAcrossFrames } from "./bitmapTexture";
 import { prefetchedUrl } from "./prefetchStore";
+import { registerGloveCompositor } from "./compositeStore";
 
 type Three = typeof ThreeNS;
 
@@ -961,6 +962,8 @@ export interface GloveModernComposite {
    *  g_tTintId is exactly this: the glove still composites, as its bare
    *  untinted gradient. */
   incomplete: boolean;
+  /** The three output targets, for the composite store — see GloveComposite. */
+  targets: { albedo: ThreeNS.WebGLRenderTarget; rm: ThreeNS.WebGLRenderTarget; normal: ThreeNS.WebGLRenderTarget };
   dispose: () => void;
 }
 
@@ -1191,8 +1194,10 @@ async function compositeGloveModernNow(
   });
 
   const out: ThreeNS.Texture[] = [];
+  const shaded: ThreeNS.WebGLRenderTarget[] = [];
   for (const mode of [0, 1, 2]) {
     const rt = makeRT(mode === 0);
+    shaded.push(rt);
     const u = shadeUniforms();
     u.uMode.value = mode;
     const mat = passMaterial(THREE, VERT, SHADE_FRAG, u);
@@ -1212,6 +1217,7 @@ async function compositeGloveModernNow(
   const kept = opts.keepDebug ? targets : outTargets;
 
   return {
+    targets: { albedo: shaded[0], rm: shaded[1], normal: shaded[2] },
     albedo: out[0],
     rm: out[1],
     normal: out[2],
@@ -1220,3 +1226,8 @@ async function compositeGloveModernNow(
     dispose: () => kept.forEach((t) => t.dispose()),
   };
 }
+
+// The glove store's generation follows these shaders — see the legacy
+// compositor's note: a change to what feeds them bumps
+// GLOVE_STORE_FORMAT_VERSION in compositeStore.ts.
+registerGloveCompositor("modern", VERT, RESOLVE_FRAG, SHADE_FRAG);

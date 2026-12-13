@@ -22,6 +22,7 @@
 import type * as ThreeNS from "three";
 import type { GLTFLoader as GLTFLoaderT } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { getAssetOrigin, withAssetVersion } from "./api";
+import { holdBackground } from "./prefetchStore";
 import { sceneCutTag, withCutTag } from "./sceneIndex";
 import { SCENE_TUNE, acquireVanity, forwardOf, fromSource, releaseVanity, vanityKey, type Entity, type VanityPick, type VanityScene } from "./vanityScene";
 
@@ -194,7 +195,10 @@ export function openCaseRoom(
   const key = vanityKey(CASE_SCENE, CASE_PICK);
   let released = false;
   let pass: ReturnType<typeof makePass> | null = null;
-  const room = acquireVanity(bundle, renderer, CASE_SCENE, CASE_PICK).then((v): CaseRoom | null => {
+  // A case opening is on screen: background warms stand down until the room
+  // is in (prefetchStore holdBackground) — the warehouse is 13.6 MB gzipped.
+  const hold = holdBackground();
+  const room = acquireVanity(bundle, renderer, CASE_SCENE, CASE_PICK).finally(hold).then((v): CaseRoom | null => {
     if (!v || released) return null;
     const ents = v.entities;
     const item = ents.find((e) => e.classname === "csgo_item_previewmodel" && e.targetname === CASE_PICK.marker);

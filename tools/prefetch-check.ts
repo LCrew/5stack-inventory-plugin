@@ -17,6 +17,7 @@ import {
   Intent,
   URGENT,
   cancelIntent,
+  holdBackground,
   prefetchStats,
   prefetchedFetch,
   prefetchedUrl,
@@ -43,14 +44,24 @@ const requests: string[] = [];
 let inFlight = 0;
 let peak = 0;
 const delay = 30;
-globalThis.fetch = (async (input: RequestInfo | URL) => {
+// "/slow" ones take 300 ms, and an aborted request rejects as a browser's does.
+globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
   if (url.startsWith("blob:")) throw new Error("the store must never fetch a blob: URL itself");
   requests.push(url);
   inFlight++;
   peak = Math.max(peak, inFlight);
-  await new Promise((r) => setTimeout(r, delay));
-  inFlight--;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(resolve, url.includes("/slow") ? 300 : delay);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(t);
+        reject(new DOMException("aborted", "AbortError"));
+      });
+    });
+  } finally {
+    inFlight--;
+  }
   if (url.includes("/missing")) return new Response("nope", { status: 404 });
   return new Response(new Blob([`bytes of ${url}`], { type: "image/webp" }), { status: 200 });
 }) as typeof fetch;
@@ -140,6 +151,51 @@ await settlePrefetched(["https://a/models/q.webp"]);
 check("queued + loader asks: promoted, one request", count("https://a/models/q.webp"), 1);
 check("then handed over synchronously", prefetchedUrlSync("https://a/models/q.webp")?.startsWith("blob:"), true);
 setBusyProbe(() => false);
+
+// ---- 11. A hold stands the background down ------------------------------------
+// An idle warm already downloading is cut off and goes back in line; a hover
+// warm somebody still wants keeps going; one nobody wants is dropped; nothing
+// background starts until the last hold is given back; a press still runs.
+{
+  const idleA = warmUrl("https://a/models/slow-idle-a.webp", IDLE);
+  const gone = new Intent();
+  const unwanted = warmUrl("https://a/models/slow-unwanted.webp", HOVER, gone);
+  await sleep(20);
+  cancelIntent(gone); // in flight: cancelling alone does not stop it
+  const wantedIntent = new Intent();
+  const release = holdBackground();
+  const wanted = warmUrl("https://a/models/slow-wanted.webp", HOVER, wantedIntent);
+  const later = warmUrl("https://a/models/idle-later.webp", IDLE);
+  const press = warmUrl("https://a/models/press.webp", URGENT);
+  check("a hold drops the in-flight hover warm nobody wants", await unwanted, "dropped");
+  check("a press still runs under a hold", await press, "ready");
+  await sleep(350);
+  check(
+    "nothing background starts under a hold",
+    [count("https://a/models/slow-wanted.webp"), count("https://a/models/idle-later.webp")],
+    [0, 0],
+  );
+  check("the idle warm was cut off once", count("https://a/models/slow-idle-a.webp"), 1);
+  const release2 = holdBackground();
+  release();
+  await sleep(50);
+  check("holds nest: still nothing while one is out", count("https://a/models/idle-later.webp"), 0);
+  release2();
+  release2(); // idempotent
+  check("given back: the stood-down idle warm runs again and lands", [await idleA, count("https://a/models/slow-idle-a.webp")], ["ready", 2]);
+  check("and the queued ones run", [await wanted, await later], ["ready", "ready"]);
+  check("stood down, counted", prefetchStats().stoodDown >= 2, true);
+}
+// A loader already waiting on an idle warm keeps it: it is the screen's.
+{
+  const warm = warmUrl("https://a/models/slow-asked.webp", IDLE);
+  await sleep(20);
+  const settledP = settlePrefetched(["https://a/models/slow-asked.webp"]);
+  const release = holdBackground();
+  await settledP;
+  release();
+  check("a warm a loader waits on is not stood down", [await warm, count("https://a/models/slow-asked.webp")], ["ready", 1]);
+}
 
 console.log("stats", JSON.stringify(prefetchStats()));
 if (failures) {

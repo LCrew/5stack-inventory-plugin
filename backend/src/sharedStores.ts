@@ -9,6 +9,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { LITE_FILE_RE } from "./compositeLite.ts";
 import { compositeStem } from "./compositeStore.ts";
 import type { Identity } from "./identity.ts";
 
@@ -16,6 +17,9 @@ import type { Identity } from "./identity.ts";
 // MAX_COMPOSITE_SIZE_PROJECTED). Bounded so a client cannot invent an unlimited
 // number of variants of the same skin.
 const COMPOSITE_CAPS = new Set([1024, 2048, 4096]);
+// A weapon's composite is an albedo and an rm map; a glove's (LCrew fork,
+// 2026-12-13) a normal map besides — src/compositeStore.ts, "Gloves".
+const COMPOSITE_KINDS = new Set(["albedo", "rm", "normal"]);
 // A lossless 4096 projected style is the worst case; 48MB leaves headroom over
 // the largest PNG that can legitimately arrive.
 export const COMPOSITE_MAX_BYTES = 48 * 1024 * 1024;
@@ -28,6 +32,9 @@ export interface SharedStoreDeps {
   ownsComposite(steamId: string, claim: CompositeClaim): Promise<boolean>;
   losslessWebp(png: Buffer, dir: string): Promise<Buffer | null>;
   composited(): void;
+  /** Make a stored map's lighter viewing copy (compositeLite.ts): `src` the
+   *  exact file, `dst` the lite one. Absent: no lite copies are made. */
+  makeLite?(src: string, dst: string, kind: string): Promise<boolean>;
   isWeapon(model: string): boolean;
   weaponOutline(body: unknown, model: string): unknown;
   saveWeaponOutline(model: string, outline: unknown): Promise<void>;
@@ -51,6 +58,18 @@ async function sharedWriter(deps: SharedStoreDeps, request: FastifyRequest, repl
 }
 
 export function registerSharedStores(app: FastifyInstance, deps: SharedStoreDeps) {
+  /** Lite copies already made or tried by this process: a copy that came out
+   *  no smaller is not tried again on every request for it. */
+  const liteTried = new Set<string>();
+  const makeLite = (dir: string, stem: string, kind: string, src: string) => {
+    const dst = path.join(dir, `${stem}.${kind}.lite.webp`);
+    if (!deps.makeLite || liteTried.has(dst)) return;
+    liteTried.add(dst);
+    void deps.makeLite(src, dst, kind).then((made) => {
+      if (made) deps.composited();
+    });
+  };
+
   // Fastify's default bodyLimit is 1MB, which silently 413s every composite
   // before the handler ever runs — a lossless 2k pair is a few MB and a 4k
   // projected style more. Raised per route rather than globally so nothing else
@@ -78,7 +97,7 @@ export function registerSharedStores(app: FastifyInstance, deps: SharedStoreDeps
     const dir = await deps.compositeDir(request.params.gen);
     if (
       !dir ||
-      (kind !== "albedo" && kind !== "rm") ||
+      !kind || !COMPOSITE_KINDS.has(kind) ||
       !COMPOSITE_CAPS.has(cap) ||
       !Number.isFinite(wear) || wear < 0 || wear > 1 ||
       !Number.isInteger(seed) || seed < 0 ||
@@ -134,6 +153,8 @@ export function registerSharedStores(app: FastifyInstance, deps: SharedStoreDeps
       await fs.writeFile(tmp, out);
       await fs.rename(tmp, dest);
       deps.composited();
+      // Its viewing copy, in the background (compositeLite.ts).
+      makeLite(dir, stem, kind, dest);
       return { ok: true, file };
     } catch {
       return reply.status(500).send({ error: "composite store unavailable" });
@@ -150,6 +171,25 @@ export function registerSharedStores(app: FastifyInstance, deps: SharedStoreDeps
         return reply.status(404).send({ error: "not found" });
       }
       try {
+        // A lite copy not made yet (a set stored before this, a process that
+        // restarted mid-way): made now from the exact map, for the next
+        // request; this one is a miss and the client reads the exact file.
+        const lite = LITE_FILE_RE.exec(file);
+        if (lite) {
+          const buf = await fs.readFile(path.join(dir, file)).catch(() => null);
+          if (!buf) {
+            for (const ext of ["webp", "png"]) {
+              const src = path.join(dir, `${lite[1]}.${lite[2]}.${ext}`);
+              if (await fs.access(src).then(() => true, () => false)) {
+                makeLite(dir, lite[1], lite[2], src);
+                break;
+              }
+            }
+            return reply.status(404).send({ error: "not found" });
+          }
+          reply.header("Cache-Control", "public, max-age=31536000, immutable");
+          return reply.type("image/webp").send(buf);
+        }
         const buf = await fs.readFile(path.join(dir, file));
         // Genuinely immutable: the generation directory covers the shader and the
         // extraction, and the stem covers the item — so this URL can never change

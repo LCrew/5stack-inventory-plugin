@@ -67,6 +67,7 @@ const cat = await import(join(REPO, "backend/src/catalog.ts"));
 const { cardCopyWidth, cardFormatOf, CARD_FORMATS, findCard, readCardAt, storeCard } = await import(join(REPO, "backend/src/cardStore.ts"));
 const store = await import(join(REPO, "backend/src/compositeStore.ts"));
 const shared = await import(join(REPO, "backend/src/sharedStores.ts"));
+const liteStore = await import(join(REPO, "backend/src/compositeLite.ts"));
 const crafts = await import(join(REPO, "backend/src/stickerCrafts.ts"));
 const caseShop = await import(join(REPO, "backend/src/cases.ts"));
 let unboxed = 0;
@@ -391,7 +392,7 @@ createServer(async (req, res) => {
         seed: Number(q.seed),
         cap: Number(q.cap),
       };
-      if (!ext || !["albedo", "rm"].includes(q.kind) || ![1024, 2048, 4096].includes(id.cap))
+      if (!ext || !["albedo", "rm", "normal"].includes(q.kind) || ![1024, 2048, 4096].includes(id.cap))
         return status(res, 400, { error: "bad composite" });
       // The backend names the file itself: the stem from the identity, the
       // extension from the bytes (Safari sends a PNG under a .webp name). A
@@ -413,6 +414,23 @@ createServer(async (req, res) => {
     }
     const cget = p.match(/^\/(?:api\/)?composites\/([^/]+)\/([^/]+)$/);
     if (cget) {
+      // A lite copy (backend/src/compositeLite.ts) is made on its first ask
+      // from the stored map, with the backend's own code — here at once, where
+      // the backend answers that first ask with a 404.
+      const lite = liteStore.LITE_FILE_RE.exec(decodeURIComponent(cget[2]));
+      const gmap = COMPOSITES.get(decodeURIComponent(cget[1]));
+      if (lite && gmap && !gmap.has(decodeURIComponent(cget[2])) && process.env.MOCK_LITE !== "0") {
+        const exact = ["webp", "png"].map((x) => `${lite[1]}.${lite[2]}.${x}`).find((f) => gmap.has(f));
+        if (exact) {
+          const dir = await mkdtemp(join(tmpdir(), "mock-lite-"));
+          try {
+            await writeFile(join(dir, exact), gmap.get(exact));
+            if (await liteStore.makeCompositeLite(join(dir, exact), join(dir, "out.webp"), lite[2])) gmap.set(decodeURIComponent(cget[2]), await readFile(join(dir, "out.webp")));
+          } finally {
+            await rm(dir, { recursive: true, force: true });
+          }
+        }
+      }
       const b = COMPOSITES.get(decodeURIComponent(cget[1]))?.get(decodeURIComponent(cget[2]));
       if (b) {
         res.writeHead(200, { "content-type": cget[2].endsWith(".webp") ? "image/webp" : "image/png" });

@@ -50,10 +50,20 @@ import {
 import { applyStickerMask, applyStickerSfx, setStickerWear, type StickerHoloLive, type StickerSfx } from "./stickerShader";
 import { createStickerGlow } from "./stickerGlow";
 import { compositeGlove, gloveLegacySeedMoves, loadGlovePaintDef } from "./gloveComposite";
-import { compositeGloveModern, gloveSeedMoves, loadGloveModernDef } from "./gloveCompositeModern";
+import { compositeGloveModern, GLOVE_COMPOSITE_MAX, gloveSeedMoves, loadGloveModernDef } from "./gloveCompositeModern";
+import { compositeKey, loadStoredGlove, storeGloveComposite, verifyEnabled, verifyStoredGlove } from "./compositeStore";
 import { isQuadModel } from "./viewerModel";
 import { hasModel, modelUrlFor } from "./modelAvailability";
-import { forgetPrefetchUse, gltfUseKey, notePrefetchUse, prefetchedFetch, prefetchedUrl, prefetchedUrlSync, settlePrefetched } from "./prefetchStore";
+import {
+  forgetPrefetchUse,
+  gltfUseKey,
+  holdBackground,
+  notePrefetchUse,
+  prefetchedFetch,
+  prefetchedUrl,
+  prefetchedUrlSync,
+  settlePrefetched,
+} from "./prefetchStore";
 import { ParseCache, parseHold, type ParseHold } from "./gltfCache";
 import { releaseInputTextures, TextureLru, trimInputTextures } from "./textureBudget";
 import { loadTextureOffThread, programsReady, uploadAcrossFrames } from "./bitmapTexture";
@@ -135,7 +145,8 @@ export { loadPaintDef, type PaintDef } from "./paintComposite";
 // What src/prefetch.ts needs to name a mount's files, reached through the one
 // lazy import it already pays for (viewer3dLazy) rather than its own imports.
 export { compositeSizeCap, loadWeaponInputs, paintTextureUrl, weaponInputsAt } from "./paintComposite";
-export { compositeKey, storedCompositeUrls } from "./compositeStore";
+export { compositeKey, storedCompositeUrls, storedGloveUrls } from "./compositeStore";
+export { GLOVE_COMPOSITE_MAX } from "./gloveCompositeModern";
 // For src/prefetch.ts: a glove's paint chain, warmed like a weapon's.
 export { gloveTextureUrls, loadGlovePaintDef } from "./gloveComposite";
 export { gloveModernTextureUrls, loadGloveModernDef } from "./gloveCompositeModern";
@@ -223,8 +234,26 @@ function queueBuild<T>(
   run: (signal: AbortSignal) => Promise<T>,
   key?: string,
 ): Promise<T> {
+  // AN INTERACTIVE BUILD HOLDS THE LINE (prefetchStore holdBackground) from
+  // the moment it is asked for — queued behind its own hover prebuild too,
+  // which is a background build — until it is built: background warms stand
+  // down meanwhile, and the idle ones already downloading are cut off.
+  const release = priority === "interactive" ? holdBackground() : null;
   return new Promise<T>((resolve, reject) => {
-    pendingBuilds.push({ priority, key, signal, run, resolve: resolve as never, reject });
+    pendingBuilds.push({
+      priority,
+      key,
+      signal,
+      run,
+      resolve: ((v: T) => {
+        release?.();
+        resolve(v);
+      }) as never,
+      reject: (e: unknown) => {
+        release?.();
+        reject(e);
+      },
+    });
     // Don't make a human wait behind card art. The bake dies at its next
     // checkpoint and is retried later. A prebuild of the very view being
     // opened is the exception: it is the open's own work, done early.
@@ -6657,6 +6686,9 @@ async function buildViewer(
     rm: import("three").Texture;
     normal: import("three").Texture;
     incomplete: boolean;
+    /** A fresh composite's output targets (the store reads them back); a
+     *  stored set has none. */
+    targets?: { albedo: import("three").WebGLRenderTarget; rm: import("three").WebGLRenderTarget; normal: import("three").WebGLRenderTarget };
     dispose: () => void;
   };
   /**
@@ -6690,6 +6722,20 @@ async function buildViewer(
   // / normalMap), so from here on a glove is ordinary PBR like everything else.
   if (kind === "glove" && opts?.paintMaterial) {
     try {
+      // THE STORE FIRST (compositeStore.ts, "Gloves"): a finish some
+      // administrator's client composited before is three files, and none of
+      // the ~10 MB of paint textures it was made from. Asked alongside the
+      // finish's own definition, which a re-composite (the craft form) still
+      // needs. Only for a real pattern: the identity is a number, and a
+      // glove composited without one is not the one stored under 0.
+      const gloveSeed = typeof opts?.seed === "number" && Number.isFinite(opts.seed) ? opts.seed : null;
+      const gloveIdentity =
+        gloveSeed == null
+          ? null
+          : { model, legacy: false, material: opts.paintMaterial, wear: opts?.wear ?? 0, seed: gloveSeed, cap: GLOVE_COMPOSITE_MAX };
+      const gloveStem = gloveIdentity ? compositeKey(gloveIdentity) : null;
+      // The lite copies for a view, the exact set for a card bake (`still`).
+      const storedGlove = gloveStem ? loadStoredGlove(THREE, gloveStem, !opts?.still).catch(() => null) : Promise.resolve(null);
       const def = await loadGlovePaintDef(opts.paintMaterial);
       // ONE composite, not one per hand.
       //
@@ -6716,12 +6762,31 @@ async function buildViewer(
         ? (w, s, sd) => compositeGlove(THREE, renderer, def, { wear: w, size: s, seed: sd })
         : null;
       let seeded = !!def && gloveLegacySeedMoves(def);
-      let right: GloveMaps | null = run ? await run(opts?.wear ?? 0, undefined, opts?.seed ?? null) : null;
-      if (!right) {
+      const stored = await storedGlove;
+      let right: GloveMaps | null = stored ? { ...stored, incomplete: false } : null;
+      if (!right && run) right = await run(opts?.wear ?? 0, undefined, opts?.seed ?? null);
+      // The other generation — for the composite where the first one made
+      // none, and for a stored glove whose finish is not the first one's
+      // (or is, without the two maps its composite cannot do without).
+      if (!right || (stored && (!def || !def.tex.g_tLayerMask || !def.tex.g_tSurface))) {
         const mdef = await loadGloveModernDef(opts.paintMaterial);
-        run = mdef ? (w, s, sd) => compositeGloveModern(THREE, renderer, mdef, { wear: w, size: s, seed: sd }) : null;
-        seeded = !!mdef && gloveSeedMoves(mdef);
-        if (run) right = await run(opts?.wear ?? 0, undefined, opts?.seed ?? null);
+        if (mdef || !stored) {
+          run = mdef ? (w, s, sd) => compositeGloveModern(THREE, renderer, mdef, { wear: w, size: s, seed: sd }) : null;
+          seeded = !!mdef && gloveSeedMoves(mdef);
+        }
+        if (!right && run) right = await run(opts?.wear ?? 0, undefined, opts?.seed ?? null);
+      }
+      // Composited here, complete, at this device's cap: filed for everyone
+      // after (an administrator's client, owning the item — the backend's
+      // rule, as for weapons). Fire-and-forget, and read back off the GPU
+      // before anything else draws into those targets.
+      // Not from a card bake (`still`), as for a weapon's (ViewerOpts.persistWrite):
+      // the backfill mounts one per item, and must read the store, not pay a
+      // readback and three lossless encodes per glove on top.
+      if (right && !stored && !right.incomplete && right.targets && gloveIdentity && gloveStem && (opts?.persistWrite ?? !opts?.still)) {
+        const req = { stem: gloveStem, identity: gloveIdentity, size: GLOVE_COMPOSITE_MAX, ...right.targets };
+        if (verifyEnabled()) void verifyStoredGlove(renderer, req);
+        else storeGloveComposite(renderer, req);
       }
       const left = right;
       // A glove composited around a texture that never arrived is not the real
@@ -17247,6 +17312,11 @@ async function buildViewer(
     const gen = ++vanityGen;
     const live = () => !disposed && gen === vanityGen && rigKey === r.key;
     if (loopStarted) void warmItemPrograms(r);
+    // A scenery coming in behind a view someone is looking at holds the line
+    // until it is up or gone (prefetchStore holdBackground): its cut and
+    // textures are 6-20 MB, and an idle warm of the loadout beside them was a
+    // second download on the same line. A prebuild's or a bake's does not.
+    const sceneHold = (opts?.priority ?? "interactive") === "interactive" && !opts?.still ? holdBackground() : null;
     // A pattern (`*cbble*vanity`) names the map only once the mount's scene
     // index says which one it has; `vanityHeld` keeps the pattern, so a
     // switch away still releases what this acquired.
@@ -17306,7 +17376,8 @@ async function buildViewer(
         // rises in behind it (vanityScene.ts WIPE_MS) — the user's ask of
         // 2026-12-09, after the wipe used to cut the rise short.
         showVanity(r, v);
-      });
+      })
+      .finally(() => sceneHold?.());
   }
   /**
    * THE ITEM'S PROGRAMS FOR THE SCENE'S REFLECTIONS, before the swap. The

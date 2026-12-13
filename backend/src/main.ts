@@ -66,6 +66,7 @@ import {
 import { patchSlotsFor, warmPatchSlots } from "./agentPatchSlots.ts";
 import { GRID_SLOT_IDS, feedGrids } from "./loadoutGrid.ts";
 import { compositeDirIn } from "./compositeStore.ts";
+import { makeCompositeLite } from "./compositeLite.ts";
 import { registerSharedStores, type CompositeClaim } from "./sharedStores.ts";
 import { sameServerKey } from "./serverKey.ts";
 import {
@@ -1411,6 +1412,7 @@ registerSharedStores(app, {
   ownsComposite: ownedBy,
   losslessWebp: async (png, dir) => ((await magickAvailable()) ? pngToLosslessWebp(png, dir) : null),
   composited: () => void pruneComposites(),
+  makeLite: makeCompositeLite,
   isWeapon: (model) => !!weaponNameOf(model),
   weaponOutline: normOutline,
   saveWeaponOutline: async (model, outline) => {
