@@ -6096,6 +6096,17 @@ function artUrl(src?: string | null): string {
 function artLanded(e: Event) {
   (e.target as HTMLElement | null)?.parentElement?.setAttribute("data-art-loaded", "");
 }
+/** A stage picture whose card is not baked yet: the catalog art, as the tile
+ *  shows, not the browser's broken-image frame. The tile asks for the bake. */
+function artMissing(e: Event, inst: InventoryItem | null | undefined) {
+  const img = e.target as HTMLImageElement | null;
+  const art = inst?.item?.image;
+  if (img && art && artUrl(img.src) !== artUrl(art)) {
+    img.src = art;
+    return;
+  }
+  artLanded(e);
+}
 function spotHoverCancel() {
   clearTimeout(spotHoverTimer);
   spotHoverCard = null;
@@ -6849,6 +6860,8 @@ async function mountInv3d(key: string) {
       ...(builtLook = invLiveLook.value),
       frameInset: { right: 0 },
       narrowFit: true,
+      // LCrew fork: lighting only, like the Spotlight's stage.
+      noBackdrop: true,
       // Not on touch: there the idle release drops the whole composite cache,
       // which would take the paint off a panel that is still drawing.
       yieldToBakes: !isCoarse.value,
@@ -7115,12 +7128,14 @@ async function dropCardMatch(fromCard: Ref<boolean>, host: HTMLElement | null) {
     host.style.transition = "";
   }
 }
-// The kill count and the patches: a card's key leaves both out (the card shows
-// neither), so an edit to them lands on the mounted model in place.
+// The kill count, the patches and the name: a card's key leaves them out (the
+// card shows none of them), so an edit to them lands on the mounted model in place.
 function liveLook(src: AttachSource | null | undefined, kind: ViewerKind | undefined, row?: LoadoutEntry | null) {
   return {
     stattrak: src?.stattrak || row?.stattrak ? { count: src?.stattrak_count ?? row?.stattrak_count ?? 0 } : null,
     patches: kind === "agent" ? (src?.patches ?? []).map((x) => x?.image ?? null) : undefined,
+    // The engraved plate; a pet's name is a title, not a plate.
+    nametag: (kind ?? "weapon") === "weapon" ? src?.nametag ?? row?.nametag ?? null : null,
   };
 }
 type LiveLook = ReturnType<typeof liveLook>;
@@ -7130,6 +7145,9 @@ function applyLiveLook(h: ViewerHandle, was: LiveLook, now: LiveLook) {
   }
   if (now.patches?.join("\n") !== was.patches?.join("\n")) {
     void h.setPatches(now.patches ?? []);
+  }
+  if (now.nametag !== was.nametag) {
+    h.setNameTag(now.nametag);
   }
 }
 // A change while the model loads has no handle to land on; the stage's
@@ -9520,6 +9538,7 @@ async function mount3d() {
         focusAttachments.value?.stattrak || focusRow.value?.stattrak
           ? { count: focusAttachments.value?.stattrak_count ?? focusRow.value?.stattrak_count ?? 0 }
           : null,
+      nametag: builtLook.nametag,
       // The spec panel floats over the pane's right edge; the viewer frames the
       // model around it rather than the pane giving up the width.
       frameInset: { right: focusPanelW.value },
@@ -11125,7 +11144,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                         :class="inv3dReady && inv3dKey && 'spot-2d-out'"
                         style="filter: drop-shadow(0 22px 30px rgba(0,0,0,0.55))"
                         @load="artLanded"
-                        @error="artLanded"
+                        @error="artMissing($event, invPin)"
                       />
                     </div>
                   </Transition>
@@ -11620,7 +11639,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                   alt=""
                   :class="cn('h-full min-h-0 w-[88%] object-contain', 'spot-2d', !dockHover && !spotPinInst && (spotPinDefault || !isSkinned(focusRow)) && 'opacity-50', dockShow3d && 'spot-2d-out')"
                   @load="artLanded($event); spot3dLoading && placeSpotLoading()"
-                  @error="artLanded"
+                  @error="artMissing($event, dockHover ? null : spotPinInst ?? cellInstance(selected))"
                   style="filter: drop-shadow(0 22px 30px rgba(0,0,0,0.55))"
                 />
               </div>
