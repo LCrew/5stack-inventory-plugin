@@ -7,7 +7,7 @@
 // and first-write-wins. This drives the real route handlers in
 // backend/src/sharedStores.ts: every write route they register has to refuse a
 // player who isn't an administrator, so a second ungated one fails here.
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -131,6 +131,13 @@ check("and served from there", [served.statusCode, served.rawPayload.equals(PNG)
   await new Promise((r) => setTimeout(r, 20));
   const second = await app.inject({ url: `/api/composites/${GEN}/${glove}.rm.lite.webp` });
   check("a missing lite copy: 404 now, made for next time", [first.statusCode, second.statusCode], [404, 200]);
+  // Cleared (or evicted) since: made again, not remembered as done.
+  rmSync(path.join(dir, `${glove}.rm.lite.webp`));
+  const cleared = await app.inject({ url: `/api/composites/${GEN}/${glove}.rm.lite.webp` });
+  await new Promise((r) => setTimeout(r, 20));
+  const again = await app.inject({ url: `/api/composites/${GEN}/${glove}.rm.lite.webp` });
+  check("a lite copy that was cleared is made again", [cleared.statusCode, again.statusCode], [404, 200]);
+  check("a weapon's upload makes none", liteMade.some((l) => l.includes(MODEL)), false);
   check("no lite copy without an exact map", (await app.inject({ url: `/api/composites/${GEN}/${glove}.albedo.lite.webp` })).statusCode, 404);
   check("and none made for it", liteMade.includes(`albedo ${glove}.albedo.lite.webp`), false);
 }

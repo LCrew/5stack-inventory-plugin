@@ -56,6 +56,7 @@ import { buildInspectLink, type CS2BaseInventoryItem } from "./inspect.ts";
 import {
   getStickerMarkup,
   getStickerMasks,
+  markupReadable,
   slotCount,
   getCharmMarkup,
   charmBounds,
@@ -1837,13 +1838,14 @@ app.get<{ Querystring: { image?: string } }>("/api/catalog/charm-model", async (
 app.get<{ Params: { model: string }; Querystring: { v?: string } }>("/api/catalog/sticker-bounds/:model", async (request, reply) => {
   const model = request.params.model;
   const v = request.query?.v;
-  if (typeof v === "string" && v && v === (await assetVersion())) reply.header("Cache-Control", IMMUTABLE);
   const [bounds, slots, charmQuads, masks] = await Promise.all([
     Promise.resolve(getStickerBounds(model)),
     getStickerMarkup(model),
     getCharmMarkup(model),
     getStickerMasks(model),
   ]);
+  // Not when a file could not be read: that empty answer would be kept a year.
+  if (typeof v === "string" && v && v === (await assetVersion()) && (await markupReadable())) reply.header("Cache-Control", IMMUTABLE);
   // Charm surfaces ride along with the sticker markup because they come out of
   // the same DATA block, are fetched at the same moment (the viewer mounts a
   // weapon), and would otherwise be a second round trip for one file.

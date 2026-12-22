@@ -260,6 +260,9 @@ function queueBuild<T>(
     if (priority === "interactive" && activeBuild?.priority === "background" && !(key && activeBuild.key === key)) {
       activeBuild.preempt.abort();
     }
+    // A prebuild still QUEUED (behind a bake) goes too, whatever its view: it
+    // would otherwise run once this open is done, under the live viewer.
+    if (priority === "interactive" && prebuilding && !(key && activeBuild?.priority === "background" && activeBuild.key === key)) prebuilding.ac.abort();
     pumpBuilds();
   });
 }
@@ -757,6 +760,9 @@ function getSharedGL(THREE: ThreeBundle["THREE"]): SharedGL {
     // ...and the 3D inspect scenes, whose geometry and probe lived in it too
     // (not the case opening's, which live in its own context).
     dropVanityCache(renderer);
+    // ...and with them the reference pinScenery held: the next pin builds anew.
+    pinnedScene = pinWanted = null;
+    pinGen++;
     // ...and first person's glove finishes.
     dropArmsComposites();
     sharedGL = null;
@@ -898,9 +904,14 @@ function keepPrograms(
 /** Item programs whose GPU pipelines are built for a kind of target (see
  *  warmItemPrograms): program -> the target kinds it has been drawn into. */
 const warmedItemPrograms = new WeakMap<object, Set<string>>();
-/** The scenery kept built for the session (pinScenery): its key and the
- *  scene's cache key, for letting it go when the choice changes. */
-let pinnedScene: { env: string; key: string } | null = null;
+/** The scenery kept built for the session (pinScenery): the scene's cache key,
+ *  for letting it go when the choice changes. Set only once its reference is
+ *  held, so whoever clears it gives back exactly one. */
+let pinnedScene: { key: string } | null = null;
+/** The scenery asked for last, and which ask that was: an earlier one still
+ *  loading finds itself superseded, also when the choice went away and back. */
+let pinWanted: string | null = null;
+let pinGen = 0;
 /**
  * THE CHOSEN 3D SCENERY, KEPT BUILT FOR THE SESSION on a desktop (LCrew fork,
  * 2026-12-11). prewarmScene built it ahead of the first open and let it go
@@ -913,32 +924,41 @@ let pinnedScene: { env: string; key: string } | null = null;
  */
 export async function pinScenery(envKey: string): Promise<void> {
   if (COARSE_POINTER) return;
-  if (pinnedScene?.env === envKey) return;
+  if (pinWanted === envKey) return;
+  pinWanted = envKey;
+  const gen = ++pinGen;
+  const live = () => gen === pinGen;
   const old = pinnedScene;
   pinnedScene = null;
   if (old) releaseVanity(old.key, SCENE_LINGER_MS);
-  if (isIndexedSceneKey(envKey)) await loadIndexedScenes();
-  const rig = viewerEnvironment(envKey);
-  if (!rig.vanity) return;
-  const map = await resolveSceneMap(rig.vanity.map);
-  if (!map) return;
-  const mine = (pinnedScene = { env: envKey, key: vanityKey(map) });
-  const { THREE, GLTFLoader } = await loadThree();
-  const v = await acquireVanity({ THREE, GLTFLoader }, getSharedGL(THREE).renderer, map);
-  // Superseded while it loaded (another choice pinned since): this reference
-  // goes back at once, with the linger an unpinned scene gets.
-  if (pinnedScene !== mine) {
-    if (v) releaseVanity(mine.key, SCENE_LINGER_MS);
-    return;
+  let held = false;
+  try {
+    if (isIndexedSceneKey(envKey)) await loadIndexedScenes();
+    const rig = viewerEnvironment(envKey);
+    if (!rig.vanity || !live()) return;
+    const map = await resolveSceneMap(rig.vanity.map);
+    if (!map || !live()) return;
+    const { THREE, GLTFLoader } = await loadThree();
+    if (!live()) return;
+    const v = await acquireVanity({ THREE, GLTFLoader }, getSharedGL(THREE).renderer, map);
+    if (!v) return;
+    // Superseded while it loaded (another choice pinned since): this reference
+    // goes back at once, with the linger an unpinned scene gets.
+    if (!live()) return releaseVanity(vanityKey(map), SCENE_LINGER_MS);
+    pinnedScene = { key: vanityKey(map) };
+    held = true;
+  } finally {
+    // Nothing pinned (a failed load, no such scene): the next pin tries again.
+    if (!held && live()) pinWanted = null;
   }
-  // A failed load holds nothing; the next pin tries again.
-  if (!v) pinnedScene = null;
 }
 
 /** Names a view by what its build puts in the caches (the GLB variant, the
  *  composite), for queueBuild's same-view rule. */
 function prebuildKey(model: string, opts: ViewerOpts | undefined): string {
-  return [model, opts?.kind ?? "weapon", opts?.paintMaterial ?? "", opts?.legacyPaint ? 1 : 0, Number(opts?.wear ?? 0).toFixed(4), opts?.seed ?? 0].join("|");
+  // Patched or not: a patched agent parses another variant (GltfVariant.keepColour).
+  const patched = opts?.patches?.some(Boolean) ? 1 : 0;
+  return [model, opts?.kind ?? "weapon", opts?.paintMaterial ?? "", opts?.legacyPaint ? 1 : 0, Number(opts?.wear ?? 0).toFixed(4), opts?.seed ?? 0, patched].join("|");
 }
 /** The one prebuild in flight (prebuildView): a newer one replaces it. */
 let prebuilding: { key: string; ac: AbortController } | null = null;

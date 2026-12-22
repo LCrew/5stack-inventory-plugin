@@ -284,6 +284,23 @@ export async function getCharmMarkup(model: string): Promise<CharmQuad[]> {
 }
 
 /**
+ * Whether the three files above could be read just now. Their getters answer
+ * empty when one cannot, which is right for that request and wrong to let a
+ * browser keep for good. The masks file may be absent (before v34).
+ */
+export async function markupReadable(): Promise<boolean> {
+  try {
+    await Promise.all([load(), loadCharm()]);
+  } catch {
+    return false;
+  }
+  return stat(MASKS_FILE).then(
+    ({ mtimeMs }) => masksCache?.mtimeMs === mtimeMs,
+    (e: NodeJS.ErrnoException) => e.code === "ENOENT",
+  );
+}
+
+/**
  * Axis-aligned bounds of a weapon's charm surfaces, per body variant.
  *
  * Restricted to ONE bone (default the static body) precisely because that is
