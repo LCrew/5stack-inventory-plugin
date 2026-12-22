@@ -169,6 +169,31 @@ jobs:
       - name: A player keeps their CS2 guns unless they ask for the grid in game
         run: npm run check:loadout-feed
 
+      - name: Background downloads stand down for what is on screen
+        run: npm run check:prefetch
+
+      - name: Texture copies are swapped at the right zoom
+        run: npm run check:texture-lod
+
+      # The next two skip themselves without cwebp and dwebp.
+      - name: Install the WebP tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq webp
+
+      - name: Texture sidecars and lite copies are written right
+        run: npm run check:texture-sidecars
+
+      - name: Paint inputs keep their data as WebP
+        run: npm run check:inputs-webp
+
+      - name: Packed scenery cuts load and match their originals
+        run: npm run check:scene-pack
+
+      - name: Card copies use the same widths on both sides
+        run: npm run check:card-size
+
+      - name: 3D scenery picks are validated
+        run: npm run check:vanity-scenes
+
   # NOT in the job above: tools/charmsim-check.ts needs a directory of
   # *.phys.json from the extracted CS2 assets, which no clean runner has. Run it
   # by hand against a mount with `npm run check:charmsim -- <dir>`. Splitting it
