@@ -205,17 +205,21 @@ onBeforeUnmount(stop);
  * not for the scenery already on.
  */
 let warmTimer: ReturnType<typeof setTimeout> | undefined;
+/** How long a scene warmed by a hover alone stays built: enough to pick it,
+ *  short because a pointer going down the deck builds one per card. */
+const HOVER_LINGER_MS = 60_000;
+const stopWarm = () => clearTimeout(warmTimer);
 function warmScenery(e: ViewerEnvironment) {
   clearTimeout(warmTimer);
   if (e.key === current.value || (!e.vanity && e.scenery !== "3d") || matchMedia("(pointer: coarse)").matches) return;
   warmTimer = setTimeout(() => {
     void import("../viewer3dLazy")
       .then((m) => m.viewer3d())
-      .then((v) => v.prewarmScene(e.key))
+      .then((v) => v.prewarmScene(e.key, "weapon", HOVER_LINGER_MS))
       .catch(() => {});
   }, 120);
 }
-onBeforeUnmount(() => clearTimeout(warmTimer));
+onBeforeUnmount(stopWarm);
 function pick(e: ViewerEnvironment) {
   setChoice("env", e.key);
   // A 3D scene's camera pad belongs to the scene it was opened on.
@@ -300,7 +304,9 @@ const AMBER = "hsl(var(--tac-amber, 33 94% 58%)";
                 :data-scenery="e.key"
                 @click="pick(e)"
                 @pointerenter="warmScenery(e)"
+                @pointerleave="stopWarm"
                 @focus="warmScenery(e)"
+                @blur="stopWarm"
               >
                 <!-- Bottom shade for the name; lifts a little on hover. -->
                 <span

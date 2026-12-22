@@ -170,6 +170,8 @@ export function hoverPrefetch(subject: () => PrefetchSubject | null | undefined)
  * ~13MB on every first visit over what is often a metered connection; a phone
  * still warms on a press, which is when its owner has asked for the view.
  */
+/** Which prefetchScenery call is the latest. */
+let sceneryAsk = 0;
 /**
  * THE 3D SCENE, BUILT BEFORE THE FIRST ITEM IS OPENED — when the user's
  * scenery is one (⚙ Lighting / the Scenery picker). A scene is the same
@@ -181,6 +183,7 @@ export function hoverPrefetch(subject: () => PrefetchSubject | null | undefined)
  * and a few hundred MB of GPU memory nobody has asked for yet.
  */
 export function prefetchScenery() {
+  const ask = ++sceneryAsk;
   if (COARSE) return plog("skip", "scenery", "coarse pointer");
   if (blocked()) return;
   // A stored scene no preset names (cs2-scene-<map>) is not among the choice's
@@ -202,6 +205,8 @@ export function prefetchScenery() {
     return plog("skip", "scenery", `${env} is not a 3D scene`);
   }
   const go = () => {
+    // The scenery changed while this waited for idle: the later ask has it.
+    if (ask !== sceneryAsk) return;
     plog("scenery", env);
     // Pinned, not only warmed: kept built for the session (pinScenery), so a
     // 3D open an hour later is as quick as the first.
@@ -236,13 +241,18 @@ export function prefetchEquipped(rows: LoadoutEntry[], inventory: InventoryItem[
   // its programs for the user's lighting — a 3D scenery's above all, whose
   // reflections are part of every program, ~0.3-0.5 s to compile in WebKit —
   // are what every weapon opened after it shares, so the first open of the
-  // session does not pay for them.
-  const first = subjects.find((s) => s.item?.type === "weapon" && s.item?.paintMaterial);
+  // session does not pay for them. The first whose composite is stored, that
+  // is: plan() builds no other, and says whether it did.
+  let built = false;
   void (async () => {
     for (const s of subjects) {
       await whenIdle();
       if (blocked()) return;
-      await plan(s, "idle", idleIntent, s === first).catch((e) => plog("plan failed", e));
+      const build = !built && s.item?.type === "weapon" && !!s.item?.paintMaterial;
+      await plan(s, "idle", idleIntent, build).then(
+        (did) => void (built ||= did),
+        (e) => plog("plan failed", e),
+      );
     }
   })();
 }
@@ -256,12 +266,13 @@ function whenIdle(): Promise<void> {
 
 // ---- The plan ---------------------------------------------------------------
 
-async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, build = reason === "hover") {
+/** Resolves to whether the view itself was built too (prebuildView). */
+async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, build = reason === "hover"): Promise<boolean> {
   const item = s.item!;
   const lane = LANE[reason];
   const sync = resolveViewerModelSync(item);
   const target = sync === undefined ? await resolveViewerModel(item) : sync;
-  if (!target || isQuadModel(target.model) || intent.cancelled) return;
+  if (!target || isQuadModel(target.model) || intent.cancelled) return false;
   const t0 = performance.now();
   // Started here, awaited where needed: on a first open the viewer chunk
   // (which names the files) downloads alongside the first warms.
@@ -287,10 +298,12 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, buil
       intent,
     ),
   ];
+  /** The build would have to composite the finish from its sources. */
+  let unstored = false;
   if (target.kind === "weapon") {
     // Awaited by every weapon mount before the viewer even starts.
     jobs.push(warmCall(`stickers:${target.model}`, lane, intent, () => fetchStickerGeometry(target.model)));
-    if (weaponPaint) jobs.push(warmPaint(target.model, weaponPaint, legacy, s, reason, intent));
+    if (weaponPaint) jobs.push(warmPaint(target.model, weaponPaint, legacy, s, reason, intent).then((stored) => void (unstored = !stored)));
     if (s.charm?.image) jobs.push(warmCharm(s.charm.image, lane, intent));
   }
   // A glove's finish composites from its own textures (no store): until this,
@@ -303,8 +316,12 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, buil
   // (viewer3d.ts prebuildView), so the click opens it like a reopen. With the
   // options the item's own view mounts with (craftVisualOpts in App.vue) —
   // what the build caches is keyed on them. Desktop only; on idle only for
-  // the one item prefetchEquipped names.
-  if (build && !intent.cancelled && !COARSE) {
+  // the one item prefetchEquipped names. Not a patched agent: its mount parses
+  // another variant (keepColour), so a build without its patches is no use to it.
+  // Nor a weapon whose composite is not in the store: the build would download
+  // the weapon's composite inputs (10-40MB), which only a press may do.
+  const patchedAgent = target.kind === "agent" && !!s.patches?.some(Boolean);
+  if (build && !patchedAgent && !unstored && !intent.cancelled && !COARSE) {
     const v = await viewer3d();
     plog("prebuild", target.model);
     void v.prebuildView(target.model, {
@@ -315,7 +332,9 @@ async function plan(s: PrefetchSubject, reason: WarmReason, intent: Intent, buil
       wear: Number(s.wear ?? 0),
       seed: Number(s.seed ?? 0),
     });
+    return true;
   }
+  return false;
 }
 
 /** Warm `url` unless a loader asked for it after `mark` (it went to the network
@@ -353,7 +372,8 @@ async function warmCharm(image: string, lane: Lane, intent: Intent) {
   if (t && !intent.cancelled) await warmModel(t.model, { legacy: false, painted: false }, lane, intent);
 }
 
-/** The paint chain, the stored composite, and on a miss what composites it. */
+/** The paint chain, the stored composite, and on a miss what composites it.
+ *  Resolves to whether the composite is stored (or still in use). */
 async function warmPaint(
   model: string,
   material: string,
@@ -361,13 +381,13 @@ async function warmPaint(
   s: PrefetchSubject,
   reason: WarmReason,
   intent: Intent,
-) {
+): Promise<boolean> {
   const lane = LANE[reason];
   const mark = useMark();
   const v = await viewer3d();
   await warmCall(`paint:${material}`, lane, intent, () => v.loadPaintDef(material));
   const def = await v.loadPaintDef(material);
-  if (!def || intent.cancelled) return;
+  if (!def || intent.cancelled) return false;
   // The finish's own normal map: drawn straight on the weapon, so the mount
   // wants it whether the composite is stored or not, and nothing warmed it —
   // it used to be the last download of an open, asked for after the composite.
@@ -416,19 +436,19 @@ async function warmPaint(
       break;
     }
   }
-  if (stored === null || intent.cancelled || reason === "idle") return;
+  if (stored === null || intent.cancelled || reason === "idle") return stored === true;
   // Small, cached, and awaited by the mount either way.
   await warmCall(`inputs:${model}:${legacy}`, lane, intent, () => v.loadWeaponInputs(model, legacy));
   // At the cap the mount composites at: on most desktops and every phone that
   // is the 2048 copies of the big inputs, not the 4096 originals.
   const weapon = v.weaponInputsAt(await v.loadWeaponInputs(model, legacy), v.compositeSizeCap(def)) ?? null;
-  if (intent.cancelled) return;
+  if (intent.cancelled) return stored;
   const { paint, inputs } = compositeSources(def, weapon, v.paintTextureUrl);
   if (stored) {
     // A hit needs no sources now, but editing will: the first wear or pattern
     // change composites from the inputs. Background, after the viewer is up.
     if (reason === "edit" && !COARSE) await Promise.all(inputs.map((u) => warmFresh(u, HOVER, intent, mark, Infinity)));
-    return;
+    return true;
   }
   const press = reason === "open" || reason === "edit";
   await Promise.all([
@@ -436,6 +456,7 @@ async function warmPaint(
     // The big ones. Only when someone pressed for this item, never on a hover.
     ...(press ? inputs.map((u) => warmFresh(u, URGENT, intent, mark, Infinity)) : []),
   ]);
+  return false;
 }
 
 /**

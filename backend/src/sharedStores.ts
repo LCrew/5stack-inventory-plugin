@@ -58,15 +58,18 @@ async function sharedWriter(deps: SharedStoreDeps, request: FastifyRequest, repl
 }
 
 export function registerSharedStores(app: FastifyInstance, deps: SharedStoreDeps) {
-  /** Lite copies already made or tried by this process: a copy that came out
-   *  no smaller is not tried again on every request for it. */
+  /** Lite copies being made, or tried and not kept, by this process: a copy
+   *  that came out no smaller is not tried again on every request for it. One
+   *  that was made is forgotten: cleared or evicted later, it is made again. */
   const liteTried = new Set<string>();
   const makeLite = (dir: string, stem: string, kind: string, src: string) => {
     const dst = path.join(dir, `${stem}.${kind}.lite.webp`);
     if (!deps.makeLite || liteTried.has(dst)) return;
     liteTried.add(dst);
     void deps.makeLite(src, dst, kind).then((made) => {
-      if (made) deps.composited();
+      if (!made) return;
+      liteTried.delete(dst);
+      deps.composited();
     });
   };
 
@@ -153,8 +156,19 @@ export function registerSharedStores(app: FastifyInstance, deps: SharedStoreDeps
       await fs.writeFile(tmp, out);
       await fs.rename(tmp, dest);
       deps.composited();
-      // Its viewing copy, in the background (compositeLite.ts).
-      makeLite(dir, stem, kind, dest);
+      // A glove's viewing copies, in the background (compositeLite.ts), once
+      // its last map is in: only gloves have a normal map, and only their
+      // viewers ask for lite copies.
+      if (kind === "normal") {
+        for (const k of COMPOSITE_KINDS) {
+          for (const e of ["webp", "png"]) {
+            const src = path.join(dir, `${stem}.${k}.${e}`);
+            if (!(await fs.access(src).then(() => true, () => false))) continue;
+            makeLite(dir, stem, k, src);
+            break;
+          }
+        }
+      }
       return { ok: true, file };
     } catch {
       return reply.status(500).send({ error: "composite store unavailable" });

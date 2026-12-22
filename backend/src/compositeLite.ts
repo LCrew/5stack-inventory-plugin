@@ -7,8 +7,8 @@
  * bytes — its inputs are ~38 MB, its stored pair a few. For a GLOVE it is
  * not: its inputs are a few 512-1024 tiles (Hand Wraps | Giraffe: 9.5 MB) and
  * its set is three 2048 maps whose normal map is fabric noise, 10.2 MB as
- * lossless WebP (1.8 albedo, 2.2 rm, 6.2 normal). So beside each stored map
- * the backend keeps `<stem>.<kind>.lite.webp`, made the way the texture
+ * lossless WebP (1.8 albedo, 2.2 rm, 6.2 normal). So beside each of a glove's
+ * stored maps the backend keeps `<stem>.<kind>.lite.webp`, made the way the texture
  * sidecars make a viewer's copy (scripts/lighten-assets.mjs): the albedo
  * lossy at q95 with sharp YUV, the data maps (rm, normal) near-lossless at 60
  * — every channel within 2 levels, no chroma subsampling. That glove: 5.9 MB.
