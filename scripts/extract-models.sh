@@ -3811,7 +3811,8 @@ def slot(rec):
             "mesh": str(rec.get("Mesh") or "body_hd"),
             "offset": [round(float(off[0]), 6), round(float(off[1]), 6)],
             "scale": float(rec["Scale"]),
-            # Radians — values top out around 0.19, which is meaningless as degrees.
+            # Turns: ValveResourceFormat reads it as Rotation * 360 degrees
+            # (ModelExtract.Markup.cs).
             "rotation": float(rec.get("Rotation") or 0.0),
         }
     except (KeyError, TypeError, ValueError):

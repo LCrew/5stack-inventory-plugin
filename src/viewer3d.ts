@@ -48,6 +48,8 @@ import {
   worldToCharmDir,
 } from "./charmPhysics";
 import { applyStickerMask, applyStickerSfx, setStickerWear, type StickerHoloLive, type StickerSfx } from "./stickerShader";
+import { backingCard, stickerSquare } from "./stickerSquare";
+import { anchorTurn } from "./stickerAngle";
 import { createStickerGlow } from "./stickerGlow";
 import { compositeGlove, gloveLegacySeedMoves, loadGlovePaintDef } from "./gloveComposite";
 import { compositeGloveModern, GLOVE_COMPOSITE_MAX, gloveSeedMoves, loadGloveModernDef } from "./gloveCompositeModern";
@@ -83,6 +85,7 @@ import {
 // textureLod.ts imports nothing, so it is told where the mount is served from.
 setSidecarOrigin(getAssetOrigin);
 import { INCOMPLETE } from "./viewerSentinel";
+import { CARD_CROP_MARGIN } from "./containedArt";
 // The one media query the viewer answers to. Everything else about layout is a
 // component's business, but "should this move on its own" is the renderer's.
 import { reducedMotion } from "./responsive";
@@ -128,6 +131,7 @@ import {
   MODULE_GLB,
   MODULE_GLB_KNIFE,
   pickAnchor,
+  qangleForward,
   stattrakTransform,
   type StatTrakAnchor,
 } from "./stattrakModule";
@@ -2460,9 +2464,10 @@ class FetchStatusError extends Error {
 const failedOnTheWay = (e: unknown) => e instanceof TypeError || (e instanceof FetchStatusError && e.status >= 500);
 
 /**
- * Sticker art, cropped to the pixels that are actually inked.
+ * Sticker art: the game's own square texture drawn whole when the mount has it
+ * (stickerSquare), else the inventory icon cropped to the pixels that are inked.
  *
- * What we draw is the INVENTORY ICON, not the sticker texture the game draws.
+ * The icon is not the sticker texture the game draws.
  * The two are different assets and the icon is the wrong shape: measured on
  * Dystopian Gaze, the icon is 512x384 with the art inset 11.5% on each side,
  * flush to the top and 11.2% clear of the bottom, while the sticker material
@@ -2472,9 +2477,10 @@ const failedOnTheWay = (e: unknown) => e instanceof TypeError || (e instanceof F
  * the art, and the asymmetric top/bottom padding hung it above its own anchor.
  *
  * Cropping to the ink removes the icon's arbitrary padding, and the returned
- * aspect lets the caller letterbox it inside the footprint so proportions
- * survive. The real fix is extracting `g_tSticker0` (the game's own square
- * texture) — none of the ~10k sticker albedos are on the mount today.
+ * ink fractions let the caller letterbox it inside the footprint so proportions
+ * survive. `g_tSticker0` itself is never cropped: its margin is part of the
+ * sticker's size, and cutting it drew Quick Peek's eye, a fifth of its square,
+ * across the whole footprint.
  *
  * Same crop-and-cache the charm art uses, and the same reason.
  */
@@ -2644,7 +2650,7 @@ const stickerTexCache = new TextureLru((COARSE_POINTER ? 48 : 192) * 1024 * 1024
 const stickerReady = new Map<string, import("three").Texture>();
 function loadStickerTexture(
   url: string,
-): Promise<{ tex: import("three").Texture; aspect: number; realStickerArt: boolean } | null> {
+): Promise<{ tex: import("three").Texture; inkW: number; inkH: number; realStickerArt: boolean } | null> {
   let cached = stickerTexCache.get(url);
   if (!cached) {
     /** Built on a failed request (see stickerFailures): drawn, not kept. */
@@ -2711,16 +2717,16 @@ function loadStickerTexture(
           }
         }
         if (maxX < 0) return null; // fully transparent — nothing to draw
-        const w = maxX - minX + 1;
-        const h = maxY - minY + 1;
-        // Re-centre the ink in a SQUARE image, letterboxed with real
+        // Centre what is kept in a SQUARE image, letterboxed with real
         // transparency. Doing it in the image rather than in the uv mapping
         // keeps every caller on a plain [0,1] square. The square may hang past
-        // the source (about one sticker in five): those pixels are the
-        // letterbox.
-        const side = Math.max(w, h);
-        const sx = minX - (((side - w) / 2) | 0);
-        const sy = minY - (((side - h) / 2) | 0);
+        // the source (about one icon in five): those pixels are the letterbox.
+        const { x, y, w, h, sx, sy, side, inkW, inkH } = stickerSquare(
+          img.width,
+          img.height,
+          { minX, minY, maxX, maxY },
+          realStickerArt,
+        );
         // The part of the square the source has pixels for.
         const cx0 = Math.max(0, sx);
         const cy0 = Math.max(0, sy);
@@ -2762,7 +2768,7 @@ function loadStickerTexture(
           square.height = side;
           square
             .getContext("2d")!
-            .drawImage(cv, minX, minY, w, h, ((side - w) / 2) | 0, ((side - h) / 2) | 0, w, h);
+            .drawImage(cv, x, y, w, h, ((side - w) / 2) | 0, ((side - h) / 2) | 0, w, h);
           tex = new THREE.CanvasTexture(square);
         }
         tex.colorSpace = THREE.SRGBColorSpace;
@@ -2776,9 +2782,10 @@ function loadStickerTexture(
         // effect textures are the game's uncropped files, and the sticker
         // shader walks the map's UV back through this to read them (STK_UV).
         tex.userData.stkArtUv = [sx / img.width, sy / img.height, side / img.width, side / img.height];
-        // Rides the texture too, since the cache holds textures: the ink's
-        // own aspect, which the decal is sized by.
-        tex.userData.stkAspect = w / h;
+        // Rides the texture too, since the cache holds textures: how much of
+        // the square the ink reaches, which the backing card is sized by.
+        tex.userData.stkInkW = inkW;
+        tex.userData.stkInkH = inkH;
         return tex;
       } catch (e) {
         if (failedOnTheWay(e)) shortOfIt = true;
@@ -2801,7 +2808,7 @@ function loadStickerTexture(
   }
   return cached.then((tex) =>
     tex
-      ? { tex, aspect: tex.userData.stkAspect as number, realStickerArt: !!tex.userData.stkRealStickerArt }
+      ? { tex, inkW: tex.userData.stkInkW as number, inkH: tex.userData.stkInkH as number, realStickerArt: !!tex.userData.stkRealStickerArt }
       : null,
   );
 }
@@ -3537,7 +3544,7 @@ const wrapRotation = (deg: number) => ((((deg + 180) % 360) + 360) % 360) - 180;
 const MAX_CROP_ASPECT = 3.6;
 async function cropToContent(
   blob: Blob,
-  margin = 0.03,
+  margin = CARD_CROP_MARGIN,
   /** Filled with how many visible pixels there are and how many of them are
    *  lit at all — see BLANK_BAKE_LIT. */
   stats?: { visible: number; lit: number },
@@ -4225,6 +4232,13 @@ export interface ViewerHandle {
    * framing, not whatever pose was handed in at mount. See the implementation.
    */
   resetCamera: (side?: "home" | "front" | "back") => void;
+  /**
+   * Open on the item's baked card: the home pose, zoomed and panned so the
+   * silhouette is `w` CSS px wide and centred on (`cx`, `cy`) in this pane's
+   * CSS px. After `holdMs` it eases to the home framing over `easeMs`; 0 keeps
+   * the card's framing. Reduced motion never eases. False when there is nothing to measure.
+   */
+  openOn: (rect: { cx: number; cy: number; w: number }, holdMs: number, easeMs: number) => boolean;
   /**
    * The camera onto the gun's sticker surface, for a Sticker Craft waiting to
    * be dragged on — at the whole-gun view a craft over the gun was a few
@@ -5435,6 +5449,20 @@ export interface ViewerOpts {
    * "cs2" (user, 2026-12-08). Without it, the user's choice, followed live.
    */
   environment?: string;
+  /**
+   * This mount takes over from the item's baked card, which already shows the
+   * stickers and the charm. They start at full strength instead of fading in,
+   * or they blink out and back across the handover. Applies to every sticker
+   * and charm this mount ever builds, not just the opening ones.
+   */
+  fromCard?: boolean;
+  /**
+   * An onscreen viewer that does NOT hold back background card bakes. For a
+   * preview that stays up while the page it sits on is still baking its tiles
+   * (the Inventory page's panel); without this every unbaked tile waits until
+   * the preview closes.
+   */
+  yieldToBakes?: boolean;
   stickers?: StickerPlacement[];
   /**
    * Patches on an AGENT, slot-ordered, by inventory image — `kind: "agent"`.
@@ -6651,9 +6679,8 @@ async function buildViewer(
       // squashed the square and stretched every wide sticker — the Sticker
       // Crafts mat had the same bug. Only the backing card hugs the ink.
     }
-    const inkX = loaded.aspect >= 1 ? 1 : Math.max(loaded.aspect, 0.01);
-    const inkY = loaded.aspect >= 1 ? 1 / loaded.aspect : 1;
-    backing.scale.set(inkX, inkY, 1);
+    const card = backingCard(loaded.inkW, loaded.inkH);
+    backing.scale.set(card.w, card.h, 1);
     if (info.sfx?.backing) {
       const cached = await loadTexture(paintTextureUrl(info.sfx.backing)).catch(() => null);
       if (cached) {
@@ -6662,8 +6689,8 @@ async function buildViewer(
         // as in dressDecalGroup, so the cached texture is left as it was.
         const tex = cached.clone();
         tex.colorSpace = THREE.SRGBColorSpace;
-        tex.repeat.set(inkX, inkY);
-        tex.offset.set((1 - inkX) / 2, (1 - inkY) / 2);
+        tex.repeat.set(card.w, card.h);
+        tex.offset.set(card.offsetX, card.offsetY);
         tex.needsUpdate = true;
         const bm = backing.material as import("three").MeshStandardMaterial;
         bm.map = tex;
@@ -8686,7 +8713,7 @@ async function buildViewer(
   const stepCamFlight = () => {
     const f = camFlight;
     if (!f) return;
-    const t = Math.min(1, (performance.now() - f.t0) / f.ms);
+    const t = Math.max(0, Math.min(1, (performance.now() - f.t0) / f.ms));
     const k = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
     controls.target.lerpVectors(f.from.target, f.to.target, k);
     // Round the target, not through it: the direction turns, the standoff eases.
@@ -8946,6 +8973,78 @@ async function buildViewer(
       from: poseNow(),
       to: { pos: homeCamPos.clone(), target: homeTarget.clone(), zoom, pan: new THREE.Vector2(-cx / wpp, cy / wpp) },
     };
+  }
+  /**
+   * Measured off the vertices rather than the bounding box: the card is cropped
+   * to what was drawn, and a box seen at three quarters is wider than the item
+   * inside it. The charm counts because the bake drew it.
+   */
+  function openOn(rect: { cx: number; cy: number; w: number }, holdMs: number, easeMs: number): boolean {
+    if (disposed || !(rect.w > 0) || !Number.isFinite(rect.cx) || !Number.isFinite(rect.cy)) {
+      return false;
+    }
+    camera.position.copy(homeCamPos);
+    controls.target.copy(homeTarget);
+    camera.lookAt(homeTarget);
+    camera.updateMatrixWorld();
+    const toView = camera.matrixWorldInverse;
+    const t = homeTarget.clone().applyMatrix4(toView);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    const v = new THREE.Vector3();
+    const measure = (root: import("three").Object3D) => {
+      root.updateMatrixWorld(true);
+      root.traverseVisible((o) => {
+        if (!(o as unknown as { isMesh?: boolean }).isMesh) {
+          return;
+        }
+        const mesh = o as import("three").Mesh;
+        const pos = mesh.geometry?.getAttribute("position");
+        if (!pos) {
+          return;
+        }
+        for (let i = 0; i < pos.count; i++) {
+          mesh.getVertexPosition(i, v).applyMatrix4(mesh.matrixWorld).applyMatrix4(toView);
+          minX = Math.min(minX, v.x);
+          maxX = Math.max(maxX, v.x);
+          minY = Math.min(minY, v.y);
+          maxY = Math.max(maxY, v.y);
+        }
+      });
+    };
+    measure(object);
+    if (charm) {
+      measure(charm.sprite);
+      measure(charm.line);
+    }
+    if (!(maxX > minX) || !(maxY >= minY)) {
+      return false;
+    }
+    const span = camera.top - camera.bottom;
+    const zoom = clamp((rect.w * span) / (Math.max(1, cssH) * (maxX - minX)), controls.minZoom, controls.maxZoom);
+    camera.zoom = zoom;
+    camera.updateProjectionMatrix();
+    // panPx is the picture's own move in CSS px (x right, y down), and the
+    // inset already moves it left by half the inset — see applyPan.
+    const wpp = span / zoom / Math.max(1, cssH);
+    const inset = Number.isFinite(insetApplied) ? insetApplied : 0;
+    const sx = (minX + maxX) / 2 - t.x;
+    const sy = (minY + maxY) / 2 - t.y;
+    panPx.set(rect.cx - cssW / 2 - sx / wpp + inset / 2, rect.cy - cssH / 2 + sy / wpp);
+    applyPan();
+    controls.update();
+    camFlight = null;
+    if (easeMs > 0 && !reducedMotion.value) {
+      camFlight = {
+        t0: performance.now() + Math.max(0, holdMs),
+        ms: easeMs,
+        from: poseNow(),
+        to: { pos: homeCamPos.clone(), target: homeTarget.clone(), zoom: 1, pan: new THREE.Vector2() },
+      };
+    }
+    return true;
   }
 
   // ---- Sticker decals ----------------------------------------------------------
@@ -9655,7 +9754,7 @@ async function buildViewer(
       // does not depend on it.
       const near = (liveMesh.get(st.slot)?.userData.stickerCenter as import("three").Vector3 | undefined) ?? null;
       hit = uv1ToSurface(u, v, near, 0.5 / (mk.scale || 1));
-      if (UV_DECAL) uvCut = { u, v, size: 1 / (mk.scale || 1), rot: STICKER_ROT_SIGN * ((st.r ?? 0) * Math.PI) / 180 };
+      if (UV_DECAL) uvCut = { u, v, size: 1 / (mk.scale || 1), rot: STICKER_ROT_SIGN * (((st.r ?? 0) + anchorTurn(mk)) * Math.PI) / 180 };
     } else {
       const l = slotBaseL(st.slot) + clamp(st.x ?? 0, bounds.x[0], bounds.x[1]) * OFFSET_SCALE;
       const h = baseH + clamp(st.y ?? 0, bounds.y[0], bounds.y[1]) * OFFSET_SCALE;
@@ -9801,7 +9900,7 @@ async function buildViewer(
       mesh.userData.stickerImage = st.image;
       mesh.userData.stickerWear = st.w ?? 0;
       mesh.renderOrder = 10 + st.slot;
-      if (!opts?.still && !reducedMotion.value) {
+      if (!opts?.still && !opts?.fromCard && !reducedMotion.value) {
         mat.opacity = 0;
         decalFade.set(mesh, { e: 0, last: 0 });
       }
@@ -11213,7 +11312,9 @@ async function buildViewer(
     return c;
   }
   function beginCharmFade() {
-    if (!charm || opts?.still || reducedMotion.value) return;
+    if (!charm || opts?.still || opts?.fromCard || reducedMotion.value) {
+      return;
+    }
     const copies = new Map<import("three").Material, import("three").Material>();
     const own = (mesh: import("three").Object3D, m: import("three").Material) => {
       if (mesh === charm!.line || mesh.userData.charmTuned === m) return m;
@@ -15136,20 +15237,15 @@ async function buildViewer(
      *
      * Both halves are needed, and they come from different places. Which way is
      * OUT is a fact about the weapon, so it is measured off the surface. Which
-     * way the text READS is authored, so it comes from the angles: their frame's
-     * forward axis, projected into that surface. Measured on the two ends of the
-     * range this must satisfy at once — Deagle 0.986 vertical (down the grip),
-     * AK 0.999 along the barrel.
+     * way the text READS is authored, so it comes from the angles: the forward
+     * vector of their Source QAngle, projected into that surface — Deagle 0.986
+     * vertical (down the grip), AK 0.999 along the barrel. An XYZ Euler of the
+     * negated angles, fitted to those two, read the Glock's 138 degrees over.
      */
     const anchorAngles = picked.anchor.angles;
     const normal = surfaceNormalAt(mod.position);
     if (!asAuthored && normal && anchorAngles.length === 3) {
-      const rad = Math.PI / 180;
-      // Negated XYZ — settled by sweeping every order/permutation/sign against
-      // those two weapons rather than derived from a convention we cannot check.
-      const authored = new THREE.Quaternion().setFromEuler(
-        new THREE.Euler(-anchorAngles[0] * rad, -anchorAngles[1] * rad, -anchorAngles[2] * rad, "XYZ"),
-      );
+      const wanted = new THREE.Vector3(...qangleForward(anchorAngles));
       // A plate on its own BONE reads along that bone as the pose turned it.
       // Every gun's plate rides the body, which the pose leaves square (0.05-0.09
       // degrees), so the angles alone were enough — until the Dual Berettas,
@@ -15160,9 +15256,10 @@ async function buildViewer(
       if (picked.bone) {
         const frames = moduleFrames ?? { xform: poseXform, bones: poseBones };
         const turn = clipRotation(THREE, frames.bones.byName.get(picked.bone), frames.bones.modelQuat);
-        if (turn) authored.premultiply(turn);
+        if (turn) {
+          wanted.applyQuaternion(turn);
+        }
       }
-      const wanted = new THREE.Vector3(0, 0, 1).applyQuaternion(authored);
       const long = wanted.sub(normal.clone().multiplyScalar(wanted.dot(normal)));
       // Degenerate only if the plate reads straight out of the surface, which no
       // shipped anchor does — fall back to the flat-along-the-body orientation.
@@ -16039,8 +16136,9 @@ async function buildViewer(
       // One line, space-separated `name=value` — the shape the dials take AND a
       // valid query string once the spaces become `&`, so a pasted readout can
       // be replayed either way.
-      const settings =
-        `fpvyaw=${n(debugNumber("fpvyaw", 80), 0)} fpvpitch=${n(debugNumber("fpvpitch", 0), 0)} ` +
+      const settings = fpvKnife
+        ? `fpvknifefov=${n(debugNumber("fpvknifefov", 46), 0)} fpvknifepitch=${n(debugNumber("fpvknifepitch", FPV_KNIFE_PITCH), 1)}`
+        : `fpvyaw=${n(debugNumber("fpvyaw", 80), 0)} fpvpitch=${n(debugNumber("fpvpitch", 0), 0)} ` +
         `fpvfov=${n(debugNumber("fpvfov", 54), 0)} ` +
         `fpvx=${n(debugNumber("fpvx", 0))} fpvy=${n(debugNumber("fpvy", 0))} fpvz=${n(debugNumber("fpvz", 0))}`;
       fpvHud.dataset.settings = settings;
@@ -19004,9 +19102,12 @@ async function buildViewer(
   // Only onscreen viewers hold back background bakes — a `still` viewer IS a
   // bake, and counting it would deadlock the queue against itself.
   let released = !!opts?.still;
+  const holdsBakes = !released && !opts?.yieldToBakes;
   if (!released) {
-    liveViewers++;
     drawingViewers.push(screen);
+  }
+  if (holdsBakes) {
+    liveViewers++;
     // Cancel any in-flight settle: the user came back inside the window, so the
     // wait restarts rather than expiring under a viewer that is now onscreen.
     clearTimeout(idleTimer);
@@ -19021,7 +19122,9 @@ async function buildViewer(
     if (released) return;
     released = true;
     leaveScreen();
+    if (holdsBakes) {
     releaseViewer();
+    }
   };
 
   const handle: ViewerHandle = {
@@ -19054,6 +19157,7 @@ async function buildViewer(
       target: controls.target.toArray() as [number, number, number],
     }),
     resetCamera: (side) => resetCamera(side),
+    openOn: (rect, holdMs, easeMs) => openOn(rect, holdMs, easeMs),
     frameStickers: (mode, slots) => frameStickers(mode, slots),
     sideOutline: () => sideOutline(),
     setSuspended: (on) => {

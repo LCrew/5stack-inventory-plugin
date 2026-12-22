@@ -447,6 +447,16 @@ function requestSignal(path: string, own: AbortSignal | null | undefined): Abort
   return any ? any([own, limit]) : own;
 }
 
+export class ApiError extends Error {
+  status: number;
+  reason: string | null;
+  constructor(message: string, status: number, reason: string | null) {
+    super(message);
+    this.status = status;
+    this.reason = reason;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -469,13 +479,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     // Surface the backend's human-readable error message when there is one.
     let message = `Something went wrong (${response.status}).`;
+    let reason: string | null = null;
     try {
-      const data = (await response.json()) as { error?: string };
-      if (data?.error) message = data.error;
+      const data = (await response.json()) as { error?: string; reason?: string };
+      if (data?.error) {
+        message = data.error;
+      }
+      if (typeof data?.reason === "string") {
+        reason = data.reason;
+      }
     } catch {
       /* non-JSON error body — keep the generic message */
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status, reason);
   }
   // A success with no body (a 204, an empty DELETE) is a success: parsing
   // nothing as JSON threw "Unexpected end of JSON input" after the change had
@@ -744,6 +760,7 @@ export interface StickerSlot {
   offset: [number, number];
   /** UV magnification: the sticker spans 1/scale UV units. */
   scale: number;
+  /** The anchor's own turn on the unwrap, in turns — see stickerAngle.ts. */
   rotation: number;
   special?: string;
   /** Authored placement area as flat 2D triangle soup, same space as `offset`.
@@ -1922,6 +1939,18 @@ export const saveStickerCraft = (id: string, craft: { name: string; stickers: Cr
   request<{ ok: true }>(`/sticker-crafts/crafts/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(craft) });
 export const deleteStickerCraft = (id: string) =>
   request<{ ok: true }>(`/sticker-crafts/crafts/${encodeURIComponent(id)}`, { method: "DELETE" });
+
+export interface CraftCodeWire {
+  model: string;
+  name: string;
+  legacy: boolean;
+  stickers: { id: number; name: string; image: string | null; slot: number; x: number; y: number; r: number; w: number }[];
+  skipped: number;
+}
+/** CODE_LIMITS.maxChars in backend/src/inspectDecode.ts. */
+export const IMPORT_MAX_CHARS = 2048;
+export const importCraftCode = (code: string, signal?: AbortSignal) =>
+  request<CraftCodeWire>("/sticker-crafts/import", { method: "POST", body: JSON.stringify({ code }), signal });
 
 /** Where a craft picture is served — immutable: a new picture is a new key. */
 export const craftPictureUrl = (key: string) => `${API_BASE}/api/sticker-crafts/pictures/${encodeURIComponent(key)}`;

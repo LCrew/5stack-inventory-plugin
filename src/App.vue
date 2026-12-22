@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, type ComputedRef, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, type ComputedRef, type Ref, watch } from "vue";
 import { cn } from "@5stack/ui";
 import { useI18n } from "./composables/useI18n";
 import {
@@ -98,6 +98,8 @@ import {
 // player never reaches. Async so they arrive with the route.
 const AdminConsole = defineAsyncComponent(() => import("./components/AdminConsole.vue"));
 import { choiceValue, choicesVersion, flagValue, flagsVersion } from "./devFlags";
+import TeamChips from "./components/TeamChips.vue";
+import EquipButtons from "./components/EquipButtons.vue";
 // The catalog browser (its own screen) and the sticker/charm picker (an
 // overlay) are never on screen at load either: async, ~39kB off the boot chunk.
 const Armory = defineAsyncComponent(() => import("./components/Armory.vue"));
@@ -112,7 +114,6 @@ import Tooltip from "./components/Tooltip.vue";
 import { MDEBUG, mdebug, setMdebugAmbient, traceLayer } from "./mdebug";
 import ItemArt from "./components/ItemArt.vue";
 import ItemName from "./components/ItemName.vue";
-import SlotStatus from "./components/SlotStatus.vue";
 import WearBar from "./components/WearBar.vue";
 import ItemTile from "./components/ItemTile.vue";
 import MusicPlayer from "./components/MusicPlayer.vue";
@@ -140,6 +141,10 @@ import TraitBars, { type TraitRow } from "./components/TraitBars.vue";
 import { DEFAULT_PET_CLIP, loadPetClipIndex, petWanderPool } from "./petAnim";
 import ItemBadges from "./components/ItemBadges.vue";
 const PatternScoreRail = defineAsyncComponent(() => import("./components/PatternScoreRail.vue"));
+import { belowContainedArt, CARD_CROP_MARGIN, containedRect } from "./containedArt";
+import { defaultEquipSides, onEverySide } from "./teamSides";
+import { dragLeftCell } from "./loadoutDrag";
+import { turnBetween } from "./stickerAngle";
 import { useRenderWindow, WINDOW_FIRST } from "./composables/useRenderWindow";
 import ViewerControls from "./components/ViewerControls.vue";
 import ItemStage from "./components/ItemStage.vue";
@@ -150,7 +155,6 @@ import ViewerSettingsButton from "./components/ViewerSettingsButton.vue";
 import StageTabs from "./components/StageTabs.vue";
 import PillTabs from "./components/PillTabs.vue";
 import CollapseTabs from "./components/CollapseTabs.vue";
-import SlideReveal from "./components/SlideReveal.vue";
 import StickerRow from "./components/StickerRow.vue";
 import UndoToast from "./components/UndoToast.vue";
 import CraftDrawer from "./components/CraftDrawer.vue";
@@ -249,7 +253,7 @@ const router = usePluginRouter(props);
 const weapons = ref<CatalogWeapon[]>([]);
 const specialDefaults = ref<DefaultsMap | null>(null);
 const loadout = ref<LoadoutEntry[]>([]);
-/** Small desktops: the picker is out (a slot was clicked). */
+/** Desktop: the picker is out (a slot was clicked). */
 const dockOpen = ref(false);
 /** Spotlight: the picker card under the pointer, previewed on the left. */
 const dockHover = ref<{ src: string; name: string; rarity?: string | null; equipped?: boolean } | null>(null);
@@ -2044,7 +2048,10 @@ function onCellDragEnd() {
 // other cells (reorder) — so one set of handlers branches on which is live.
 function onCellDragOver(pos: string, e: DragEvent) {
   if (dragPos.value) {
-    if (!canSwap(dragPos.value, pos)) return;
+    if (!canSwap(dragPos.value, pos)) {
+      swapOverPos.value = null;
+      return;
+    }
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
     swapOverPos.value = pos;
@@ -2058,16 +2065,11 @@ function onCellDragOver(pos: string, e: DragEvent) {
 // it back: one sweep through a cell flipped both cells' pictures 26-30 times
 // (Chrome and WebKit), every flip restarting their crossfade. Only a pointer
 // that is really outside the cell ends the preview.
-function stillInsideCell(e: DragEvent): boolean {
-  const cell = e.currentTarget as HTMLElement | null;
-  if (!cell) return false;
-  const to = e.relatedTarget as Node | null;
-  if (to && cell.contains(to)) return true;
-  const r = cell.getBoundingClientRect();
-  return e.clientX > r.left && e.clientX < r.right && e.clientY > r.top && e.clientY < r.bottom;
-}
 function onCellDragLeave(pos: string, e: DragEvent) {
-  if (stillInsideCell(e)) return;
+  const cell = e.currentTarget as HTMLElement | null;
+  if (cell && !dragLeftCell(cell, e.relatedTarget, e.clientX, e.clientY)) {
+    return;
+  }
   if (swapOverPos.value === pos) swapOverPos.value = null;
   if (dragOverPos.value === pos) dragOverPos.value = null;
 }
@@ -4144,8 +4146,9 @@ function setStickerWear(slot: number, w: number) {
  * Each keeps its place on the gun. x/y are offsets from the SLOT'S anchor (see
  * slotMarkup in viewer3d), so they are re-expressed against the new slot's —
  * picked the way the viewer picks them: this finish's body, the exact anchor or
- * else the first. Rotation is not anchor-relative and carries over as is; the
- * size follows the new slot's scale, as it does in game.
+ * else the first. Rotation is counted from the anchor's own turn, so it is
+ * re-expressed too (stickerAngle.ts); the size follows the new slot's scale, as
+ * it does in game.
  */
 async function moveSticker(from: number, to: number) {
   const c = craft.value;
@@ -4170,6 +4173,7 @@ async function moveSticker(from: number, to: number) {
       ...st,
       x: fit(fromA.offset[0] + (st.x ?? 0) - toA.offset[0], geo?.bounds?.x),
       y: fit(fromA.offset[1] + (st.y ?? 0) - toA.offset[1], geo?.bounds?.y),
+      r: turnBetween(st.r, fromA, toA),
     };
   };
   const a = c.stickers[from];
@@ -5990,7 +5994,6 @@ const loadoutH = ref(0);
 // mid-animation and reintroduce exactly the jank the transform is avoiding.
 const DOCK_ASPECT = 1.25;
 const DOCK_ART = 0.75;
-const DOCK_MIN_DOCK = 760;
 // Column chrome above/below the five cells (padding, header, rule) + four 8px gaps.
 const DOCK_COL_CHROME = 94;
 const DOCK_SPOT_RAIL_W = 212;
@@ -6038,10 +6041,10 @@ const dockGeo = computed(() => {
   const cellW = clampTo(212, Math.round(cellH * DOCK_ASPECT), 460);
   const asideW = clampTo(220, cellW, 360);
   const dockW = Math.max(420, W - (asideW + 20) - 3 * cellW - 56);
-  return { W, cellH, cellW, asideW, dockW, cramped: DOCK_ALWAYS_SPOTLIGHT || dockW < DOCK_MIN_DOCK };
+  return { W, cellH, cellW, asideW, dockW };
 });
 const dockSmall = computed(
-  () => docked.value && canLift.value && view.value === "grid" && dockGeo.value.cramped,
+  () => docked.value && canLift.value && view.value === "grid",
 );
 const dockOpenNow = computed(() => dockSmall.value && dockOpen.value);
 const spotlight = computed(() => dockOpenNow.value);
@@ -6076,12 +6079,47 @@ function dockSelectPos(pos: string) {
   if (dockSmall.value) dockOpen.value = true;
 }
 let dockHoverFullTimer: ReturnType<typeof setTimeout> | undefined;
+// A hover only takes the stage once the pointer rests on a card, so sweeping
+// across the picker back to the stage changes nothing.
+const SPOT_HOVER_DWELL_MS = 300;
+let spotHoverTimer: ReturnType<typeof setTimeout> | undefined;
+let spotHoverCard: Element | "stage" | null = null;
+// A preview's picture stays hidden until it has loaded, then fades in (see
+// [data-art-fade] in style.css), instead of popping in or arriving late.
+function artUrl(src?: string | null): string {
+  try {
+    return src ? new URL(src, location.href).href : "";
+  } catch {
+    return src ?? "";
+  }
+}
+function artLanded(e: Event) {
+  (e.target as HTMLElement | null)?.parentElement?.setAttribute("data-art-loaded", "");
+}
+function spotHoverCancel() {
+  clearTimeout(spotHoverTimer);
+  spotHoverCard = null;
+}
 function dockCardHover(e: PointerEvent) {
   if (!spotlight.value || dockOpening.value || !dockHoverArmed) return;
   const card = (e.target as Element | null)?.closest?.('[style*="grid-template-columns"] > *');
   const img = card?.querySelector("img");
+  // Only another skin card changes the stage: gaps, the Craft tile and the
+  // header leave it alone, and resting on the card already on the stage goes
+  // back to its model.
   if (!card || !img) {
+    spotHoverCancel();
+    return;
+  }
+  if (card.hasAttribute("data-stage-card")) {
+    if (spotHoverCard === "stage") {
+      return;
+    }
+    clearTimeout(spotHoverTimer);
+    spotHoverCard = "stage";
+    spotHoverTimer = setTimeout(() => {
     dockHover.value = null;
+    }, SPOT_HOVER_DWELL_MS);
     return;
   }
   // The card's picture is the copy sized for its tile (`?w=`, src/cardSize.ts),
@@ -6090,19 +6128,34 @@ function dockCardHover(e: PointerEvent) {
   // pointer stays: sweeping across the sheet does not download every card.
   const shown = img.currentSrc || img.src;
   const src = unsizedCardUrl(shown);
-  if (dockHover.value?.src === src || dockHover.value?.src === shown) return;
+  if (dockHover.value?.src === src || dockHover.value?.src === shown) {
+    clearTimeout(spotHoverTimer);
+    spotHoverCard = card;
+    return;
+  }
   const name = card.querySelector(".font-medium, .font-semibold")?.textContent?.trim() ?? "";
   const edge = (card as HTMLElement).style.borderBottomColor || card.querySelector<HTMLElement>('[style*="border-bottom"]')?.style.borderBottomColor;
-  dockHover.value = { src: shown, name, rarity: edge || null };
-  clearTimeout(dockHoverFullTimer);
-  if (src !== shown) {
-    dockHoverFullTimer = setTimeout(() => {
-      if (dockHover.value?.src !== shown) return;
-      void dockWarm(src).then((ok) => {
-        if (ok && dockHover.value?.src === shown) dockHover.value = { ...dockHover.value, src };
-      });
-    }, 120);
+  const next = { src: shown, name, rarity: edge || null };
+  if (spotHoverCard === card) {
+    return;
   }
+  clearTimeout(spotHoverTimer);
+  clearTimeout(dockHoverFullTimer);
+  spotHoverCard = card;
+  spotHoverTimer = setTimeout(() => {
+    if (spotHoverCard !== card) {
+      return;
+    }
+    dockHover.value = next;
+    if (src !== shown) {
+      dockHoverFullTimer = setTimeout(() => {
+        if (dockHover.value?.src !== shown) return;
+        void dockWarm(src).then((ok) => {
+          if (ok && dockHover.value?.src === shown) dockHover.value = { ...dockHover.value, src };
+        });
+      }, 120);
+    }
+  }, SPOT_HOVER_DWELL_MS);
 }
 // Spotlight's slot list: three across, each tile as tall as the height allows
 // (up to square) so the whole loadout fits without scrolling.
@@ -6216,16 +6269,41 @@ const spotFacts = computed(() => cellFacts(selected.value));
 const dockPreviewing = computed(() => !!dockHover.value && !dockHover.value.equipped);
 const dockEquipped = ref(false);
 let dockEquippedTimer: ReturnType<typeof setTimeout> | undefined;
-// Keyed by the slot and what is equipped there, never by the hovered card:
-// hovering swaps the picture instantly (it happens constantly, and crossfading
-// every one double-exposed two guns), while a slot switch or an equip crossfades.
-const dockArtKey = computed(() => `sel:${selected.value}|${dockShownId.value}`);
+type SpotPin = { inst: InventoryItem } | { def: () => unknown };
+const spotPin = shallowRef<SpotPin | null>(null);
+const spotPinInst = computed(() => (spotPin.value && "inst" in spotPin.value ? spotPin.value.inst : null));
+const spotPinDefault = computed(() => !!spotPin.value && "def" in spotPin.value);
+const spotPinDefaultId = computed(() => (isSpecial(selected.value) ? specialDefault(selected.value)?.id : occupantWeapon(selected.value)?.id));
+const spotPinEquipped = computed(() =>
+  spotPinInst.value
+    ? String(rowFor(selected.value)?.item_instance_id) === String(spotPinInst.value.id)
+    : spotPinDefault.value && !isSkinned(rowFor(selected.value)),
+);
+const spotPinPreviewing = computed(() => !!spotPin.value && !spotPinEquipped.value);
+const spotPendingPick = ref<{ key: string; teams: Team[] } | null>(null);
+const spotBusy = ref(false);
 // The cell's own source, drawn with a plain eager <img>: ItemArt is lazy and
 // decodes async, which left the stage blank for the first frames of the flight.
-const spotSrc = computed(() => (isSpecial(selected.value) ? specialImage(selected.value) : cellSrc(selected.value)));
+const spotSrc = computed(() => {
+  if (spotPinInst.value) {
+    return renderSrc(spotPinInst.value);
+  }
+  if (spotPinDefault.value) {
+    return (isSpecial(selected.value) ? specialDefault(selected.value)?.image : occupantWeapon(selected.value)?.image) ?? undefined;
+  }
+  return isSpecial(selected.value) ? specialImage(selected.value) : cellSrc(selected.value);
+});
 // The glow is part of the picture: it follows the hovered card while hovering,
 // and changes in the same frame the art does — never on its own afterwards.
-const dockGlow = computed(() => (dockHover.value ? dockHover.value.rarity ?? null : rarityOf(selected.value) ?? null));
+const dockGlow = computed(() =>
+  dockHover.value
+    ? dockHover.value.rarity ?? null
+    : spotPinInst.value
+      ? spotPinInst.value.item?.rarity ?? null
+      : spotPinDefault.value
+        ? null
+        : rarityOf(selected.value) ?? null,
+);
 // The picker starts sliding two frames after it is asked to open, for the same
 // reason as dockFly: the opening frame is heavy and would eat its first steps.
 const dockSlid = ref(false);
@@ -6280,7 +6358,7 @@ function spotEnter(el: Element, done: () => void) {
   if (reducedMotion.value) return done();
   for (const part of spotParts(panel)) {
     const spot = part.dataset.spot;
-    const lifts = spot === "head" || spot === "foot";
+    const lifts = spot === "head" || spot === "foot" || spot === "bar";
     part.animate(
       lifts ? [{ opacity: 0, transform: "translateY(8px)" }, {}] : [{ opacity: 0 }, {}],
       {
@@ -6319,6 +6397,7 @@ function spotEnter(el: Element, done: () => void) {
 function spotLeave(el: Element, done: () => void) {
   const panel = el as HTMLElement;
   dockStopFlight();
+  unfreezeSpot3d();
   if (reducedMotion.value) return done();
   for (const part of spotParts(panel)) {
     part.animate([{}, { opacity: 0 }], { duration: 160, easing: "ease-in", fill: "forwards" });
@@ -6327,16 +6406,16 @@ function spotLeave(el: Element, done: () => void) {
   const flyer = wrap?.querySelector("img");
   // The model can't fly, its picture can: swap to the picture in this frame
   // (no crossfade — a fading model left behind while its picture flew off).
-  const host3d = panel.querySelector<HTMLElement>("[data-spot-3d]");
-  if (host3d) {
-    host3d.style.transition = "none";
-    host3d.style.opacity = "0";
+  for (const sel of ["[data-spot-3d]", "[data-spot-frozen]"]) {
+    const el = panel.querySelector<HTMLElement>(sel);
+    if (el) {
+      el.style.transition = "none";
+      el.style.opacity = "0";
+    }
   }
   if (flyer) {
     flyer.style.transition = "none";
-    flyer.classList.remove("opacity-0");
-    // Frozen where it is, not reset: resetting the bob jumped it up to 4px.
-    for (const a of flyer.getAnimations()) a.pause();
+    flyer.classList.remove("opacity-0", "spot-2d-out");
     if (spotSrc.value && flyer.getAttribute("src") !== spotSrc.value) flyer.src = spotSrc.value;
   }
   const img = view.value === "grid" ? dockCellImg(selected.value) : null;
@@ -6376,18 +6455,136 @@ watch(
     });
   },
 );
-// ---- A click opens the item modal; Equip is in its footer ----
-// LCrew fork: DOCK_CLICK_EQUIPS. Upstream (#91) opens the item's 3D modal on a
-// docked click, and the Default card the default-weapon 3D overlay. Here a
-// click EQUIPS into the selected slot, as before #91, so a loadout can be
-// switched quickly: Spotlight's 3D stage follows the slot's occupant
-// (spot3dKey) and shows the new weapon. Edit stays on the tile's pencil, the
-// 3D modal on its cube. Touch still gets the action menu.
-const DOCK_CLICK_EQUIPS = true;
+// ---- Spotlight: a click previews the item on the stage, Equip is under it ----
+// Elsewhere on desktop (the Focus view) a click still opens the item modal.
 function dockTileClick(inst: InventoryItem) {
   if (tapOpensMenu.value) return openItemCtxFor(inst);
-  if (DOCK_CLICK_EQUIPS || !docked.value) return void equipInstanceAt(inst, selected.value);
+  if (!docked.value) return void equipInstanceAt(inst, selected.value);
+  if (spotlight.value) {
+    return spotPinClick({ inst });
+  }
   view3dForInstance(inst);
+}
+watch([selected, spotlight, team], () => {
+  spotPin.value = null;
+});
+// An edited item replaces its pinned snapshot; a deleted one clears the pin.
+watch(inventory, (list) => {
+  const pinned = spotPinInst.value;
+  if (!pinned) {
+    return;
+  }
+  const fresh = list.find((i) => String(i.id) === String(pinned.id));
+  if (!fresh) {
+    spotPin.value = null;
+  } else if (fresh !== pinned) {
+    spotPin.value = { inst: fresh };
+  }
+});
+const spotSideKey = computed(() => `${selected.value}|${team.value}|${spotPinInst.value?.id ?? (spotPinDefault.value ? "def" : "eq")}`);
+// The chips: filled where the item is, amber where Equip will put it.
+function pendingDefault(can: Team[], on: Team[]): Team[] {
+  return defaultEquipSides(can, on, team.value);
+}
+const spotPending = computed<Team[]>(() => {
+  const pick = spotPendingPick.value?.key === spotSideKey.value ? spotPendingPick.value.teams : pendingDefault(spotCanTeams.value, spotEquippedOn.value);
+  return pick.filter((t) => spotCanTeams.value.includes(t) && !spotEquippedOn.value.includes(t));
+});
+function spotPickPending(teams: Team[]) {
+  spotPendingPick.value = { key: spotSideKey.value, teams };
+}
+// No chips where there is nothing to pick a side for: shared slots, a default,
+// and an unpinned default occupant (the other side's row is a different gun).
+const spotShared = computed(
+  () => isShared(selected.value) || spotPinDefault.value || (!spotPin.value && !cellInstance(selected.value)),
+);
+const spotDone = computed(() =>
+  spotShared.value ? spotEquippedOn.value.includes(team.value) : onEverySide(spotCanTeams.value, spotEquippedOn.value),
+);
+function spotEquipNow() {
+  if (spotShared.value) {
+    void spotEquip(team.value);
+    return;
+  }
+  const p = spotPending.value;
+  if (p.length) {
+    void spotEquip(p.length === 2 ? "both" : p[0]);
+  }
+}
+const spotCanEquip = computed(() => {
+  if (spotPinDefault.value) {
+    return true;
+  }
+  const inst = spotPinInst.value ?? cellInstance(selected.value) ?? null;
+  return !!inst && (spotShared.value || spotPending.value.length > 0);
+});
+const spotCanTeams = computed<Team[]>(() => {
+  const inst = spotPinInst.value ?? (spotPinDefault.value ? null : cellInstance(selected.value) ?? null);
+  const item = inst?.item as { teams?: string[]; model?: string } | null | undefined;
+  const teams = item?.teams?.length ? item.teams : weaponByModel.value.get(item?.model ?? "")?.teams;
+  return (["CT", "T"] as Team[]).filter((t) => !teams?.length || teams.includes(t));
+});
+const spotEquippedOn = computed<Team[]>(() => {
+  const pos = selected.value;
+  const inst = spotPinInst.value ?? (spotPinDefault.value ? null : cellInstance(pos) ?? null);
+  if (inst) {
+    const eq = inst.equipped ?? [];
+    return (["CT", "T"] as Team[]).filter((t) => eq.some((e) => e.team === t));
+  }
+  return (["CT", "T"] as Team[]).filter((t) => !isSkinned(rowFor(pos, t)));
+});
+const spotCanEdit = computed(() => {
+  const inst = spotPinInst.value ?? (spotPinDefault.value ? null : cellInstance(selected.value) ?? null);
+  return !!inst && (isReadOnly(inst) || isCustomizable(inst.item));
+});
+const spotEditLabel = computed(() => {
+  const inst = spotPinInst.value ?? (spotPinDefault.value ? null : cellInstance(selected.value) ?? null);
+  return inst && isReadOnly(inst) ? "Craft a copy" : "Edit";
+});
+function spotEdit() {
+  const inst = spotPinInst.value ?? (spotPinDefault.value ? null : cellInstance(selected.value) ?? null);
+  if (inst) {
+    openEdit(inst);
+  }
+}
+function spotPinSame(p: SpotPin): boolean {
+  const cur = spotPin.value;
+  if (!cur) {
+    return false;
+  }
+  if ("inst" in p && "inst" in cur) {
+    return String(p.inst.id) === String(cur.inst.id);
+  }
+  return "def" in p && "def" in cur;
+}
+function spotPinClick(p: SpotPin) {
+  if (spotPinSame(p)) {
+    return;
+  }
+  spotHoverCancel();
+  dockHover.value = null;
+  spotPin.value = p;
+}
+const spotPinId = (p: SpotPin | null) => (p ? ("inst" in p ? `i:${p.inst.id}` : "def") : null);
+async function spotEquip(side: "CT" | "T" | "both") {
+  const pin = spotPin.value;
+  const inst = pin ? ("inst" in pin ? pin.inst : null) : cellInstance(selected.value) ?? null;
+  if (spotBusy.value || (!inst && !(pin && "def" in pin))) {
+    return;
+  }
+  spotBusy.value = true;
+  try {
+    if (inst) {
+      await equipInstanceAt(inst, selected.value, isShared(selected.value) ? undefined : side === "both" ? ["CT", "T"] : [side]);
+    } else if (pin && "def" in pin) {
+      await pin.def();
+    }
+  } finally {
+    spotBusy.value = false;
+    if (pin && spotPinId(spotPin.value) === spotPinId(pin)) {
+      spotPin.value = null;
+    }
+  }
 }
 // A colour list (a sticker's nineteen colours) opens with its pictures already
 // on hand: hovering a deck warms them, and the click waits for the first screen
@@ -6490,7 +6687,10 @@ onMounted(() =>
   }),
 );
 function dockDefaultClick(apply: () => unknown) {
-  if (DOCK_CLICK_EQUIPS || !docked.value) return void apply();
+  if (!docked.value) return void apply();
+  if (spotlight.value) {
+    return spotPinClick({ def: apply });
+  }
   const pos = selected.value;
   const def = isSpecial(pos) ? specialDefault(pos) : null;
   const model = (def ? resolveViewerModelSync(def)?.model : null) ?? occupantModel(pos);
@@ -6505,6 +6705,12 @@ function dockDefaultClick(apply: () => unknown) {
 // What Spotlight shows, by identity: re-equipping the item it already shows
 // doesn't crossfade or remount the stage.
 const dockShownId = computed(() => {
+  if (spotPinInst.value) {
+    return `i:${spotPinInst.value.id}`;
+  }
+  if (spotPinDefault.value) {
+    return `c:${spotPinDefaultId.value ?? "none"}`;
+  }
   const row = focusRow.value;
   return row?.item_instance_id ? `i:${row.item_instance_id}` : `c:${row?.item?.id ?? "none"}`;
 });
@@ -6516,9 +6722,157 @@ const dockShownId = computed(() => {
 // finish is a remount (the viewer can only change wear/pattern live), so it
 // happens on a click, never on hover.
 const spot3d = usePersistedBool("cs2inv.spot3d", true);
+// The Inventory page's preview panel (desktop): a click shows the item here
+// instead of opening the full-screen modal.
+const invPanelOn = computed(() => !isCompact.value && view.value === "inventory");
+const invPin = shallowRef<InventoryItem | null>(null);
+watch(view, (v) => {
+  if (v !== "inventory") {
+    invPin.value = null;
+  }
+});
+watch(inventory, (list) => {
+  const id = invPin.value?.id;
+  if (id != null) {
+    invPin.value = list.find((i) => String(i.id) === String(id)) ?? null;
+  }
+});
+function invDetail(i: InventoryItem) {
+  if (invPanelOn.value) {
+    invPin.value = i;
+    return;
+  }
+  openDetail(i);
+}
+const invPos = computed(() => (invPin.value ? positionForInstance(invPin.value) : null));
+const invShared = computed(() => !!invPos.value && isShared(invPos.value));
+const invCanTeams = computed<Team[]>(() => {
+  const item = invPin.value?.item as { teams?: string[]; model?: string } | null | undefined;
+  const teams = item?.teams?.length ? item.teams : weaponByModel.value.get(item?.model ?? "")?.teams;
+  return (["CT", "T"] as Team[]).filter((t) => !teams?.length || teams.includes(t));
+});
+const invEquippedOn = computed<Team[]>(() => {
+  const eq = invPin.value?.equipped ?? [];
+  return (["CT", "T"] as Team[]).filter((t) => eq.some((e) => e.team === t));
+});
+const invPendingPick = ref<{ key: string; teams: Team[] } | null>(null);
+const invPending = computed<Team[]>(() => {
+  const key = `${invPin.value?.id ?? ""}|${team.value}`;
+  const pick = invPendingPick.value?.key === key ? invPendingPick.value.teams : pendingDefault(invCanTeams.value, invEquippedOn.value);
+  return pick.filter((t) => invCanTeams.value.includes(t) && !invEquippedOn.value.includes(t));
+});
+function invPickPending(teams: Team[]) {
+  invPendingPick.value = { key: `${invPin.value?.id ?? ""}|${team.value}`, teams };
+}
+const invDone = computed(() =>
+  invShared.value ? invEquippedOn.value.length > 0 : onEverySide(invCanTeams.value, invEquippedOn.value),
+);
+const invBusy = ref(false);
+async function invEquipNow() {
+  const inst = invPin.value;
+  const pos = invPos.value;
+  if (!inst || !pos || invBusy.value) {
+    return;
+  }
+  const teams = invPending.value;
+  if (!invShared.value && !teams.length) {
+    return;
+  }
+  invBusy.value = true;
+  try {
+    await equipInstanceAt(inst, pos, invShared.value ? undefined : teams);
+  } finally {
+    invBusy.value = false;
+  }
+}
+const invHostEl = ref<HTMLElement | null>(null);
+const invStageEl = ref<HTMLElement | null>(null);
+// Set when the mount starts, so the model's hidden state already has no
+// settle blur to fade out of when it opens on its card.
+const invFromCard = ref(false);
+const inv3dReady = ref(false);
+const invViewer = useViewerMount({
+  label: "invpanel",
+  host: () => invHostEl.value,
+  onError: () => {
+    inv3dReady.value = false;
+  },
+});
+const invTarget = computed<ViewerTarget | null>(() => (invPin.value?.item ? resolveViewerModelSync(invPin.value.item) ?? null : null));
+const invLiveLook = computed(() => liveLook(invPin.value, invTarget.value?.kind));
+const inv3dKey = computed(() =>
+  invPanelOn.value && spot3d.value && invTarget.value && invPin.value
+    ? `${invTarget.value.model}|${invPin.value.id}|${renderUrlFor(invPin.value)}`
+    : "",
+);
+let inv3dMounted = "";
+let inv3dTimer: ReturnType<typeof setTimeout> | undefined;
+watch(inv3dKey, (key) => {
+  clearTimeout(inv3dTimer);
+  if (!key) {
+    if (inv3dMounted) {
+      invViewer.teardown();
+    }
+    inv3dMounted = "";
+    inv3dReady.value = false;
+    return;
+  }
+  if (key === inv3dMounted) {
+    return;
+  }
+  inv3dReady.value = false;
+  inv3dTimer = setTimeout(() => void mountInv3d(key), 60);
+});
+async function mountInv3d(key: string) {
+  const t = invTarget.value;
+  const inst = invPin.value;
+  if (!t || !inst || key !== inv3dKey.value) {
+    return;
+  }
+  inv3dMounted = key;
+  const isWeapon = (t.kind ?? "weapon") === "weapon";
+  const fromCard = opensOnCard(t.kind);
+  invFromCard.value = fromCard;
+  let builtLook = invLiveLook.value;
+  await invViewer.mount(
+    t.model,
+    async () => ({
+      kind: t.kind,
+      paintMaterial: inst.item?.paintMaterial ?? null,
+      legacyPaint: !!inst.item?.legacyPaint,
+      wear: inst.wear,
+      seed: inst.seed,
+      petStyle: t.kind === "pet" ? inst.style ?? null : null,
+      petStage: t.kind === "pet" ? inst.upgrade_level ?? null : null,
+      ...(isWeapon ? await stickerGeom(t.model) : {}),
+      ...(isWeapon ? instPlacements(inst) : {}),
+      ...(builtLook = invLiveLook.value),
+      frameInset: { right: 0 },
+      narrowFit: true,
+      // Not on touch: there the idle release drops the whole composite cache,
+      // which would take the paint off a panel that is still drawing.
+      yieldToBakes: !isCoarse.value,
+      ...(fromCard ? { fromCard: true } : {}),
+    }),
+    async (h) => {
+      const live = () => inv3dMounted === key && inv3dKey.value === key && invViewer.current() === h;
+      if (!live()) {
+        return;
+      }
+      applyLiveLook(h, builtLook, invLiveLook.value);
+      const matched = fromCard ? await openOnCard(h, live, () => invStageEl.value, () => renderSrc(inst)).catch(() => false) : false;
+      if (fromCard && !matched && live()) {
+        await dropCardMatch(invFromCard, invHostEl.value);
+      }
+      if (live()) {
+        inv3dReady.value = true;
+      }
+    },
+  );
+}
 const spot3dReady = ref(false);
-// LCrew fork: a failed mount ends the loading indicator (spot3dLoading).
 const spot3dFailed = ref(false);
+const spotFromCard = ref(false);
 const spotHostEl = ref<HTMLElement | null>(null);
 const spotViewer = useViewerMount({
   label: "spot",
@@ -6530,21 +6884,30 @@ const spotViewer = useViewerMount({
 });
 const spotTarget = computed<ViewerTarget | null>(() => {
   if (!spotlight.value || isNo3d(selected.value)) return null;
-  const item = focusRow.value?.item ?? null;
+  if (spotPinInst.value) {
+    return spotPinInst.value.item ? resolveViewerModelSync(spotPinInst.value.item) ?? null : null;
+  }
+  const pinnedDefault = spotPinDefault.value && isSpecial(selected.value) ? specialDefault(selected.value) : null;
+  if (pinnedDefault) {
+    return resolveViewerModelSync(pinnedDefault) ?? null;
+  }
+  const item = spotPinDefault.value ? null : focusRow.value?.item ?? null;
   if (item) return resolveViewerModelSync(item) ?? null;
   const key = occupantModel(selected.value);
   return key ? { model: key, kind: "weapon" } : null;
 });
 // The item's look (wear, pattern, StatTrak, style...) as its render key, not
 // the displayed source: a saved edit remounts the model, a finished bake or
-// equipping the item on show does not. (From upstream #98.)
+// equipping the item on show does not.
 const spot3dLook = computed(() => {
-  const inst = cellInstance(selected.value);
+  const inst = spotPinInst.value ?? (spotPinDefault.value ? null : cellInstance(selected.value) ?? null);
   return inst ? renderUrlFor(inst) : "";
 });
-// The kill count and the patches are not in that key (a card shows neither);
-// they land on the mounted model in place. (From upstream #101.)
-const spotLiveLook = computed(() => liveLook(focusAttachments.value, spotTarget.value?.kind, focusRow.value));
+const spotLiveLook = computed(() => {
+  const pin = spotPinInst.value;
+  const pinDef = spotPinDefault.value;
+  return liveLook(pin ?? (pinDef ? null : focusAttachments.value), spotTarget.value?.kind, pin || pinDef ? null : focusRow.value);
+});
 const spot3dKey = computed(() => {
   const t = spotTarget.value;
   return t && spot3d.value ? `${t.model}|${dockShownId.value}|${team.value}|${spot3dLook.value}` : "";
@@ -6574,8 +6937,43 @@ watch([dockShow3d, spot3dReady], ([shown, ready]) => {
     if (spotViewer.current() === h && spot3dReady.value && !dockShow3d.value) h.setSuspended(true);
   }, SPOT_REST_MS);
 });
-/** LCrew fork: the stage is waiting on its 3D model — shows "Loading 3D model…". */
-const spot3dLoading = computed(() => !!spot3dKey.value && !spot3dReady.value && !spot3dFailed.value && !dockHover.value);
+const spot3dLoading = computed(
+  () => !!spot3dKey.value && !dockOpening.value && !spot3dReady.value && !spot3dFailed.value && !dockHover.value,
+);
+const spotStageEl = ref<HTMLElement | null>(null);
+const spotLoadingTop = ref<number | null>(null);
+// Offsets, not getBoundingClientRect: the panel is still sliding in when the
+// load starts, and a rect would measure it mid-flight.
+function placeSpotLoading() {
+  const stage = spotStageEl.value;
+  const imgs = stage?.querySelectorAll<HTMLImageElement>("[data-spot-art] img");
+  const img = imgs?.length ? imgs[imgs.length - 1] : null;
+  if (!stage || !img) {
+    spotLoadingTop.value = null;
+    return;
+  }
+  let top = 0;
+  let el: HTMLElement | null = img;
+  while (el && el !== stage) {
+    top += el.offsetTop;
+    el = el.offsetParent as HTMLElement | null;
+  }
+  spotLoadingTop.value =
+    el === stage
+      ? belowContainedArt(
+          { top, width: img.offsetWidth, height: img.offsetHeight },
+          { width: img.naturalWidth, height: img.naturalHeight },
+          stage.clientHeight,
+          12,
+          40,
+        )
+      : null;
+}
+watch(spot3dLoading, (on) => {
+  if (on) {
+    void nextTick(placeSpotLoading);
+  }
+});
 let spot3dMounted = "";
 let spot3dTimer: ReturnType<typeof setTimeout> | undefined;
 watch([spot3dKey, dockOpening], ([key, opening]) => {
@@ -6587,10 +6985,136 @@ watch([spot3dKey, dockOpening], ([key, opening]) => {
     return;
   }
   if (opening || key === spot3dMounted) return;
+  // Only a model that is on screen is held: under a hover preview it is faded
+  // out, and holding it put the previous skin back up for a moment. Read from
+  // the DOM, which still shows the state before this change; dockHover and
+  // dockShow3d already show the state after the click here.
+  const host = spotHostEl.value;
+  const onScreen = !!host && !host.classList.contains("spot-3d-out") && Number(getComputedStyle(host).opacity) > 0.5;
+  if (spotlight.value && spot3dMounted && spot3dReady.value && onScreen) {
+    freezeSpot3d();
+  }
   spot3dReady.value = false;
   spot3dFailed.value = false;
   spot3dTimer = setTimeout(() => void mountSpot3d(key), 60);
 });
+// The model on screen is copied out before a remount and held
+// over the stage until the next view is up (its picture's hold, or its model),
+// so switching skins never shows an empty stage. Same idea as ItemStage.
+const spotFrozenEl = ref<HTMLCanvasElement | null>(null);
+const spotFrozen = ref(false);
+let spotFrozenTimer: ReturnType<typeof setTimeout> | undefined;
+function freezeSpot3d() {
+  const host = spotHostEl.value;
+  const out = spotFrozenEl.value;
+  if (!host || !out) {
+    return;
+  }
+  host.dispatchEvent(new Event("cs2-hold-frame"));
+  const view = [...host.querySelectorAll("canvas")].find((c) => c.style.position !== "absolute");
+  const ctx = out.getContext("2d");
+  if (!view || !ctx || !view.width || !view.height) {
+    return;
+  }
+  out.width = view.width;
+  out.height = view.height;
+  ctx.clearRect(0, 0, out.width, out.height);
+  ctx.drawImage(view, 0, 0);
+  spotFrozen.value = true;
+  clearTimeout(spotFrozenTimer);
+  spotFrozenTimer = setTimeout(unfreezeSpot3d, 200);
+}
+// Fades the held frame, then lets its full-size bitmap go.
+function unfreezeSpot3d() {
+  clearTimeout(spotFrozenTimer);
+  spotFrozen.value = false;
+  spotFrozenTimer = setTimeout(() => {
+    const out = spotFrozenEl.value;
+    if (out && !spotFrozen.value) {
+      out.width = 0;
+      out.height = 0;
+    }
+  }, 300);
+}
+watch(spot3dReady, (ready) => {
+  if (ready) {
+    unfreezeSpot3d();
+  }
+});
+// Where the 2D card's silhouette is drawn in its stage, in
+// the stage's own offset px (the 3D host is inset-0 there, so they share an
+// origin). The card is cropped to the silhouette plus CARD_CROP_MARGIN a side.
+function cardRectIn(stage: HTMLElement | null, wanted: string | null): { cx: number; cy: number; w: number } | null {
+  if (!stage || !wanted) {
+    return null;
+  }
+  const imgs = [...stage.querySelectorAll<HTMLImageElement>("img")].filter((i) => artUrl(i.currentSrc || i.src) === artUrl(wanted));
+  const img = imgs[imgs.length - 1];
+  if (!img || !img.naturalWidth || !img.naturalHeight) {
+    return null;
+  }
+  let top = 0;
+  let left = 0;
+  let el: HTMLElement | null = img;
+  while (el && el !== stage) {
+    top += el.offsetTop;
+    left += el.offsetLeft;
+    el = el.offsetParent as HTMLElement | null;
+  }
+  if (el !== stage) {
+    return null;
+  }
+  const r = containedRect({ top, left, width: img.offsetWidth, height: img.offsetHeight }, { width: img.naturalWidth, height: img.naturalHeight });
+  return r ? { cx: r.x + r.w / 2, cy: r.y + r.h / 2, w: r.w / (1 + 2 * CARD_CROP_MARGIN) } : null;
+}
+// A cached model can be ready before its card has even loaded; give the card a
+// moment (it is the browser's copy) rather than falling back to no match. The
+// card is asked for each frame: a bake that lands meanwhile swaps its source.
+async function cardRectWhenLoaded(stage: () => HTMLElement | null, wanted: () => string | null): Promise<{ cx: number; cy: number; w: number } | null> {
+  const t0 = performance.now();
+  for (;;) {
+    const r = cardRectIn(stage(), wanted());
+    if (r || performance.now() - t0 > 400) {
+      return r;
+    }
+    await new Promise((res) => requestAnimationFrame(res));
+  }
+}
+const CARD_MATCH_HOLD_MS = 200;
+const CARD_MATCH_EASE_MS = 600;
+// Pets are left out: their follow camera is pulled off the pet while a flight
+// runs, and their live pose never matches the card anyway.
+function opensOnCard(kind: ViewerKind | undefined): boolean {
+  return CARD_BAKE_KINDS.has(kind ?? "weapon") && kind !== "pet";
+}
+// The charm is part of the outline, so it is measured once it hangs. `live` is
+// checked after every wait: the handle, not just the key, since A→B→A reuses
+// the key while the first A's callback is still waiting.
+async function openOnCard(h: ViewerHandle, live: () => boolean, stage: () => HTMLElement | null, src: () => string | null): Promise<boolean> {
+  await Promise.race([h.charmReady().catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
+  if (!live()) {
+    return false;
+  }
+  const rect = await cardRectWhenLoaded(stage, src);
+  if (!rect || !live()) {
+    return false;
+  }
+  return h.openOn(rect, CARD_MATCH_HOLD_MS, CARD_MATCH_EASE_MS);
+}
+// A model that misses its card takes the ordinary settle, so its hidden state
+// gets the settle's blur back first. Untransitioned: a transition would still
+// be on its way there when the model shows, and the model would only fade.
+async function dropCardMatch(fromCard: Ref<boolean>, host: HTMLElement | null) {
+  if (host) {
+    host.style.transition = "none";
+  }
+  fromCard.value = false;
+  await nextTick();
+  if (host) {
+    void getComputedStyle(host).filter;
+    host.style.transition = "";
+  }
+}
 // The kill count and the patches: a card's key leaves both out (the card shows
 // neither), so an edit to them lands on the mounted model in place.
 function liveLook(src: AttachSource | null | undefined, kind: ViewerKind | undefined, row?: LoadoutEntry | null) {
@@ -6625,18 +7149,26 @@ async function mountSpot3d(key: string) {
   const t = spotTarget.value;
   if (!t || key !== spot3dKey.value) return;
   spot3dMounted = key;
-  const row = focusRow.value;
-  const att: AttachSource | null = focusAttachments.value;
+  const pin = spotPinInst.value;
+  const pinDef = spotPinDefault.value;
+  const row = pin || pinDef ? null : focusRow.value;
+  const att: AttachSource | null = pin ?? (pinDef ? null : focusAttachments.value);
   const isWeapon = (t.kind ?? "weapon") === "weapon";
+  const cardInst = pin ?? (pinDef ? null : cellInstance(selected.value) ?? null);
+  // Only when the stage shows that card: an unpinned knife, glove or pet slot
+  // shows the catalog picture instead.
+  const cardSrc = () => (cardInst && artUrl(spotSrc.value) === artUrl(renderSrc(cardInst)) ? renderSrc(cardInst) : null);
+  const fromCard = !!cardSrc() && opensOnCard(t.kind);
+  spotFromCard.value = fromCard;
   let builtLook = spotLiveLook.value;
   await spotViewer.mount(
     t.model,
     async () => ({
       kind: t.kind,
-      paintMaterial: focusPaint.value,
-      legacyPaint: focusLegacyPaint.value,
-      wear: row?.wear ?? focusInstance.value?.wear,
-      seed: row?.seed ?? focusInstance.value?.seed,
+      paintMaterial: pin ? pin.item?.paintMaterial ?? null : pinDef ? null : focusPaint.value,
+      legacyPaint: pin ? !!pin.item?.legacyPaint : pinDef ? false : focusLegacyPaint.value,
+      wear: pin ? pin.wear : pinDef ? undefined : row?.wear ?? focusInstance.value?.wear,
+      seed: pin ? pin.seed : pinDef ? undefined : row?.seed ?? focusInstance.value?.seed,
       petStyle: t.kind === "pet" ? ((att as InventoryItem | null)?.style ?? null) : null,
       petStage: t.kind === "pet" ? ((att as InventoryItem | null)?.upgrade_level ?? null) : null,
       ...(isWeapon ? await stickerGeom(t.model) : {}),
@@ -6651,11 +7183,21 @@ async function mountSpot3d(key: string) {
       // the preview sits on the card like the 2D picture. Focus, the editor
       // and the 3D window keep the preset's backdrop.
       noBackdrop: true,
+      ...(fromCard ? { fromCard: true } : {}),
     }),
-    (h) => {
-      if (spot3dMounted !== key || spot3dKey.value !== key || spotViewer.current() !== h) return;
+    async (h) => {
+      const live = () => spot3dMounted === key && spot3dKey.value === key && spotViewer.current() === h;
+      if (!live()) {
+        return;
+      }
       applyLiveLook(h, builtLook, spotLiveLook.value);
-      spot3dReady.value = true;
+      const matched = fromCard && !dockHover.value ? await openOnCard(h, live, () => spotStageEl.value, cardSrc).catch(() => false) : false;
+      if (fromCard && !matched && live()) {
+        await dropCardMatch(spotFromCard, spotHostEl.value);
+      }
+      if (live()) {
+        spot3dReady.value = true;
+      }
     },
   );
 }
@@ -8152,6 +8694,13 @@ const equipSide = computed<EquipSide>(() => {
   const ok = (v: EquipSide) => opts.some((o) => o.value === v && !o.disabled);
   const pick = equipSidePick.value;
   if (pick && pick.key === equipSideKey.value && ok(pick.side)) return pick.side;
+  // Viewing an item, Equip aims at a side it is missing (see defaultEquipSides).
+  if (viewOnly.value) {
+    const missing = defaultEquipSides(modalTeams.value, modalEquippedOn.value, team.value);
+    if (missing.length === 1 && ok(missing[0])) {
+      return missing[0];
+    }
+  }
   // The side you picked before choosing the item: crafting from the CT
   // loadout equips on CT. It used to default to Both wherever both sides could
   // hold the item, which put a CT pick on T as well unless you caught the
@@ -8164,6 +8713,22 @@ const equipSide = computed<EquipSide>(() => {
 const equipTeams = computed<Team[]>(() =>
   !equipSideOptions.value || equipSide.value === "both" ? ["CT", "T"] : [equipSide.value],
 );
+const modalTeams = computed<Team[]>(() =>
+  (equipSideOptions.value ?? []).filter((o) => (o.value === "CT" || o.value === "T") && !o.disabled).map((o) => o.value as Team),
+);
+const modalEquippedOn = computed<Team[]>(() => {
+  const eq = (craftInst.value as { equipped?: { team: Team }[] } | null | undefined)?.equipped ?? [];
+  return (["CT", "T"] as Team[]).filter((t) => eq.some((e) => e.team === t));
+});
+const modalOnEverySide = computed(
+  () => viewOnly.value && modalTeams.value.length > 0 && onEverySide(modalTeams.value, modalEquippedOn.value),
+);
+const modalPending = computed<Team[]>(() => (equipSide.value === "both" ? ["CT", "T"] : [equipSide.value as Team]));
+function modalPickTeams(teams: Team[]) {
+  if (teams.length) {
+    pickEquipSide(teams.length === 2 ? "both" : teams[0]);
+  }
+}
 function pickEquipSide(v: string) {
   equipSidePick.value = { key: equipSideKey.value, side: v as EquipSide };
 }
@@ -8734,6 +9299,7 @@ watch(
 );
 // Down here, not with its stage: the Spotlight's look reads focusAttachments,
 // and a watcher reads its source as it is created.
+followLiveLook(invViewer, () => inv3dKey.value, () => inv3dMounted, () => invLiveLook.value);
 followLiveLook(spotViewer, () => spot3dKey.value, () => spot3dMounted, () => spotLiveLook.value);
 const focusLiveLook = computed(() => liveLook(focusAttachments.value, focusTarget.value?.kind, focusRow.value));
 followLiveLook(focusViewer, () => focusFullKey.value, () => focusMountedKey, () => focusLiveLook.value);
@@ -9112,6 +9678,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKey);
   teardownViewer();
   teardownModalViewer();
+  spotViewer.teardown();
+  invViewer.teardown();
   closeLoadout3d();
   // preview3d was the one viewer NOT torn down here — it relied on
   // watch([craft, picker]) firing, which unmount does not do. A live WebGL
@@ -9343,7 +9911,18 @@ function onGlobalKey(e: KeyboardEvent) {
     // "/" drops you into the search that's on screen: inventory's own box
     // there, the sheet's box everywhere else.
     e.preventDefault();
-    (view.value === "inventory" ? invSearchEl.value : sheetSearchEl.value)?.focus();
+    if (view.value === "inventory") {
+      invSearchEl.value?.focus();
+    } else {
+      if (loading.value) {
+        return;
+      }
+      // The picker is inert until Spotlight opens on a slot.
+      if (dockSmall.value && !dockOpen.value) {
+        dockSelectPos(selected.value);
+      }
+      void nextTick(() => sheetSearchEl.value?.focus({ preventScroll: true }));
+    }
     // Matches the header pill: no visible toggle, no shortcut for it.
   } else if ((e.key === "t" || e.key === "T") && (view.value === "grid" || view.value === "focus")) {
     switchTeam(team.value === "CT" ? "T" : "CT");
@@ -10029,23 +10608,15 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         </button>
       </div>
       <button
-        v-if="view === 'grid' || view === 'focus'"
+        v-if="(view === 'grid' || view === 'focus') && isCompact"
         class="tac-action touch-hit flex items-center gap-1.5 rounded-lg border text-f11 font-semibold uppercase tracking-wider"
-        :class="[isCompact ? 'order-6 h-8 px-2' : 'h-9 px-3.5', view === 'focus' ? 'tac-on' : 'border-border text-muted-foreground']"
+        :class="['order-6 h-8 px-2', view === 'focus' ? 'tac-on' : 'border-border text-muted-foreground']"
         :title="view === 'focus' ? 'Focused' : 'Focus'"
         @click="go(view === 'focus' ? '/' : '/focus')"
       >
         <!-- Icon-only on compact: the label costs ~54px of a ~376px header,
              and the crosshair plus its active accent already carry the state. -->
         <Crosshair class="h-3.5 w-3.5" />
-        <!-- "Focus" → "Focused": the suffix slides open rather than appearing.
-             It used to print one word or the other, so engaging focus grew the
-             button by two letters with no transition and shoved the value chip
-             beside it. -->
-        <span v-if="!isCompact" class="flex">
-          <span>Focus</span>
-          <SlideReveal :open="view === 'focus'">ed</SlideReveal>
-        </span>
       </button>
       <!-- Its own row on compact: rows one and two are already full at 376px,
            so anywhere else it pushes the screen tabs or the tools onto a new line. -->
@@ -10326,7 +10897,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
           </div>
         </div>
         <div class="flex flex-1 gap-3 overflow-hidden px-4 pb-4 pt-3">
-          <div v-for="c in 3" :key="'col' + c" class="flex min-w-[212px] max-w-[460px] flex-1 flex-col">
+          <div v-for="c in 3" :key="'col' + c" class="flex min-w-[212px] flex-1 flex-col">
             <div class="flex items-baseline border-b border-border/60 px-1 pb-2">
               <span class="animate-skeleton rounded bg-secondary/40 text-f11 font-semibold uppercase tracking-cs2 text-transparent" :style="{ '--i': c }">Pistols</span>
             </div>
@@ -10497,8 +11068,9 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         :inv-value-tip="invValueTip"
         :value-by-origin="valueByOrigin"
         :attached-name="attachedName"
+        :pinned-id="invPanelOn ? invPin?.id ?? null : null"
         @armory="openArmory"
-        @detail="openDetail"
+        @detail="invDetail"
         @item-ctx="openItemCtx"
         @item-ctx-for="openItemCtxFor"
         @view3d="view3dForInstance"
@@ -10507,7 +11079,92 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         @duplicate="openEdit"
         @remove="deleteOwned"
         @delete-selected="deleteSelected"
+      >
+        <template #aside>
+          <aside v-if="invPanelOn" :data-card-match="invFromCard ? '' : undefined" class="flex w-[clamp(360px,30%,520px)] flex-none flex-col overflow-hidden border-l border-border bg-background">
+            <template v-if="invPin">
+              <div class="relative flex min-h-0 flex-1 flex-col">
+                <div class="relative z-[3] flex items-start justify-between gap-3 pl-6 pr-4 pt-2.5">
+                  <div class="flex min-w-0 flex-col gap-1.5 pt-1.5">
+                    <span class="truncate text-f10 uppercase tracking-cs2 text-muted-foreground">{{ weaponName(invPin.item) }}</span>
+                  </div>
+                  <div class="flex flex-none items-center gap-2">
+                    <StageTabs v-if="invTarget" :is3d="spot3d" list-class="h-8" @update:is3d="(v) => (spot3d = v)" />
+                    <div class="[&>span]:!static [&>span]:!opacity-100">
+                      <TileActions
+                        :inst="invPin"
+                        stage
+                        @view3d="view3dForInstance(invPin)"
+                        @inspect="openInspectLink(invPin.id)"
+                        @remove="deleteOwned(invPin)"
       />
+                    </div>
+                    <button
+                      type="button"
+                      class="grid h-8 w-8 flex-none place-items-center rounded-md border border-border text-foreground tac-action"
+                      title="Close the preview"
+                      aria-label="Close the preview"
+                      @click="invPin = null"
+                    >
+                      <X class="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+                <div ref="invStageEl" class="relative z-[2] grid min-h-0 flex-1 place-items-center px-6">
+                  <Transition
+                    enter-active-class="transition duration-150 ease-out motion-reduce:transition-none"
+                    enter-from-class="opacity-0 scale-[0.985]"
+                    leave-active-class="transition duration-100 ease-in motion-reduce:transition-none"
+                    leave-to-class="opacity-0"
+                  >
+                    <div :key="String(invPin.id)" data-art-fade :data-art-hold="inv3dKey ? '' : undefined" class="grid h-full w-full min-h-0 place-items-center [grid-area:1/1]">
+                      <img
+                        :src="renderSrc(invPin)"
+                        alt=""
+                        class="spot-2d h-full min-h-0 w-[88%] object-contain"
+                        :class="inv3dReady && inv3dKey && 'spot-2d-out'"
+                        style="filter: drop-shadow(0 22px 30px rgba(0,0,0,0.55))"
+                        @load="artLanded"
+                        @error="artLanded"
+                      />
+                    </div>
+                  </Transition>
+                  <div
+                    ref="invHostEl"
+                    class="spot-3d-in absolute inset-0 motion-reduce:transition-none"
+                    :class="inv3dReady && inv3dKey ? 'opacity-100' : 'spot-3d-out pointer-events-none opacity-0'"
+                  ></div>
+                </div>
+                <div class="relative z-[3] flex min-w-0 flex-col gap-2 px-6 pb-5">
+                  <div class="flex h-7 min-w-0 items-center gap-2.5">
+                    <span class="min-w-0 truncate text-[22px] font-semibold leading-tight">{{ stripName(invPin.item?.name ?? "") }}</span>
+                    <ItemBadges :inst="invPin" :max="4" />
+                  </div>
+                  <div class="h-9 overflow-hidden">
+                    <WearBar v-if="invPin.wear != null" :item="invPin.item" :wear="invPin.wear" :seed="invPin.seed" class="w-[min(100%,340px)]" />
+                  </div>
+                </div>
+              </div>
+              <div class="flex items-center gap-2 border-t border-border bg-card/60 px-6 py-3">
+                <TeamChips v-if="invPos && !invShared" :pending="invPending" :can-teams="invCanTeams" :equipped-on="invEquippedOn" @update:pending="invPickPending" />
+                <EquipButtons
+                  class="ml-auto"
+                  :busy="invBusy"
+                  :done="invDone"
+                  :can-edit="isReadOnly(invPin) || isCustomizable(invPin.item)"
+                  :can-equip="!!invPos && (invShared || invPending.length > 0)"
+                  :edit-label="isReadOnly(invPin) ? 'Craft a copy' : 'Edit'"
+                  @equip="invEquipNow"
+                  @edit="openEdit(invPin)"
+                />
+              </div>
+            </template>
+            <div v-else class="grid flex-1 place-items-center px-8 text-center text-f11 uppercase tracking-cs2 text-muted-foreground">
+              Click an item to preview it
+            </div>
+          </aside>
+        </template>
+      </InventoryScreen>
 
       <!-- ============ LOADOUT / FOCUS ============ -->
       <!-- `relative` makes this the containing block for the desktop picker
@@ -10876,6 +11533,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         <div
           v-if="spotlight"
           data-spot-panel
+          :data-card-match="spotFromCard ? '' : undefined"
           class="absolute inset-y-0 z-[4] flex flex-col overflow-hidden border-r border-border"
           :style="{ left: DOCK_SPOT_RAIL_W + 'px', width: spotW + 'px' }"
         >
@@ -10885,7 +11543,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               :style="dockGlow ? { background: `radial-gradient(60% 50% at 50% 46%, ${dockGlow}, transparent 66%)`, filter: 'blur(36px)', opacity: 0.45 } : {}"
             ></span>
           </div>
-          <div data-spot="head" class="relative z-[3] flex items-start justify-between gap-3 px-6 pt-5">
+          <div data-spot="head" class="relative z-[3] flex items-start justify-between gap-3 px-6 pt-2.5">
             <div class="flex min-w-0 flex-col gap-1.5">
               <div class="flex h-5 min-w-0 items-center gap-2">
                 <span class="truncate text-f10 uppercase tracking-cs2 text-muted-foreground">{{ focusSlotLabel }}</span>
@@ -10901,16 +11559,11 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                     key="eq"
                     class="flex-none rounded border border-[hsl(var(--tac-amber,33_94%_58%)/0.55)] bg-[hsl(var(--tac-amber,33_94%_58%)/0.14)] px-1.5 py-0.5 text-f9 font-semibold uppercase tracking-cs1 text-foreground"
                   >Equipped</span>
-                  <span
-                    v-else-if="dockPreviewing"
-                    key="pv"
-                    class="flex-none rounded border border-[color:var(--acc)] px-1.5 py-0.5 text-f9 uppercase tracking-cs1 text-foreground"
-                  >Preview</span>
                 </Transition>
               </div>
               <PriceTag
                 class="transition-opacity duration-150"
-                :class="dockPreviewing && 'opacity-0'"
+                :class="(dockPreviewing || spotPinPreviewing) && 'opacity-0'"
                 size="md"
                 :value="spotFacts.value"
                 :missing="spotFacts.valueMissing"
@@ -10920,11 +11573,21 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
             <div class="flex flex-none items-center gap-2">
               <StageTabs v-if="spotTarget" :is3d="spot3d" list-class="h-8" @update:is3d="(v) => (spot3d = v)" />
               <div class="flex items-center gap-2 transition-opacity duration-150" :class="dockPreviewing && 'opacity-0'">
-              <SlotStatus inline :teams="spotFacts.teams" :inst="spotFacts.inst" />
-              <div class="[&>span]:!static [&>span]:!opacity-100">
+              <div v-if="spotPinInst" class="[&>span]:!static [&>span]:!opacity-100">
+                <TileActions
+                  :inst="spotPinInst"
+                  stage
+                  @view3d="view3dForInstance(spotPinInst)"
+                  @inspect="openInspectLink(spotPinInst.id)"
+                  @edit="openEdit(spotPinInst)"
+                  @duplicate="openEdit(spotPinInst)"
+                  @remove="deleteOwned(spotPinInst)"
+                />
+              </div>
+              <div v-else class="[&>span]:!static [&>span]:!opacity-100">
                 <TileActions
                   :inst="spotFacts.inst"
-                  focus
+                  stage
                   @focus="cellActions(selected).focus()"
                   @view3d="cellActions(selected).view3d()"
                   @inspect="cellActions(selected).inspect()"
@@ -10936,23 +11599,28 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               </div>
             </div>
           </div>
-          <div class="relative z-[2] grid min-h-0 flex-1 place-items-center px-6">
-            <!-- LCrew fork: the picture holds still. Upstream bobs it
-                 (animate-float) whenever no card is hovered, so it bounced
-                 while the 3D model loaded, never stopped on a slot with no 3D
-                 (a default knife or gloves), and snapped to rest each time a
-                 hover started or ended. -->
+          <div ref="spotStageEl" class="relative z-[2] grid min-h-0 flex-1 place-items-center px-6">
             <Transition
               enter-active-class="transition duration-150 ease-out motion-reduce:transition-none"
               enter-from-class="opacity-0 scale-[0.985]"
               leave-active-class="transition duration-100 ease-in motion-reduce:transition-none"
               leave-to-class="opacity-0"
             >
-              <div :key="dockArtKey" data-spot-art class="grid h-full w-full min-h-0 place-items-center [grid-area:1/1]">
+              <!-- Keyed by the picture itself: clicking the card you are hovering
+                   keeps the same element, so nothing swaps. -->
+              <div
+                :key="`art:${artUrl(dockHover ? dockHover.src : spotSrc)}`"
+                data-spot-art
+                :data-art-fade="dockHover || spotPin ? '' : undefined"
+                :data-art-hold="!dockHover && spotPin && spot3dKey ? '' : undefined"
+                class="grid h-full w-full min-h-0 place-items-center [grid-area:1/1]"
+              >
                 <img
                   :src="dockHover ? dockHover.src : spotSrc"
                   alt=""
-                  :class="cn('h-full min-h-0 w-[88%] object-contain transition-opacity duration-200', !dockHover && !isSkinned(focusRow) && 'opacity-50', dockShow3d && 'opacity-0')"
+                  :class="cn('h-full min-h-0 w-[88%] object-contain', 'spot-2d', !dockHover && !spotPinInst && (spotPinDefault || !isSkinned(focusRow)) && 'opacity-50', dockShow3d && 'spot-2d-out')"
+                  @load="artLanded($event); spot3dLoading && placeSpotLoading()"
+                  @error="artLanded"
                   style="filter: drop-shadow(0 22px 30px rgba(0,0,0,0.55))"
                 />
               </div>
@@ -10960,21 +11628,33 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
             <div
               ref="spotHostEl"
               data-spot-3d
-              class="absolute inset-0 transition-opacity duration-200 motion-reduce:transition-none"
-              :class="dockShow3d ? 'opacity-100' : 'pointer-events-none opacity-0'"
+              class="absolute inset-0 motion-reduce:transition-none"
+              :class="[
+                'spot-3d-in',
+                dockShow3d ? 'opacity-100' : 'spot-3d-out pointer-events-none opacity-0',
+              ]"
             ></div>
-            <!-- LCrew fork: says the 3D view is on its way. Fades in after a
-                 beat, so a model that is already cached never flashes it. -->
+            <canvas
+              ref="spotFrozenEl"
+              data-spot-frozen
+              aria-hidden="true"
+              class="pointer-events-none absolute inset-0 h-full w-full"
+              :class="spotFrozen ? 'opacity-100' : 'opacity-0 transition-opacity duration-[260ms] motion-reduce:transition-none'"
+            ></canvas>
             <Transition
-              enter-active-class="transition-opacity duration-200 delay-200 motion-reduce:transition-none"
+              enter-active-class="transition-opacity duration-200 delay-200 motion-reduce:duration-0"
               enter-from-class="opacity-0"
               leave-active-class="transition-opacity duration-150 motion-reduce:transition-none"
               leave-to-class="opacity-0"
             >
-              <div v-if="spot3dLoading" class="pointer-events-none absolute inset-x-0 bottom-3 z-[3] flex justify-center">
+              <div
+                v-if="spot3dLoading"
+                class="pointer-events-none absolute inset-x-0 z-[3] flex justify-center"
+                :style="spotLoadingTop === null ? { top: '50%', transform: 'translateY(-50%)' } : { top: `${spotLoadingTop}px` }"
+              >
                 <span class="flex items-center gap-2 rounded-full border border-border/60 bg-background/80 px-3 py-1.5 text-f10 uppercase tracking-cs2 text-muted-foreground backdrop-blur">
                   <Loader2 class="h-3.5 w-3.5 animate-spin text-[color:var(--acc)]" />
-                  Loading 3D model…
+                  {{ tr("inventory.viewer.loading_3d", "Loading 3D model…") }}
                 </span>
               </div>
             </Transition>
@@ -10982,10 +11662,11 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
           <div data-spot="foot" class="relative z-[3] flex min-w-0 flex-col gap-2 px-6 pb-6">
             <span class="truncate text-f11 uppercase tracking-cs2 text-muted-foreground">{{ focusIdentityName.weapon }}</span>
             <div class="flex h-7 min-w-0 items-center gap-2.5">
-              <span class="min-w-0 truncate text-[22px] font-semibold leading-tight">{{ dockPreviewing ? dockHover?.name : focusIdentityName.finish }}</span>
+              <span class="min-w-0 truncate text-[22px] font-semibold leading-tight">{{ dockPreviewing ? dockHover?.name : spotPinInst ? stripName(spotPinInst.item?.name ?? "") : spotPinDefault ? "Default" : focusIdentityName.finish }}</span>
               <ItemBadges
+                v-if="!spotPinDefault"
                 :class="dockPreviewing && 'invisible'"
-                :inst="spotFacts.badges"
+                :inst="spotPinInst ?? spotFacts.badges"
                 :max="4"
               />
             </div>
@@ -11017,13 +11698,21 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
             </div>
             <div v-else class="h-9 overflow-hidden transition-opacity duration-150" :class="dockPreviewing && 'opacity-0'">
               <WearBar
-                v-if="spotFacts.wear != null"
-                :item="spotFacts.item"
-                :wear="spotFacts.wear"
-                :seed="spotFacts.seed"
+                v-if="spotPinInst ? spotPinInst.wear != null : !spotPinDefault && spotFacts.wear != null"
+                :item="spotPinInst ? spotPinInst.item : spotFacts.item"
+                :wear="spotPinInst ? spotPinInst.wear : spotFacts.wear"
+                :seed="spotPinInst ? spotPinInst.seed : spotFacts.seed"
                 class="w-[min(100%,340px)]"
               />
             </div>
+          </div>
+          <div
+            data-spot="bar"
+            class="relative z-[3] flex items-center gap-2 border-t border-border bg-card/60 px-6 py-3 transition-opacity duration-150"
+            :class="dockPreviewing && 'pointer-events-none opacity-40'"
+          >
+            <TeamChips v-if="!spotShared" :pending="spotPending" :can-teams="spotCanTeams" :equipped-on="spotEquippedOn" @update:pending="spotPickPending" />
+            <EquipButtons class="ml-auto" :busy="spotBusy" :done="spotDone" :can-equip="spotCanEquip" :can-edit="spotCanEdit" :edit-label="spotEditLabel" @equip="spotEquipNow" @edit="spotEdit" />
           </div>
         </div>
       </Transition>
@@ -11037,7 +11726,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
         @pointerover="dockCardHover"
         @pointermove="dockArmHover"
         @load.capture="dockArtLanded"
-        @pointerleave="dockHover = null"
+        @pointerleave="spotHoverCancel(); dockHover = null"
       >
         <!-- ============ SHEET HEADER (compact: the drag surface) ============
              The ENTIRE header drags — pill, toolbar and tally together, not
@@ -11550,8 +12239,9 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               v-if="isSpecial(selected) && specialDefault(selected)"
               data-role="skin"
               class="animate-sheet-in relative overflow-hidden rounded-lg border bg-card text-left transition-colors hover:border-muted-foreground/40"
-              :class="[SHEET_ENTRY, 'group', !isSkinned(rowFor(selected)) ? 'border-[color:var(--acc)]' : 'border-border']"
+              :class="[SHEET_ENTRY, 'group', !isSkinned(rowFor(selected)) ? 'border-[color:var(--acc)]' : 'border-border', spotPinDefault && 'outline outline-2 -outline-offset-2 outline-[hsl(var(--tac-amber,33_94%_58%))]']"
               :style="{ '--i': 1 }"
+              :data-stage-card="spotPinDefault || (spotlight && !spotPin && !isSkinned(rowFor(selected))) ? '' : undefined"
               @click="dockDefaultClick(() => clearSlot(selected))"
             >
 
@@ -11572,8 +12262,9 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               v-if="isWeaponPos(selected) && occupantWeapon(selected)"
               data-role="skin"
               class="animate-sheet-in relative overflow-hidden rounded-lg border bg-card text-left transition-colors hover:border-muted-foreground/40"
-              :class="[SHEET_ENTRY, 'group', !isSkinned(rowFor(selected)) ? 'border-[color:var(--acc)]' : 'border-border']"
+              :class="[SHEET_ENTRY, 'group', !isSkinned(rowFor(selected)) ? 'border-[color:var(--acc)]' : 'border-border', spotPinDefault && 'outline outline-2 -outline-offset-2 outline-[hsl(var(--tac-amber,33_94%_58%))]']"
               :style="{ '--i': 1 }"
+              :data-stage-card="spotPinDefault || (spotlight && !spotPin && !isSkinned(rowFor(selected))) ? '' : undefined"
               @click="dockDefaultClick(() => equipDefaultAt(occupantWeapon(selected)!, selected))"
             >
 
@@ -11613,7 +12304,6 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                 :price-source="priceSourceLabel"
                 :music-volume="false"
                 :music-track="sheetMusicTrack"
-                :class="sheetCellClass(idx)"
                 :style="{ '--i': idx + 2 }"
                 draggable="true"
                 @dragstart="onTileDragStart(st.face, $event)"
@@ -11623,6 +12313,9 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                 show-header
                 :row="sheetRows"
                 :active="String(rowFor(selected)?.item_instance_id) === String(st.face.id)"
+                :class="[sheetCellClass(idx), !!spotPinInst && String(spotPinInst.id) === String(st.face.id) && 'outline outline-2 -outline-offset-2 outline-[hsl(var(--tac-amber,33_94%_58%))]']"
+                :hide-actions="!!spotPinInst && String(spotPinInst.id) === String(st.face.id)"
+                :data-stage-card="spotlight && (spotPinInst ? String(spotPinInst.id) === String(st.face.id) : !spotPinDefault && String(rowFor(selected)?.item_instance_id) === String(st.face.id)) ? '' : undefined"
                 @click="dockTileClick(st.face)"
                 @contextmenu.prevent="openItemCtx(st.face, $event)"
                 @longpress="openItemCtxFor(st.face)"
@@ -12157,7 +12850,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
           <div
             v-if="craftHasOptions && !viewOnly"
             class="flex w-full flex-none flex-col gap-2.5"
-            :class="[{ 'sheet-settled': craftSettled }, !isCompact && 'max-w-[300px] min-h-0 overflow-y-auto overscroll-contain pr-1 [&>*]:flex-none']"
+            :class="[{ 'sheet-settled': craftSettled }, !isCompact && 'max-w-[300px] min-h-0']"
           >
             <!-- Inspect, share and reset, at the top of the form rather than in
                  the screen's actions row — see CraftActions. Editing is work
@@ -12173,6 +12866,9 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
               @inspect="openCraftInspect()"
               @reset="resetCraft"
             />
+            <!-- Only the form scrolls: Share's menu hangs off CraftActions and a
+                 scrolling box would clip it. -->
+            <div class="flex flex-col gap-2.5" :class="!isCompact && 'min-h-0 overflow-y-auto overscroll-contain pr-1 [&>*]:flex-none'">
             <!-- FIRST, above the attachment slots. The name is the one field
                  that is pure text entry and it applies to the item itself
                  rather than to a slot on it — buried under five sticker wells
@@ -12772,6 +13468,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
 
           </div>
         </div>
+        </div>
 
         <!-- Same row, same positions in both modes: dismiss on the left, the
              commit on the right. Editing commits a change to the item; viewing
@@ -12802,23 +13499,21 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
           </button>
           <!-- Where the equip goes. Right next to the button it steers, so the
                button can stay "Equip" — see equipSideOptions. -->
-          <FilterDropdown
+          <TeamChips
             v-if="viewOnly && canEdit && equipSideOptions"
-            :model-value="equipSide"
-            :options="equipSideOptions"
-            dots
-            up
-            tall
-            @update:model-value="pickEquipSide"
+            :pending="modalPending.filter((t) => !modalEquippedOn.includes(t))"
+            :can-teams="modalTeams"
+            :equipped-on="modalEquippedOn"
+            @update:pending="modalPickTeams"
           />
           <button
             v-if="viewOnly && canEdit"
             class="tac-cta flex h-9 items-center gap-1.5 rounded-md border border-transparent px-4 text-f11 font-bold uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-40"
-            :disabled="!craftEquipTarget"
+            :disabled="!craftEquipTarget || modalOnEverySide"
             :title="craftEquipTarget ? 'Equip on ' + equipTeams.join(' + ') : 'This item is applied to things, not equipped'"
             @click="craftViewEquip"
           >
-            Equip
+            {{ modalOnEverySide ? "Equipped" : "Equip" }}
           </button>
           <!-- Signed out the editor stays fully live — only the commit is off.
                Disabled-with-a-reason rather than hidden, so it's clear up front
@@ -12842,14 +13537,12 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
                awkward half of crafting — with plain Craft one click away on the
                caret. Items that cannot be equipped from here (attachments, or
                off-side) just say Craft; editing says Save. -->
-          <FilterDropdown
+          <TeamChips
             v-if="!viewOnly && craftCanEquip && equipSideOptions"
-            :model-value="equipSide"
-            :options="equipSideOptions"
-            dots
-            up
-            tall
-            @update:model-value="pickEquipSide"
+            :pending="modalPending"
+            :can-teams="modalTeams"
+            :equipped-on="[]"
+            @update:pending="modalPickTeams"
           />
           <div
             v-if="!viewOnly"
@@ -12900,7 +13593,7 @@ watch([crumbTrail, () => props.path], ([trail]) => props.setCrumb?.(trail), { im
     <!-- Staged delete: the item is already out of the list; this is the 6s
          window in which that decision can be taken back. -->
     <UndoToast
-      class="fixed bottom-5 left-1/2 -translate-x-1/2"
+      class="fixed bottom-5 left-1/2 w-max max-w-[calc(100vw-2rem)] -translate-x-1/2"
       :style="{ zIndex: Z.toast }"
       :label="pendingDelete ? pendingDeleteLabel : null"
       dismiss-title="Dismiss (delete now)"
