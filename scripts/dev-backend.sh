@@ -50,8 +50,13 @@ if [[ -z "${KUBECONFIG:-}" ]]; then
 fi
 kubectl version -o json >/dev/null 2>&1 ||
   die "kubectl can't reach the cluster ($KUBECONFIG). Run it with sudo, the way you run ./plugin.sh."
-kc get deployment inventory-backend >/dev/null 2>&1 ||
-  die "No inventory plugin in namespace $NS. The dev backend runs beside an installed one."
+# Only an install reads the installed plugin's settings. A panel that moved to
+# the built-in inventory (deployment/inventory) has no inventory-backend any
+# more, and the dev backend already set up beside it still updates and runs.
+if [[ "${1:-install}" == install ]]; then
+  kc get deployment inventory-backend >/dev/null 2>&1 ||
+    die "No inventory plugin in namespace $NS to read the settings from. An installed dev backend can still be updated: $0 update"
+fi
 
 case "${1:-install}" in
   remove)
@@ -98,7 +103,7 @@ case "${1:-install}" in
     if [[ -n "$lock" ]]; then
       running inventory-dev-backend &&
         die "The dev backend is running an extraction (⚙ → 3D Models shows its progress). Wait for it to finish, then retry."
-      running inventory-backend &&
+      { running inventory-backend || running inventory; } &&
         die "The INSTALLED plugin's backend is running an extraction on the shared models folder (it starts one by itself after a CS2 update). Wait for it to finish, then retry."
       say "Clearing a lock left by a run that is no longer running: $lock"
       kc exec deployment/inventory-dev-backend -- sh -c "rm -f $lockfile"
